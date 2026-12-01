@@ -1,7 +1,15 @@
 import {expect,test} from 'vitest';
+import {createHash} from 'node:crypto';
+import {engineWireRequestSchema} from '../../src/protocol/assistant-engine-wire.js';
 import {sealNativeDelivery,verifyNativeDelivery} from '../../src/protocol/assistant-engine-files-hash.js';
 
-const packet=()=>({engine_session_id:'session',submission_id:'submission',run_id:'run',delivery_id:'delivery',source_sha256:'a'.repeat(64),files:[{name:'project.zip',mime_type:'application/zip',content_base64:Buffer.from('file bytes').toString('base64')}]});
+
+const packet=()=>({engine_session_id:'session',submission_id:'submission',run_id:'run',delivery_id:'delivery',source_sha256:'a'.repeat(64),manifest:[{file_key:'file_0',name:'project.zip',mime_type:'application/zip',size_bytes:10,sha256:createHash('sha256').update('file bytes').digest('hex')}]});
+test('native output is retrieved as a bounded chunk of a sealed delivery, not inline',()=>{
+ const control={request_id:'chunk',engine_session_id:'session',submission_id:'submission',run_id:'run',authorization_revision:1};
+ expect(engineWireRequestSchema.parse({action:'output_chunk',...control,delivery_id:'delivery',file_key:'file_0',offset:0})).toMatchObject({action:'output_chunk'});
+ expect(()=>engineWireRequestSchema.parse({action:'output_chunk',...control,delivery_id:'delivery',file_key:'../outside',offset:0})).toThrow();
+});
 const codebase={codebase_id:'11111111-1111-4111-8111-111111111111',base_commit:'a'.repeat(40),head_commit:'b'.repeat(40),branch:'luoshu/feature/run',access_mode:'write' as const,result:'changed' as const,changed_paths:['index.ts']};
 test('native delivery seals Codebase base/head/branch and changes with stable receipt ordering',()=>{
  const other={...codebase,codebase_id:'22222222-2222-4222-8222-222222222222'},sealed=sealNativeDelivery({...packet(),codebases:[codebase,other]});
@@ -20,16 +28,17 @@ test('native delivery manifest authenticates bytes and all native execution iden
  const sealed=sealNativeDelivery(packet());expect(verifyNativeDelivery(sealed)).toEqual(sealed);
  expect(sealed.manifest).toMatchObject([{file_key:'file_0',name:'project.zip',size_bytes:10}]);
  for(const field of ['engine_session_id','submission_id','run_id','delivery_id','source_sha256'])expect(()=>verifyNativeDelivery({...sealed,[field]:field==='source_sha256'?'b'.repeat(64):'other'})).toThrow(/hash|checksum/i);
- expect(()=>verifyNativeDelivery({...sealed,files:[{...sealed.files[0],content_base64:Buffer.from('other bytes').toString('base64')}]})).toThrow();
+ expect(()=>verifyNativeDelivery({...sealed,manifest:[{...sealed.manifest[0],sha256:'b'.repeat(64)}]})).toThrow();
+ expect(()=>verifyNativeDelivery({...sealed,files:[{content_base64:'YQ=='}]})).toThrow();
 });
 test('native delivery rejects duplicate filenames, unsafe paths and inconsistent manifests',()=>{
- expect(()=>sealNativeDelivery({...packet(),files:[packet().files[0],packet().files[0]]})).toThrow();
- expect(()=>sealNativeDelivery({...packet(),files:[{...packet().files[0],name:'../outside'}]})).toThrow();
+ expect(()=>sealNativeDelivery({...packet(),manifest:[packet().manifest[0],packet().manifest[0]]})).toThrow();
+ expect(()=>sealNativeDelivery({...packet(),manifest:[{...packet().manifest[0],name:'../outside'}]})).toThrow();
  const sealed=sealNativeDelivery(packet());expect(()=>verifyNativeDelivery({...sealed,manifest:[]})).toThrow();
  expect(()=>verifyNativeDelivery({...sealed,manifest:[{...sealed.manifest[0],size_bytes:1}]})).toThrow();
 });
 test('empty output is a valid immutable delivery, but no unrelated transport fields are accepted',()=>{
- const sealed=sealNativeDelivery({...packet(),files:[]});expect(verifyNativeDelivery(sealed).files).toEqual([]);
+ const sealed=sealNativeDelivery({...packet(),manifest:[]});expect(verifyNativeDelivery(sealed).manifest).toEqual([]);
  expect(()=>verifyNativeDelivery({...sealed,actor_id:'forged'})).toThrow();
 });
 test('native command receipts are sealed with delivery without pretending to be verification',()=>{

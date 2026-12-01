@@ -1,10 +1,10 @@
 import { expect, test } from 'vitest';
 import vectors from './fixtures/device-observation.json' with { type: 'json' };
-import { deviceObservationSchema, deviceServiceReportSchema, requiredDeviceEngineFeatures, developmentPolicySchema, deviceConfigurationResponseSchema, PROTOCOL_VERSION } from '../../src/protocol/index.js';
+import { deviceObservationSchema, deviceServiceReportSchema, requiredDeviceEngineFeatures, developmentPolicySchema, deviceConfigurationResponseSchema, interactionViewSchema, PROTOCOL_VERSION } from '../../src/protocol/index.js';
 
-test('v10 observation rejects control fields and obsolete support flags', () => {
+test('v11 observation rejects control fields and obsolete support flags', () => {
   const observation = vectors[0];
-  expect(PROTOCOL_VERSION).toBe(10);
+  expect(PROTOCOL_VERSION).toBe(11);
   expect(deviceObservationSchema.safeParse(observation).success).toBe(true);
   for (const extra of [{development:true},{approved_agents:['codex']},{name:'rewrite'}, {tools:{'luoshu.worker_config':'1'}}]) {
     expect(deviceObservationSchema.safeParse({...observation,...extra}).success).toBe(false);
@@ -52,10 +52,23 @@ test('configuration responses bind outer status and revision to the actual state
   }
 });
 
+test('interaction views use the business session identity', () => {
+  const view = {id:'i1',request_id:'r1',source:'native',kind:'approval',status:'waiting',actions:[],prompt:{title:'Approve',summary:'Approve this action'},session_id:'s1',run_id:'run1',task_id:null,blocking:true,version:1,expires_at:null,created_at:0,updated_at:0};
+  expect(interactionViewSchema.safeParse(view).success).toBe(true);
+  expect(interactionViewSchema.safeParse({...view,conversation_id:'s1'}).success).toBe(false);
+  expect(interactionViewSchema.safeParse({...view,session_id:undefined}).success).toBe(false);
+});
 
 
 test('a ready Agent device reports the current native features without a compatibility flag',()=>{
  const service={id:'assistant-engine',type:'assistant_engine',version:'1',agent_id:'codex',status:'ready',reason:null,features:[...requiredDeviceEngineFeatures]};
  expect(deviceServiceReportSchema.safeParse(service).success).toBe(true);
- for(const flag of ['agent_network','core_agent_runtime'])expect(deviceServiceReportSchema.safeParse({...service,features:[...service.features,flag]}).success).toBe(false);
+ for(const flag of ['agent_network','engine_agent_runtime'])expect(deviceServiceReportSchema.safeParse({...service,features:[...service.features,flag]}).success).toBe(false);
+});
+
+test('Engine-facing Codebase preparation has no native browsing or terminal service',()=>{
+ const service={id:'codebase-preparation',type:'codebase_preparation',version:'1',agent_id:null,status:'ready',reason:null,features:['codebase_preparation']};
+ expect(deviceServiceReportSchema.safeParse(service).success).toBe(true);
+ for(const feature of ['browse','repository','native_history','terminal'])expect(deviceServiceReportSchema.safeParse({...service,features:[...service.features,feature]}).success).toBe(false);
+ expect(deviceServiceReportSchema.safeParse({...service,type:'development',features:['browse','repository','native_history','terminal','codebase_preparation']}).success).toBe(false);
 });

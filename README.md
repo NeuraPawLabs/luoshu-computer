@@ -1,6 +1,6 @@
 # Luoshu Computer
 
-Core and Computer must use device protocol v10. Install the matching Computer release and reconnect the device before using native Agents.
+Core and Computer must use device protocol v11. Install the matching Computer release and reconnect the device before using native Agents.
 
 MIT-licensed local execution client for [Luoshu](https://github.com/NeuraPawLabs/luoshu). Device runtime, wire protocol and local tests live in this independent repository; Core and Console are maintained separately. Dependencies retain their own licenses.
 
@@ -62,7 +62,7 @@ src/
   engines/      Native Agent sessions and supervised processes
   development/  Directory access and interactive development sessions
   maintenance/  Authorized repository maintenance
-  protocol/     Core/device wire schemas, protocol v10
+  protocol/     Core/device wire schemas, protocol v11
   shared/       Security, execution budgets and release validation
 tests/         Behavioral suites grouped by module
 scripts/       Runtime packaging, signing, publishing and installers
@@ -72,3 +72,5 @@ docs/          Compatibility, release procedure and import provenance
 The root package owns all dependencies and the application version; there are no workspaces. `npm run build` emits `dist/lib`, and `npm run package` produces an archive containing `app/dist/main.js`, production dependencies and a bundled Node runtime. A generated entry forwarder supports launchers written by pre-migration updaters; no workspace implementation is included. `npm run dev -- status` runs the public CLI from source. The low-level Worker CLI remains available through `npm run worker -- agents`.
 
 The protocol directory is an explicit boundary: it may import Zod and Node utilities but not device runtime modules. Compare protocol changes with Core's `packages/protocol/src` before release. Historical import hashes describe the original split, not the current file layout. Source release archives are made directly from the verified tagged Git tree; no secondary source-export tree is generated.
+
+Owner-only native development uses an independent direct listener and a dedicated OS account. See [setup, HTTP contract, and security boundaries](docs/owner-native-development.md).

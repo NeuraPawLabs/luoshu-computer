@@ -116,7 +116,7 @@ export class CodexEngineService {
   if(!row){
    this.clearPreparationLease(submission.submission_id);
    this.store.cancelPreparation(submission);
-   await this.options.codebases?.cancel({engine_session_id:submission.engine_session_id,run_id:submission.run_id,submission_id:submission.submission_id});
+   if(submission.codebases?.length)await this.options.codebases?.cancel({engine_session_id:submission.engine_session_id,run_id:submission.run_id,submission_id:submission.submission_id});
    await Promise.allSettled([...(this.preparations.get(submission.submission_id)??[])]);
    this.options.files?.cancelPreparation({engine_session_id:submission.engine_session_id,run_id:submission.run_id,submission_id:submission.submission_id});
    this.releaseRoots(submission.submission_id);return;
@@ -133,8 +133,9 @@ export class CodexEngineService {
   while(this.cleanupBarrier){await this.cleanupBarrier.catch(()=>{});assertCurrent();}
   if(this.cleanupFailure&&engineWireRequestSchema.parse(raw).action!=='session_close')throw this.cleanupFailure;
   this.clearIdleTimer();
-  assertCurrent();const request=engineWireRequestSchema.parse(raw),id=request.action==='workspace_prepare'?request.submission.submission_id:request.action==='session_prepare'?request.resources?.submission_id:undefined;
-  const preparingSession=request.action==='workspace_prepare'?request.submission.engine_session_id:request.action==='session_prepare'?request.engine_session_id:undefined;
+  assertCurrent();const request=engineWireRequestSchema.parse(raw),stagesWorkspace=request.action==='workspace_prepare'||request.action==='input_chunk';
+  const id=stagesWorkspace?request.submission.submission_id:request.action==='session_prepare'?request.resources?.submission_id:undefined;
+  const preparingSession=stagesWorkspace?request.submission.engine_session_id:request.action==='session_prepare'?request.engine_session_id:undefined;
   const closingSession=request.action==='session_close';
   let releaseCleanup:()=>void=()=>{};const previousCleanup=this.cleanupQueue;
   if(closingSession){this.cleanupRequests++;this.cleanupQueue=new Promise<void>(resolve=>releaseCleanup=resolve);}
@@ -181,7 +182,7 @@ export class CodexEngineService {
     return{...request,state:'closed' as const};
    }));
   }
-  if(['session_prepare','workspace_prepare','submit','workspace_renew','renew','task_response','title_response','knowledge_response','interaction_response'].includes(request.action)){
+  if(['session_prepare','workspace_prepare','input_chunk','submit','workspace_renew','renew','task_response','title_response','knowledge_response','interaction_response'].includes(request.action)){
    const session='submission'in request?request.submission.engine_session_id:request.engine_session_id;
    const authority=assertCurrent;assertCurrent=()=>{authority();this.store.assertSessionOpen(session);};assertCurrent();
   }
@@ -199,16 +200,12 @@ export class CodexEngineService {
   if(request.action==='workspace_cancel'){
    const s=request.submission;
    if(s.binding.engine.device_id!==this.workerId)throw Error('Native cancellation targets another Worker');
-   this.store.cancelPreparation(s);
-   this.clearPreparationLease(s.submission_id);
-   await this.options.codebases?.cancel({engine_session_id:s.engine_session_id,run_id:s.run_id,submission_id:s.submission_id});
-   await Promise.allSettled([...(this.preparations.get(s.submission_id)??[])]);assertCurrent();
-   this.options.files?.cancelPreparation({engine_session_id:s.engine_session_id,run_id:s.run_id,submission_id:s.submission_id});
-   this.releaseRoots(s.submission_id);
+   if(this.store.submission(s.submission_id))throw Error('Native submission may have started; preparation cancellation is forbidden');
+   await this.stopRootWork(s);assertCurrent();
    const session=this.store.session(s.engine_session_id);
    return{action:'workspace_cancel',request_id:request.request_id,engine_session_id:s.engine_session_id,run_id:s.run_id,submission_id:s.submission_id,authorization_revision:s.binding.authorization_revision,session_state:session?.native_status??'missing',native:session?.native_thread_id?{native_thread_id:session.native_thread_id,session_tree_id:session.session_tree_id}:null};
   }
-  const preparationId=request.action==='workspace_prepare'?request.submission.submission_id:request.action==='session_prepare'?request.resources?.submission_id:undefined;
+  const preparationId=request.action==='workspace_prepare'||request.action==='input_chunk'?request.submission.submission_id:request.action==='session_prepare'?request.resources?.submission_id:undefined;
   if(preparationId){const authority=assertCurrent;assertCurrent=()=>{authority();this.assertPreparationAuthority(preparationId);};assertCurrent();}
   if(request.action==='workspace_prepare'){
    const s=request.submission,binding=s.binding;
@@ -252,6 +249,17 @@ export class CodexEngineService {
    const sessionId=request.engine_session_id;const native=await this.sessions.prepare({session_key:sessionId,binding:request.binding,execution_workspace_id:request.execution_workspace_id,developer_instructions:request.developer_instructions,...(resources?{resources:{read:resources.read,write:resources.write,resourceRoot:resources.workspace.path}}:{})},assertCurrent);
    return{action:'session_prepare',request_id:request.request_id,engine_session_id:sessionId,native:{native_thread_id:native.native_thread_id,session_tree_id:native.session_tree_id}};
   }
+  if(request.action==='input_chunk'){
+   const s=request.submission,binding=s.binding,session=this.store.session(s.engine_session_id);
+   if(!this.options.files||!session||binding.engine.device_id!==this.workerId||s.engine_session_id!==request.engine_session_id||s.submission_id!==request.submission_id||s.run_id!==request.run_id||binding.authorization_revision!==request.authorization_revision||s.input_files_sha256!==createHash('sha256').update(JSON.stringify(request.manifest)).digest('hex'))throw Error('Native input transport identity mismatch');
+   this.options.files.assertSubmissionAllowed(s.engine_session_id,s.run_id,s.submission_id);
+   if(!this.options.files.hasIntent(s.engine_session_id,s.run_id,s.submission_id)&&this.store.activeCount()+this.options.files.activeCount()+(this.options.otherActiveCount?.()??0)>=(this.options.capacity?.()??1))throw Error('Worker assistant engine capacity is full');
+   this.store.registerSubmission(s);
+   if(!this.store.submission(s.submission_id))this.armPreparationLease(s,this.store.renewPreparation(s,request.lease_ms));
+   await this.options.files.prepare({cwd:session.cwd,engine_session_id:s.engine_session_id,run_id:s.run_id,submission_id:s.submission_id,input_files:request.manifest});assertCurrent();
+   this.options.files.inputChunk({...request,manifest:request.manifest});
+   const {submission:_submission,manifest:_manifest,content_base64:_bytes,lease_ms:_lease,...receipt}=request;return receipt;
+  }
   if(request.action==='submit'){
    if(this.preparations.get(request.submission.submission_id)?.size)throw Error('Native workspace preparation is pending');
    if(createHash('sha256').update(JSON.stringify(request.input)).digest('hex')!==request.submission.input_sha256)throw Error('Codex submission input digest mismatch');
@@ -268,7 +276,7 @@ export class CodexEngineService {
     throw Object.assign(error,{code:'DEVICE_AGENT_CAPACITY_UNAVAILABLE',retryable:true});
    }
    this.store.registerSubmission(request.submission);
-   if(request.submission.codebases?.length&&!this.store.submission(request.submission.submission_id))this.assertPreparationAuthority(request.submission.submission_id);
+   if(!this.store.submission(request.submission.submission_id))this.assertPreparationAuthority(request.submission.submission_id);
    let releaseAcknowledgement!:()=>void;const acknowledged=new Promise<void>(resolve=>releaseAcknowledgement=resolve);
    const state:ActiveTurn={submission:request.submission,threadId:session.native_thread_id,turnId:null,acknowledged,releaseAcknowledgement,projection:null,interactions:null,early:[],generation:this.options.generation?.()??1,deadline:Date.now()+request.lease_ms,stopped:false};
    const previous=this.active.get(session.native_thread_id);
@@ -281,6 +289,7 @@ export class CodexEngineService {
      resources=await this.options.codebases.prepared({engine_session_id:request.submission.engine_session_id,submission_id:request.submission.submission_id,run_id:request.submission.run_id},assertCurrent);assertCurrent();
     }
     if(!this.options.files)return request.input;
+    this.options.files.assertInputsComplete({engine_session_id:request.submission.engine_session_id,run_id:request.submission.run_id,submission_id:request.submission.submission_id},files);
     const paths=await this.options.files.prepare({cwd:session.cwd,engine_session_id:request.submission.engine_session_id,run_id:request.submission.run_id,submission_id:request.submission.submission_id,input_files:files});
     if(state.stopped||Date.now()>=state.deadline||this.options.authorized?.()===false||state.generation!==(this.options.generation?.()??1))throw Error('Native file preparation authority expired');
     return[{type:'text',text:JSON.stringify({luoshu_run:{run_id:request.submission.run_id,inputs:paths.inputs,input_files:files.map(f=>f.name),outputs:paths.outputs,...(resources?{codebases:resources.workspace.codebases.map(c=>({...c,commit_owner:c.access_mode==='read'?null:resources!.assignments.find(a=>a.id===c.id)!.root_path==='.'?'agent':'worker'}))}:{})},instructions:'Place this Run deliverables under its outputs directory. Subdirectories are supported and delivered as ZIP archives. Do not reuse earlier Run outputs as new deliverables. For Codebases with commit_owner=worker, edit only checkout_path; do not access parent repository metadata or commit. Worker delivery will snapshot those scoped file changes into the assigned branch.'})},...request.input];
@@ -329,6 +338,12 @@ export class CodexEngineService {
    const state=row.native_thread_id?this.active.get(row.native_thread_id):null;
    const attached=Boolean(state&&!state.stopped&&Date.now()<state.deadline&&state.submission.submission_id===request.submission_id&&state.generation===(this.options.generation?.()??1)&&state.turnId===row.turn_id);
    return{...request,native:row.native_thread_id?{native_thread_id:row.native_thread_id,turn_id:row.turn_id}:session?.native_thread_id?{native_thread_id:session.native_thread_id,turn_id:null}:null,state:row.status,attached,event_sequence:this.store.eventSequence(row.submission_id),interactions:attached?state!.interactions?.snapshot()??[]:[],interaction_outcomes:structuredClone(this.interactionReceipts.get(row.submission_id)?.outcomes??[])};
+  }
+  if(request.action==='output_chunk'){
+   if(!this.options.files)throw Error('Native delivery unavailable');return {...request,content_base64:await this.options.files.outputChunk(request,request.delivery_id,request.file_key,request.offset)};
+  }
+  if(request.action==='release_delivery'){
+   if(!this.options.files)throw Error('Native delivery unavailable');await this.options.files.releaseDelivery(request,request.delivery_id,request.package_sha256);assertCurrent();return request;
   }
   if(request.action==='collect_result'){
    if(!this.options.files||!this.store.result(request.engine_session_id,request.submission_id))throw Error('Native delivery requires a terminal execution and file service');
@@ -522,7 +537,7 @@ export class CodexEngineService {
  private publish(state:ActiveTurn,event:EngineEventPayload){
   if(event.kind==='interaction.resolved'){
    const id=state.submission.submission_id,entry=this.interactionReceipts.get(id)??{sessionId:state.submission.engine_session_id,outcomes:[]};
-   entry.outcomes.push({request_id:event.request_id,resolution:event.resolution});this.interactionReceipts.set(id,entry);
+   entry.outcomes.push({request_id:event.request_id,resolution:event.resolution,...(event.approval_decision?{approval_decision:event.approval_decision}:{})});this.interactionReceipts.set(id,entry);
   }
   const packet=this.eventPacket(state,event);
   try{void Promise.resolve(this.options.emit?.(packet)).catch(()=>{/* Durable final result remains available for reconciliation. */});}catch{/* Durable final result remains available for reconciliation. */}

@@ -77,3 +77,11 @@ test('a rejected stale update also reconciles the local configuration it reports
   await expect(service.handle({action:'list',path:b})).resolves.toMatchObject({path:b});await expect(service.handle({action:'list',path:a})).rejects.toThrow(/allowed root/);
  }finally{await service.stopAll();await rm(root,{recursive:true,force:true});}
 });
+
+test('Engine directory grants update the preparation policy without a native DevelopmentService',async()=>{
+ const {runtimeDevelopmentRoots,applyRuntimeDevelopmentRoots}=await import('../../src/development/runtime-roots.js');
+ const root=await mkdtemp(join(tmpdir(),'config-preparation-roots-')),a=join(root,'a'),b=join(root,'b');await mkdir(a);await mkdir(b);
+ try{const policy=runtimeDevelopmentRoots(root,{worker_id:'w',url:'https://example.test',name:'worker',capacity:1,development_roots:[a]});const controller=new WorkerConfigController(root);await saveWorkerConfig(root,{worker_id:'w',url:'https://example.test',name:'worker',capacity:1,development_roots:[a]});controller.onApplied((config,revision)=>applyRuntimeDevelopmentRoots(policy,config,revision));
+ const before=await controller.state();await controller.apply({request_id:'roots',desired_revision:crypto.randomUUID(),expected_revision:before.applied_revision,config:{...before.applied!,development_policy:{mode:'custom',roots:[b]}}});expect(policy.roots()).toEqual([b]);expect(()=>policy.acquire('old','preparation',[a])).toThrow(/allowed root/);const release=policy.acquire('current','preparation',[b]);release();
+ }finally{await rm(root,{recursive:true,force:true});}
+});

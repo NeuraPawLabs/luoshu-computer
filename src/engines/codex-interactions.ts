@@ -13,7 +13,7 @@ const messageQuestions=z.object({id:z.string().min(1),type:z.literal('agentMessa
 export interface CodexTurnSteerParams {threadId:string;expectedTurnId:string;input:Array<{type:'text';text:string}>}
 export type CodexQuestionSteering=(params:CodexTurnSteerParams)=>Promise<{turnId:string}>;
 type Decision='allow_once'|'deny'|'cancel';
-interface Pending {nativeId?:number|string;kind:'approval'|'input';event:Extract<EngineEventPayload,{kind:'waiting_input'|'waiting_approval'}>;decisions:Decision[];questionIds:string[];questionIdMap:Map<string,string>;state:'unanswered'|'responded'|'unknown';resolve?:(v:unknown)=>void;reject?:(e:unknown)=>void}
+interface Pending {nativeId?:number|string;kind:'approval'|'input';event:Extract<EngineEventPayload,{kind:'waiting_input'|'waiting_approval'}>;decisions:Decision[];questionIds:string[];questionIdMap:Map<string,string>;state:'unanswered'|'responded'|'unknown';approvalDecision?:Decision;resolve?:(v:unknown)=>void;reject?:(e:unknown)=>void}
 const nativeKey=(id:number|string)=>typeof id+':'+id;
 
 /** Pending requests live only on this exact native connection/turn. Core must
@@ -80,6 +80,7 @@ export class CodexInteractions {
   let result:unknown;
   if(pending.kind==='approval'){
    const response=approvalResponse.parse(raw);if(!pending.decisions.includes(response.decision))throw Error('Approval decision was not offered');
+   pending.approvalDecision=response.decision;
    result={decision:{allow_once:'accept',deny:'decline',cancel:'cancel'}[response.decision]};
   }else{
    const response=inputResponse.parse(raw),ids=Object.keys(response.answers);
@@ -105,12 +106,12 @@ export class CodexInteractions {
  resolved(nativeId:number|string):void{
   const id=this.nativeIds.get(nativeKey(nativeId));if(!id)return;const pending=this.pending.get(id)!;
   this.delete(id);if(pending.state==='unanswered')pending.reject?.(Error('Codex request was resolved natively'));
-  this.receipt(id,pending.state==='responded'?'answered':'dismissed');
+  this.receipt(id,pending.state==='responded'?'answered':'dismissed',pending.state==='responded'?pending.approvalDecision:undefined);
  }
  close():void{this.closed=true;for(const pending of this.pending.values())pending.reject?.(Error('Codex interaction authority revoked or turn closed'));this.pending.clear();this.nativeIds.clear();}
  snapshot():Pending['event'][] {if(this.closed||!this.authorized())return[];return [...this.pending.values()].filter(p=>p.state==='unanswered').map(p=>structuredClone(p.event));}
  outcomes():EngineInteractionOutcome[]{return structuredClone(this.receipts);}
- private receipt(request_id:string,resolution:EngineInteractionOutcome['resolution']){this.receipts.push({request_id,resolution});this.emit({kind:'interaction.resolved',request_id,resolution});}
+ private receipt(request_id:string,resolution:EngineInteractionOutcome['resolution'],approval_decision?:Decision){const receipt={request_id,resolution,...(approval_decision?{approval_decision}:{})};this.receipts.push(receipt);this.emit({kind:'interaction.resolved',...receipt});}
  private delete(id:string){const pending=this.pending.get(id);if(pending?.nativeId!==undefined)this.nativeIds.delete(nativeKey(pending.nativeId));this.pending.delete(id);}
  private assertAuthorized(){if(this.closed||!this.authorized())throw Error('Codex interaction is no longer authorized');}
 }

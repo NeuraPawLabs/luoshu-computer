@@ -1,5 +1,5 @@
-import { expect, test } from 'vitest';
-import { mkdtemp, writeFile } from 'node:fs/promises';
+import { expect, test, vi } from 'vitest';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { DevelopmentSessions } from '../../src/development/sessions.js';
@@ -38,6 +38,25 @@ test('occupied capacity includes opening and stopping without changing the activ
   await expect(sessions.open({action:'open',session_id:'other',agent:'codex',cwd:data.root,mode:'new',cols:80,rows:24})).rejects.toThrow(/capacity/);
   await stopping;expect(sessions.occupied()).toBe(0);
  }finally{await sessions.shutdown();}
+});
+
+test('shutdown waits for the same termination when a session stop is already in flight',async()=>{
+ const data=await fixture(),sessions=new DevelopmentSessions({agentPaths:{codex:data.executable},leaseMs:null});
+ const terminator=sessions as unknown as {terminate:(pid:number)=>Promise<void>};
+ const terminate=terminator.terminate.bind(sessions),started=Promise.withResolvers<void>(),finish=Promise.withResolvers<void>();
+ const spy=vi.spyOn(terminator,'terminate').mockImplementation(async pid=>{
+  started.resolve();await finish.promise;await terminate(pid);
+ });
+ let stopped:ReturnType<DevelopmentSessions['stop']>|undefined,shutdown:Promise<void>|undefined,settled=false;
+ try{
+  await sessions.open({action:'open',session_id:'closing-owner',agent:'codex',cwd:data.root,mode:'new',cols:80,rows:24});
+  stopped=sessions.stop('closing-owner');await started.promise;
+  shutdown=sessions.shutdown().then(()=>{settled=true;});
+  await new Promise<void>(resolve=>setImmediate(resolve));
+  expect(settled).toBe(false);expect(sessions.occupied()).toBe(1);
+  finish.resolve();await Promise.all([stopped,shutdown]);
+  expect(settled).toBe(true);expect(sessions.occupied()).toBe(0);expect(spy).toHaveBeenCalledTimes(1);
+ }finally{finish.resolve();await Promise.allSettled([stopped,shutdown]);spy.mockRestore();await sessions.shutdown();await rm(data.root,{recursive:true,force:true});}
 });
 
 test('pushes PTY output and exit state to the development stream sink', async () => {
@@ -143,4 +162,29 @@ test.each([['codex','new'],['codex','resume'],['opencode','new']] as const)('dev
  try{await service.handle({action:'open',session_id:'git_session',...(mode==='resume'?{engine_session_id:'native-git'}:{}),agent,cwd:root,mode,cols:80,rows:24});await expect.poll(async()=>{try{return JSON.parse(await readFile(output,'utf8'));}catch{return null;}}).toMatchObject({ssh:'node git-helper --socket /private/socket',variant:'ssh'});
  const captured=JSON.parse(await readFile(output,'utf8'));if(agent==='codex'){expect(captured.args).toContain('sandbox_workspace_write.network_access=true');expect(captured.args).toContain('shell_environment_policy.set.GIT_SSH_COMMAND="node git-helper --socket /private/socket"');if(mode==='resume')expect(captured.args).toContain('resume');}
  }finally{await service.stopAll();await rm(root,{recursive:true,force:true});}
+});
+
+test('owner-managed sessions have no Engine lease and use generation-local Harness environment',async()=>{
+ const data=await fixture();
+ await writeFile(data.executable,'#!/usr/bin/env node\nprocess.stdout.write("HOME:"+process.env.CODEX_HOME+"\\n");process.stdin.resume();\n',{mode:0o700});
+ vi.useFakeTimers();
+ const sessions=new DevelopmentSessions({agentPaths:{codex:data.executable},leaseMs:null,harnessEnv:{CODEX_HOME:'/private/generation/codex'}});
+ try{
+  await sessions.open({action:'open',session_id:'direct',agent:'codex',cwd:data.root,mode:'new',cols:80,rows:24});
+  await vi.advanceTimersByTimeAsync(120001);
+  expect(sessions.read('direct',0).session.status).toBe('running');
+  vi.useRealTimers();
+  await expect.poll(()=>sessions.read('direct',0).chunks.map(c=>c.data).join('')).toContain('HOME:/private/generation/codex');
+  expect(sessions.read('direct',0).chunks.map(c=>c.data).join('')).toContain('HOME:/private/generation/codex');
+ }finally{vi.useRealTimers();await sessions.shutdown();}
+});
+
+test('revocation during executable resolution prevents a deferred native process launch',async()=>{
+ const data=await fixture(),sessions=new DevelopmentSessions({agentPaths:{codex:data.executable},leaseMs:null});
+ let authorized=true;
+ try{
+  const opening=sessions.open({action:'open',session_id:'revoked-open',agent:'codex',cwd:data.root,mode:'new',cols:80,rows:24},()=>{if(!authorized)throw Error('Unauthorized');});
+  authorized=false;
+  await expect(opening).rejects.toThrow(/Unauthorized/);expect(sessions.active()).toBe(0);
+ }finally{await sessions.shutdown();}
 });

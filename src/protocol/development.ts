@@ -85,19 +85,3 @@ export const developmentResultSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('renew'), session_ids: z.array(sessionId).max(16) }).strict(),
 ]);
 export type DevelopmentResult = z.infer<typeof developmentResultSchema>;
-
-export const developmentRequestSchema = z.object({ type: z.literal('development_request'), request_id: idSchema, command: developmentCommandSchema }).strict();
-export type DevelopmentRequest = z.infer<typeof developmentRequestSchema>;
-export const developmentResponseSuccessSchema = z.object({ type: z.literal('development_response'), request_id: idSchema, result: developmentResultSchema }).strict();
-export const developmentResponseErrorSchema = z.object({ type: z.literal('development_response'), request_id: idSchema, error: z.string().min(1).max(2000) }).strict();
-export const developmentResponseSchema = z.union([developmentResponseSuccessSchema, developmentResponseErrorSchema]);
-export type DevelopmentResponse = z.infer<typeof developmentResponseSchema>;
-
-export const developmentOutputSchema = z.object({
-  type: z.literal('development_output'),
-  session_id: sessionId,
-  sequence: z.number().int().positive(),
-  data: z.string().max(512 * 1024),
-  session: developmentSessionSchema,
-}).strict();
-export type DevelopmentOutput = z.infer<typeof developmentOutputSchema>;

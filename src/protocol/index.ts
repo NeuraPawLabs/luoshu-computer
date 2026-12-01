@@ -14,7 +14,6 @@ export * from './assistant-engine-codebases.js';
 export * from './assistant-engine-wire.js';
 import {gitHostSchema} from './git.js';
 export * from './git.js';
-import { developmentRequestSchema, developmentResponseSuccessSchema, developmentResponseErrorSchema, developmentOutputSchema } from './development.js';
 import { maintenanceRequestSchema, maintenanceResponseSuccessSchema, maintenanceResponseErrorSchema } from './maintenance.js';
 import { recoveryRequestSchema, recoveryResponseSchema, importedAckSchema, agentEvidenceSchema, deliveryEnvelopeSchema, sha256Schema, type AgentEvidence, type DeliveryEnvelope } from './recovery.js';
 
@@ -46,9 +45,6 @@ export const workerMessageSchema=z.union([
  z.object({type:z.literal('reject'),attempt_id:idSchema,reason:text(2000)}).strict(),
  z.object({type:z.literal('live_progress'),attempt_id:idSchema,lease_epoch:positive,text:z.string().min(1).max(8000)}).strict(),
  workerEventSchema,
- developmentResponseSuccessSchema,
- developmentResponseErrorSchema,
- developmentOutputSchema,
  deviceConfigurationStateMessageSchema,
  deviceConfigurationResponseSchema,
  maintenanceResponseSuccessSchema,
@@ -72,7 +68,6 @@ export const serverMessageSchema=z.discriminatedUnion('type',[
  z.object({type:z.literal('cancel'),attempt_id:idSchema,reason:text(2000)}).strict(),
  z.object({type:z.literal('ack'),attempt_id:idSchema,sequence:positive,accepted:z.boolean()}).strict(),
  z.object({type:z.literal('error'),message:text(2000)}).strict(),
- developmentRequestSchema,
  deviceConfigurationRequestSchema,
  deviceConfigurationReadSchema,
  maintenanceRequestSchema,
@@ -89,3 +84,5 @@ export * from './recovery.js';
 export * from './development.js';
 export * from './maintenance.js';
 export * from './device.js';
+export * from './assistant-interactions.js';
+export * from './run-status.js';

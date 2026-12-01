@@ -1,16 +1,15 @@
 import type {CodexPermissions} from '../runtime/codex-permissions.js';
 import { DevelopmentFiles } from './files.js';
-import { DevelopmentSessions } from './sessions.js';
+import { DevelopmentSessions,type DevelopmentOutput } from './sessions.js';
 import { DevelopmentAgentSessions, type DevelopmentAgentSessionOptions } from './agent-sessions.js';
-import { developmentCommandSchema, type DevelopmentCommand, type DevelopmentOutput, type DevelopmentResult } from '../protocol/index.js';
-import type { AgentId, DeviceMutableConfiguration, DeviceServiceReport } from '../protocol/index.js';
+import { developmentCommandSchema, type DevelopmentCommand, type DevelopmentResult } from '../protocol/index.js';
+import type { AgentId, DeviceMutableConfiguration } from '../protocol/index.js';
 import { DevelopmentRootPolicy } from './root-policy.js';
 
-export interface DevelopmentServiceOptions extends DevelopmentAgentSessionOptions { managedConfig?:boolean; codexPermissions?:CodexPermissions; roots?: string[]; rootPolicy?: DevelopmentRootPolicy; agentPaths?: Partial<Record<AgentId, string>>; activeCount?: () => number; maxSessions?: number; leaseMs?: number; gitSshCommand?: string; onOutput?: (event: DevelopmentOutput) => void; version?:string; }
+export interface DevelopmentServiceOptions extends DevelopmentAgentSessionOptions { managedConfig?:boolean; codexPermissions?:CodexPermissions; roots?: string[]; rootPolicy?: DevelopmentRootPolicy; agentPaths?: Partial<Record<AgentId, string>>; activeCount?: () => number; maxSessions?: number; leaseMs?: number | null; harnessEnv?: Record<string,string>; gitSshCommand?: string; onOutput?: (event: DevelopmentOutput) => void; }
 
 export class DevelopmentService {
   private readonly managedConfig:boolean;
-  private readonly version:string;
   readonly codexPermissions?:CodexPermissions;
   readonly files: DevelopmentFiles;
   readonly sessions: DevelopmentSessions;
@@ -18,11 +17,10 @@ export class DevelopmentService {
   readonly rootPolicy: DevelopmentRootPolicy;
   constructor(options: DevelopmentServiceOptions = {}) {
     this.managedConfig=options.managedConfig??false;
-    this.version=options.version??'1';
     this.codexPermissions=options.codexPermissions;
     this.rootPolicy = options.rootPolicy ?? new DevelopmentRootPolicy({ roots: options.roots });
     this.files = new DevelopmentFiles({ rootPolicy: this.rootPolicy });
-    this.sessions = new DevelopmentSessions({ codexPermissions:this.codexPermissions, rootPolicy: this.rootPolicy, gitSshCommand:options.gitSshCommand, roots: this.files.roots, agentPaths: options.agentPaths, activeCount: options.activeCount, maxSessions: options.maxSessions, leaseMs: options.leaseMs, onOutput: options.onOutput });
+    this.sessions = new DevelopmentSessions({ codexPermissions:this.codexPermissions, rootPolicy: this.rootPolicy, gitSshCommand:options.gitSshCommand, roots: this.files.roots, agentPaths: options.agentPaths, activeCount: options.activeCount, maxSessions: options.maxSessions, leaseMs: options.leaseMs, harnessEnv: options.harnessEnv, onOutput: options.onOutput });
     this.agentSessions = new DevelopmentAgentSessions(options);
   }
   setOutputSink(sink: (event: DevelopmentOutput) => void): void { this.sessions.setOutputSink(sink); }
@@ -31,9 +29,9 @@ export class DevelopmentService {
     this.rootPolicy.setApplied(roots, revision);
     this.sessions.updateConfig(config.agent_paths, config.capacity, config.codex_sandbox);
   }
-  describe():DeviceServiceReport { return {id:'development',type:'development',version:this.version,agent_id:null,status:'ready',reason:null,features:['browse','repository','native_history','terminal','codebase_preparation']}; }
 
-  async handle(value: unknown): Promise<DevelopmentResult> {
+  async handle(value: unknown, authorize:()=>void=()=>{}): Promise<DevelopmentResult> {
+    authorize();
     const command = developmentCommandSchema.parse(value);
     switch (command.action) {
       case 'codex_settings':
@@ -58,7 +56,7 @@ export class DevelopmentService {
         const agentSessionId=command.engine_session_id;
         if (command.mode === 'resume' && agentSessionId)
           await this.agentSessions.assertResumable(command.agent, cwd, agentSessionId);
-        return this.sessions.open({ ...command, cwd, ...(agentSessionId?{engine_session_id:agentSessionId}: {}) } as any);
+        return this.sessions.open({ ...command, cwd, ...(agentSessionId?{engine_session_id:agentSessionId}: {}) } as any,authorize);
       }
       case 'read': return this.sessions.read(command.session_id, command.after);
       case 'input': return this.sessions.input(command.session_id, command.data);

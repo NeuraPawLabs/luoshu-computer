@@ -37,7 +37,7 @@ export const engineWaitingApprovalSchema = z.object({kind: z.literal('waiting_ap
   summary: z.string().min(1), decisions: approvalDecisions,
   expires_at: z.number().int().nonnegative().nullable()}).strict();
 export const engineInteractionOutcomeSchema = z.object({request_id: nativeId,
-  resolution: z.enum(['answered', 'dismissed'])}).strict();
+  resolution: z.enum(['answered', 'dismissed']),approval_decision: z.enum(['allow_once','deny','cancel']).optional()}).strict();
 export type EngineInteractionOutcome = z.infer<typeof engineInteractionOutcomeSchema>;
 
 export const engineEventPayloadSchema = z.discriminatedUnion('kind', [

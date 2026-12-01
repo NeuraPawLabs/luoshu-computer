@@ -1,6 +1,6 @@
 # Release procedure
 
-Computer versions are independent of Core. Computer **0.2.0** uses device protocol **v10** and targets Linux x64 with systemd 254+ and cgroup v2.
+Computer versions are independent of Engine. The current source uses device protocol **v11** and targets Linux x64 with systemd 254+ and cgroup v2. The existing `v0.2.0` tag uses v10; bump the version before releasing v11.
 
 ## One-time signing configuration
 
@@ -27,11 +27,11 @@ No TLS certificate or manually created GitHub token is required. Actions uses it
 
    ```sh
    git push origin main
-   git tag v0.2.0
-   git push origin v0.2.0
+   git tag "$RELEASE_TAG"
+   git push origin "$RELEASE_TAG"
    ```
 
-   Use the current version for later releases. If an unpublished local tag already exists, verify it points at the release commit before pushing. Never reassign a published tag or replace an existing Release's assets.
+   Set `RELEASE_TAG` to the new version with a `v` prefix first. If an unpublished local tag already exists, verify it points at the release commit before pushing. Never reassign a published tag or replace an existing Release's assets.
 4. The **Computer signed release** workflow checks the tag's commit belongs to main, initializes and verifies the Ubuntu 24.04 systemd user runtime, runs verification, reads the signing Secret only during release preparation, writes the temporary private file outside the source checkout, and deletes it afterwards. Child build processes do not inherit the signing Secret.
 5. The workflow uploads the source archive, Linux x64 binary, `manifest.json`, `manifest.sig`, installer, `SHA256SUMS` and release metadata. Signed stable releases become GitHub's latest release. Existing tags can also be released from Actions → Computer signed release → Run workflow on main.
 
@@ -49,10 +49,11 @@ The installer needs Linux x64, curl, OpenSSL with Ed25519 support, Python 3, tar
 
 The verified repository and public key are saved in local `release-source.json`; setup copies them into local device configuration without sending them to Core. CLI and daemon updates use GitHub's latest formal release and repeat signature and archive checks. Downloads accept only HTTPS redirects to official GitHub release-asset domains. Unsigned releases are rejected, and active work defers updates.
 
-Existing devices on v8 or v9 must use the v10 installer after the signed `v0.2.0` Release is available. The old `luoshu-computer update` rejects a different protocol. With the Core upgraded to v10 and no active work left on the device, install under the same OS user and restart the existing service:
+Existing devices on an earlier protocol must use the v11 installer after a signed v11 release is available. The old `luoshu-computer update` rejects a different protocol. With Engine upgraded to v11 and no active work left on the device, install under the same OS user and restart the existing service:
 
 ```sh
-curl -fsSL https://github.com/NeuraPawLabs/luoshu-computer/releases/download/v0.2.0/install.sh | LUOSHU_RELEASE_TAG=v0.2.0 sh
+RELEASE_TAG='<signed v11 release tag>'
+curl -fsSL "https://github.com/NeuraPawLabs/luoshu-computer/releases/download/${RELEASE_TAG}/install.sh" | LUOSHU_RELEASE_TAG="$RELEASE_TAG" sh
 systemctl --user restart luoshu-computer.service
 luoshu-computer status
 ```

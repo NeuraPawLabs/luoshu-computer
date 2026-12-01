@@ -12,6 +12,7 @@ import {NativeCodebases} from '../../src/engines/native-codebases.js';
 import {NativeRunFiles} from '../../src/engines/native-files.js';
 import {withNativePolicy} from '../helpers/native-policy.js';
 import {DevelopmentRootPolicy} from '../../src/development/root-policy.js';
+import {engineWireResponseSchema,NATIVE_CHUNK_BYTES} from '../../src/protocol/index.js';
 const exec=promisify(execFile);
 async function fixture(options:{blockedGit?:boolean}={}){
  const root=await mkdtemp(join(tmpdir(),'luoshu-native-workspace-wire-')),source=join(root,'source'),state=join(root,'state'),cwd=join(root,'chat');for(const p of [source,state,cwd])await mkdir(p);
@@ -26,6 +27,26 @@ async function fixture(options:{blockedGit?:boolean}={}){
  const prepare={action:'workspace_prepare',request_id:'prepare',submission,execution_workspace_id:'session',developer_instructions:'custom',input_files:[],lease_ms:120000};
  return{root,base,db,store,codebases,files,service,input,submission,prepare,calls,rpc,rootPolicy,helperPid,starts:()=>starts,close:async()=>{await service.close();db.close();await rm(root,{recursive:true,force:true});}};
 }
+test.each(['cancel','expiry'] as const)('file-only %s frees Worker capacity without a disconnect or a turn',async mode=>{
+ const f=await fixture();try{
+  const {codebases:_codebases,...submission}=f.submission;
+  const input=Buffer.alloc(NATIVE_CHUNK_BYTES+1,1),sha=(value:string|Buffer)=>createHash('sha256').update(value).digest('hex');
+  const manifest=[{file_key:'file_0',name:'partial.bin',mime_type:'application/octet-stream',size_bytes:input.length,sha256:sha(input)}];
+  const transfer={...submission,input_files_sha256:sha(JSON.stringify(manifest))};
+  await f.service.handle({action:'session_prepare',request_id:'prepare-session',engine_session_id:'session',binding:submission.binding,execution_workspace_id:'session'});
+  // Accept only the first block; the client stops before sending the last byte.
+  if(mode==='expiry')vi.useFakeTimers({toFake:['Date','setTimeout','clearTimeout']});
+  const receipt=await f.service.handle({action:'input_chunk',request_id:'partial-chunk',engine_session_id:'session',run_id:'run',submission_id:'submission',authorization_revision:1,submission:transfer,manifest,file_key:'file_0',offset:0,content_base64:input.subarray(0,NATIVE_CHUNK_BYTES).toString('base64'),lease_ms:100});
+  expect(engineWireResponseSchema.parse(receipt)).toMatchObject({action:'input_chunk',file_key:'file_0',offset:0});
+  expect(f.files.activeCount()).toBe(1);
+  if(mode==='cancel')await f.service.handle({action:'workspace_cancel',request_id:'cancel-upload',submission:transfer});
+  else await vi.advanceTimersByTimeAsync(101);
+  await expect.poll(()=>f.files.activeCount()).toBe(0);
+  expect(f.calls.filter(call=>call[0]==='turn/start')).toHaveLength(0);
+  await expect(f.service.handle({action:'submit',request_id:'next-submission',submission:{...submission,run_id:'next',submission_id:'next'},input:f.input,lease_ms:120000})).resolves.toMatchObject({action:'submit'});
+  expect(f.calls.filter(call=>call[0]==='turn/start')).toHaveLength(1);
+ }finally{vi.useRealTimers();await f.close();}
+});
 test('native workspace prepare returns bound pinned receipt without starting any native thread and preserves capacity',async()=>{
  const f=await fixture();try{
   const response=await f.service.handle(f.prepare);
@@ -85,7 +106,7 @@ test('native submit cannot race a replay that is still staging its workspace',as
 });
 test('workspace preparation cannot stage files for another binding or mismatched attachment digest',async()=>{
  const f=await fixture();try{
-  await expect(f.service.handle({...f.prepare,input_files:[{name:'forged.txt',mime_type:'text/plain',content_base64:'eA=='}]})).rejects.toThrow(/digest/);
+  await expect(f.service.handle({...f.prepare,input_files:[{file_key:'file_0',name:'forged.txt',mime_type:'text/plain',size_bytes:1,sha256:createHash('sha256').update('x').digest('hex')}]})).rejects.toThrow(/digest/);
   expect(f.store.session('session')).toBeUndefined();
   await expect(f.service.handle({...f.prepare,submission:{...f.submission,binding:{...f.submission.binding,engine:{...f.submission.binding.engine,device_id:'foreign'}}}})).rejects.toThrow(/Worker/);
  }finally{await f.close();}

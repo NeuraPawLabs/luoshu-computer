@@ -26,7 +26,7 @@ test('Worker stages Run output location before native turn and collects director
   await expect(service.handle({action:'collect_result',...control})).rejects.toThrow(/background|后台/);
   expect(listed).toEqual([{threadId:'thread'}]);expect(store.result('session','submission')).not.toBeNull();
   background=false;
-  const first=await service.handle({action:'collect_result',...control});expect(first).toMatchObject({delivery:{files:[{name:'lottery.zip'}]}});
+  const first=await service.handle({action:'collect_result',...control});expect(first).toMatchObject({delivery:{manifest:[{name:'lottery.zip'}]}});
   expect(await service.handle({action:'collect_result',...control})).toEqual(first);expect(starts).toBe(1);
   // A cached immutable packet does not load an App Server or interact with
   // background terminals belonging to a later turn.

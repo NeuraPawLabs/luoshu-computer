@@ -1,24 +1,31 @@
 import {z} from 'zod';
 import {idSchema} from './wire-base.js';
-import {taskFilesSchema,MAX_FILE_BYTES,fileByteLength} from './task-files.js';
+import {taskFileSchema,MAX_TASK_FILES,fileByteLength,validBase64} from './task-files.js';
 import {codebaseExecutionResultSchema} from './execution.js';
 import {nativeCommandReceiptsSchema} from './assistant-engine-evidence.js';
 import {nativeCheckTargetsSchema,nativeDeliveredChecksSchema,sameCheckTargets} from './assistant-engine-checks.js';
 const sha=z.string().regex(/^[a-f0-9]{64}$/);
+export const NATIVE_FILE_LIMIT=128*1024*1024;
+export const NATIVE_CHUNK_BYTES=512*1024;
+export const nativeFileKeySchema=z.string().regex(/^file_[0-3]$/u);
+export const nativeFileOffsetSchema=z.number().int().nonnegative().max(NATIVE_FILE_LIMIT);
+export const nativeFileChunkSchema=z.string().min(4).max(Math.ceil(NATIVE_CHUNK_BYTES/3)*4).refine(value=>validBase64(value)&&fileByteLength(value)<=NATIVE_CHUNK_BYTES,'Invalid native file chunk');
+export const nativeFileManifestSchema=z.array(z.object({file_key:nativeFileKeySchema,
+ name:taskFileSchema.shape.name.refine(value=>new TextEncoder().encode(value).length<=255),mime_type:taskFileSchema.shape.mime_type,size_bytes:nativeFileOffsetSchema,sha256:sha}).strict())
+ .max(MAX_TASK_FILES).refine(files=>new Set(files.map(file=>file.file_key)).size===files.length&&
+ new Set(files.map(file=>file.name.normalize('NFC').toLowerCase())).size===files.length&&files.reduce((total,file)=>total+file.size_bytes,0)<=NATIVE_FILE_LIMIT,'Invalid native file manifest');
+export type NativeFileEntry=z.infer<typeof nativeFileManifestSchema>[number];
 export const nativeCodebaseReceiptSchema=codebaseExecutionResultSchema.safeExtend({base_commit:z.string().regex(/^[a-f0-9]{40,64}$/)});
 export const nativeCodebaseReceiptsSchema=z.array(nativeCodebaseReceiptSchema).max(32).refine(rows=>new Set(rows.map(r=>r.codebase_id)).size===rows.length,'Duplicate native Codebase receipt');
 export type NativeCodebaseReceipt=z.infer<typeof nativeCodebaseReceiptSchema>;
 export const nativeDeliverySchema=z.object({
  engine_session_id:idSchema,submission_id:idSchema,run_id:idSchema,delivery_id:idSchema,
  source_sha256:sha,package_sha256:sha,
- manifest:z.array(z.object({file_key:idSchema,name:z.string().min(1).max(240),mime_type:z.string().min(1),size_bytes:z.number().int().min(0).max(MAX_FILE_BYTES),sha256:sha}).strict()).max(4),
- files:taskFilesSchema,
+ manifest:nativeFileManifestSchema,
  codebases:nativeCodebaseReceiptsSchema,
  commands:nativeCommandReceiptsSchema,
  content:nativeCheckTargetsSchema,checks:nativeDeliveredChecksSchema,
 }).strict().superRefine((value,ctx)=>{
- if(value.files.length!==value.manifest.length||new Set(value.manifest.map(f=>f.file_key)).size!==value.manifest.length||new Set(value.manifest.map(f=>f.name)).size!==value.manifest.length)ctx.addIssue({code:'custom',message:'Native file manifest mismatch'});
- for(const entry of value.manifest){const file=value.files.find(f=>f.name===entry.name);if(!file||file.mime_type!==entry.mime_type||fileByteLength(file.content_base64)!==entry.size_bytes)ctx.addIssue({code:'custom',message:'Native file metadata mismatch'});}
  if(value.content.find(t=>t.kind==='outputs')?.sha256!==value.source_sha256)ctx.addIssue({code:'custom',message:'Native check output hash mismatch'});
  for(const check of value.checks){
   if((check.binding==='current')!==sameCheckTargets(check.after,value.content))ctx.addIssue({code:'custom',message:'Native check content binding mismatch'});

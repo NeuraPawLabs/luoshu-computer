@@ -15,8 +15,8 @@ export type EngineTitleResult=z.infer<typeof engineTitleResultSchema>;
 export function nativeTitleTools(){
  const schema=z.toJSONSchema(conversationTitleUpdateSchema);
  return[
-  {type:'function' as const,name:'luoshu_conversation_title',description:'Name this conversation after its substantive topic, never a greeting or "new chat". Metadata only: combine with already-needed work calls. Do not start a separate naming turn or Core model request.',inputSchema:schema},
-  {type:'function' as const,name:'luoshu_thread_title',description:'Name the current Thread after its substantive topic, never a greeting or generic Thread name. Metadata only: combine with already-needed work calls. Do not start a separate naming turn or Core model request.',inputSchema:schema},
+  {type:'function' as const,name:'luoshu_conversation_title',description:'Name this conversation after its substantive topic, never a greeting or "new chat". Metadata only: combine with already-needed work calls. Do not start a separate naming turn or Engine model request.',inputSchema:schema},
+  {type:'function' as const,name:'luoshu_thread_title',description:'Name the current Thread after its substantive topic, never a greeting or generic Thread name. Metadata only: combine with already-needed work calls. Do not start a separate naming turn or Engine model request.',inputSchema:schema},
  ];
 }
 

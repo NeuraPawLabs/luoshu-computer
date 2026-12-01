@@ -10,7 +10,7 @@ test('native check tools accept purpose or saved check ID, never caller identiti
 test('delivery seals check claims, content, binding and commands without accepting fabricated successful checks',()=>{
  const target={kind:'outputs' as const,sha256:'a'.repeat(64)},command={native_thread_id:'thread',turn_id:'turn',item_id:'cmd',command:'test',cwd:'/work',status:'completed' as const,exit_code:0,duration_ms:1};
  const check={check_id:'check',native_thread_id:'thread',turn_id:'turn',purpose:'test',command_ids:['cmd'],before:[target],after:[target],status:'passed' as const,binding:'current' as const};
- const value={engine_session_id:'s',submission_id:'sub',run_id:'run',delivery_id:'d',source_sha256:target.sha256,files:[],commands:[command],content:[target],checks:[check]};
+ const value={engine_session_id:'s',submission_id:'sub',run_id:'run',delivery_id:'d',source_sha256:target.sha256,manifest:[],commands:[command],content:[target],checks:[check]};
  const packet=sealNativeDelivery(value);expect(verifyNativeDelivery(packet)).toEqual(packet);
  expect(()=>verifyNativeDelivery({...packet,checks:[{...check,purpose:'different'}]})).toThrow(/hash/);
  expect(()=>sealNativeDelivery({...value,commands:[]})).toThrow(/command/);

@@ -5,7 +5,6 @@ import WebSocket from 'ws';
 import { buildEnvironmentReport, createIdentity, loadIdentity, loadWorkerConfig, resolveAgentPaths, saveWorkerConfig, validateWorkerConfig, type WorkerConfig } from './environment.js';
 import { WorkerState } from './state.js';
 import { idSchema, maintenanceResultSchema, deviceObservationSchema, serverMessageSchema, MAX_WIRE_BYTES, PROTOCOL_VERSION, type Assignment, type MaintenanceRequest, type MaintenanceResult, type ServerMessage, type WorkerMessage, type DeviceObservation, type AgentId, type CodebasePrepareRequest, type CodebasePrepareResult, type DeviceServiceReport } from '../protocol/index.js';
-import type { DevelopmentService } from '../development/service.js';
 import { LocalGitCredentialStore } from './git-credentials.js';
 import { validateDevelopmentRoots } from '../development/root-policy.js';
 import type {RecoveryCommand,RecoveryResponse,ImportedAck} from '../protocol/index.js';
@@ -19,9 +18,8 @@ export interface WorkerClientOptions {
   wsFactory?: (url: string) => WebSocket;
   reconnectMinMs?: number;
   reconnectMaxMs?: number;
-  development?: DevelopmentService;
   maintenance?: {execute:(request:MaintenanceRequest,signal:AbortSignal)=>Promise<MaintenanceResult>;describe?:()=>DeviceServiceReport};
-  codebasePreparation?: {prepare:(request:CodebasePrepareRequest)=>Promise<CodebasePrepareResult[]>};
+  codebasePreparation?: {prepare:(request:CodebasePrepareRequest)=>Promise<CodebasePrepareResult[]>;describe?:()=>DeviceServiceReport};
   configController?: WorkerConfigController;
   onAssistantEngineRequest?: (request:EngineWireRequest)=>Promise<EngineWireResponse>;
   nativeAudit?:()=>Promise<'ready'|'login_required'|'permissions_unavailable'|'protocol_unsupported'>;
@@ -45,7 +43,6 @@ export class WorkerClient {
   private readonly wsFactory: (url: string) => WebSocket;
   private readonly reconnectMinMs: number;
   private readonly reconnectMaxMs: number;
-  private readonly development?: DevelopmentService;
   private readonly maintenance?: WorkerClientOptions['maintenance'];
   private readonly codebasePreparation?:WorkerClientOptions['codebasePreparation'];
   private readonly configController?: WorkerConfigController;
@@ -76,9 +73,8 @@ export class WorkerClient {
     this.unsubscribeConfig=this.configController?.onApplied(config=>{if(this.config){this.config={...this.config,name:config.name,capacity:config.capacity,agent_paths:config.agent_paths,maintenance_roots:config.maintenance_roots,codex_sandbox:config.codex_sandbox,development_roots:config.development_policy.mode==='home'?undefined:config.development_policy.mode==='custom'?[...config.development_policy.roots]:[]};}});
     this.wsFactory = options.wsFactory ?? (url => new WebSocket(url,{maxPayload:MAX_WIRE_BYTES}));
     this.reconnectMinMs = options.reconnectMinMs ?? 1000; this.reconnectMaxMs = options.reconnectMaxMs ?? 30000;
-    this.development = options.development;this.maintenance=options.maintenance;this.codebasePreparation=options.codebasePreparation;this.onAssistantEngineRequest=options.onAssistantEngineRequest;
-    this.development?.sessions.setExternalOccupancy(()=>this.executionLoad('development'));
-    this.development?.setOutputSink(event => { if((this.ws?.bufferedAmount??0)>1024*1024){this.ws?.close(1013,'Development output backpressure');return;}void this.send(event).catch(() => undefined); });
+    this.maintenance=options.maintenance;this.codebasePreparation=options.codebasePreparation;this.onAssistantEngineRequest=options.onAssistantEngineRequest;
+
   }
 
   async connect(url?: string): Promise<void> {
@@ -105,13 +101,12 @@ export class WorkerClient {
   async send(message: WorkerMessage): Promise<void> { if (!this.ws || this.ws.readyState !== WebSocket.OPEN) throw new Error('Worker is offline'); const payload=JSON.stringify(message);if(Buffer.byteLength(payload)>MAX_WIRE_BYTES)throw new Error('Worker message exceeds wire limit'); this.ws.send(payload); }
   pendingAssignmentCount(): number { return this.assignments.size; }
   get executionCapacity(): number { return this.config?.capacity ?? this.suppliedConfig?.capacity ?? 1; }
-  executionLoad(exclude?:'native'|'development'): number {
+  executionLoad(exclude?:'native'): number {
     const ids=new Set<string>();
     // An offered assignment and its started execution are one reservation.
     for(const id of this.state.activeAttemptIds())ids.add(`execution:${id}`);
     for(const id of this.assignments.keys())ids.add(`execution:${id}`);
     for(const id of this.maintenanceControllers.keys())ids.add(`maintenance:${id}`);
-    if(exclude!=='development')for(const id of this.development?.sessions.occupiedIds()??[])ids.add(`development:${id}`);
     if(exclude!=='native')for(let i=0;i<this.assistantEngineActiveCount();i++)ids.add(`native:${i}`);
     return ids.size;
   }
@@ -154,12 +149,6 @@ export class WorkerClient {
     }
     if(message.type==='execution_delivery_imported'){
       if(this.authenticated)await this.onImported?.(message);
-      return;
-    }
-    if (message.type === 'development_request') {
-      if (!this.authenticated || !this.development) return;
-      try { await this.send({ type: 'development_response', request_id: message.request_id, result: await this.development.handle(message.command) }); }
-      catch (error) { await this.send({ type: 'development_response', request_id: message.request_id, error: String(error instanceof Error ? error.message : error).slice(0, 2000) }); }
       return;
     }
     if(message.type==='codebase_prepare_request'){
@@ -231,7 +220,8 @@ export class WorkerClient {
 
   private describeServices():DeviceServiceReport[] {
     const services:DeviceServiceReport[]=[];
-    if(this.development)services.push(this.development.describe());
+
+    if(this.codebasePreparation?.describe)services.push(this.codebasePreparation.describe());
     if(this.maintenance?.describe)services.push(this.maintenance.describe());
     if(this.serviceReports)services.push(...this.serviceReports());
     return services;

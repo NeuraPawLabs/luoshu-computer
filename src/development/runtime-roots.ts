@@ -18,8 +18,13 @@ export function runtimeDevelopmentRoots(stateDir: string, config: WorkerConfig) 
   });
 }
 
+export function applyRuntimeDevelopmentRoots(policy:DevelopmentRootPolicy,config:import('../protocol/index.js').DeviceMutableConfiguration,revision:string){
+ const roots=config.development_policy.mode==='home'?null:config.development_policy.mode==='custom'?[...config.development_policy.roots]:[];
+ policy.setApplied(roots,revision);
+}
+
 export function codebasePreparation(stateDir: string, policy: DevelopmentRootPolicy, gitSshCommand?: string) {
-  return { prepare: async (request: CodebasePrepareRequest) => {
+  return { describe:():import('../protocol/index.js').DeviceServiceReport=>({id:'codebase-preparation',type:'codebase_preparation',version:'1',agent_id:null,status:'ready' as const,reason:null,features:['codebase_preparation']}),prepare: async (request: CodebasePrepareRequest) => {
     const release = policy.acquire(`preparation:${request.request_id}`, 'preparation',
       request.codebases.flatMap(item => item.source.kind === 'local' ? [item.source.path] : []));
     try {

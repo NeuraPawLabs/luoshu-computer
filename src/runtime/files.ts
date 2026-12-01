@@ -107,9 +107,10 @@ export async function withOutputRoot<T>(path:string,read:(root:FileHandle)=>Prom
 export async function collectOutputFiles(outputs:string):Promise<TaskFile[]>{
  return (await collectOutputSnapshot(outputs)).files;
 }
-export async function collectOutputSnapshot(outputs:string,signal?:AbortSignal):Promise<{files:TaskFile[];source_sha256:string}>{
+export async function collectOutputSnapshot(outputs:string,signal?:AbortSignal,nativeLimit?:number):Promise<{files:TaskFile[];source_sha256:string}>{
  signal?.throwIfAborted();
  return withOutputRoot(outputs,async root=>{
+  const limit=nativeLimit??MAX_FILE_BYTES;
   const entries=(await readdir(descriptorPath(root),{withFileTypes:true})).sort((a,b)=>a.name.localeCompare(b.name));
   if(entries.length>MAX_TASK_FILES)throw new Error('Too many output files');
   const sourceNames=new Set<string>(),deliverableNames=new Set<string>();
@@ -125,6 +126,7 @@ export async function collectOutputSnapshot(outputs:string,signal?:AbortSignal):
    deliverableNames.add(normalized(name));
    return {entry,name};
   });
+  const output=(name:string,mime_type:string,bytes:Buffer):TaskFile=>nativeLimit?{name,mime_type,content_base64:bytes.toString('base64')}:taskFile(name,mime_type,bytes);
   const result:TaskFile[]=[];
   const source:Array<{path:string;mode:number;size:number;sha256:string}>=[];
   const record=(entry:ArchiveEntry)=>source.push({path:entry.path,mode:entry.mode,size:entry.bytes.length,sha256:createHash('sha256').update(entry.bytes).digest('hex')});
@@ -135,19 +137,20 @@ export async function collectOutputSnapshot(outputs:string,signal?:AbortSignal):
     const directory=await openDirectory(path);
     try{
      const archive:ArchiveEntry[]=[];
-     await readDirectory(directory,entry.name,archive,{bytes:0,entries:0},signal);
+     await readDirectory(directory,entry.name,archive,{bytes:0,entries:0},signal,limit);
      for(const item of archive)record(item);
-     result.push(taskFile(name,'application/zip',await createOutputZip(archive,MAX_FILE_BYTES)));
+     result.push(output(name,'application/zip',await createOutputZip(archive,limit)));
     }finally{await directory.close();}
    }else{
     if(entry.isSymbolicLink()||!entry.isFile())throw new Error('Output must be a regular file; symbolic links are forbidden');
-    const file=await readFileBytes(path);record({path:entry.name,...file});
-    result.push(taskFile(name,mime(name),file.bytes));
+    const file=await readFileBytes(path,limit);record({path:entry.name,...file});
+    result.push(output(name,mime(name),file.bytes));
    }
   }
   signal?.throwIfAborted();
   source.sort((a,b)=>a.path<b.path?-1:a.path>b.path?1:0);
-  return {files:taskFilesSchema.parse(result),source_sha256:createHash('sha256').update(JSON.stringify(source)).digest('hex')};
+  if(nativeLimit&&result.reduce((total,file)=>total+Buffer.byteLength(file.content_base64,'base64'),0)>limit)throw Error('Output total exceeds file limit');
+  return {files:nativeLimit?result:taskFilesSchema.parse(result),source_sha256:createHash('sha256').update(JSON.stringify(source)).digest('hex')};
  });
 }
 
@@ -157,7 +160,7 @@ function assertArchivePath(path:string,component:string):void{
  if(path.length>MAX_ARCHIVE_PATH)throw new Error('Output archive path is too long');
 }
 interface ArchiveState {bytes:number;entries:number}
-async function readDirectory(directory:FileHandle,prefix:string,output:ArchiveEntry[],state:ArchiveState,signal?:AbortSignal):Promise<void>{
+async function readDirectory(directory:FileHandle,prefix:string,output:ArchiveEntry[],state:ArchiveState,signal?:AbortSignal,limit=MAX_ARCHIVE_BYTES):Promise<void>{
  signal?.throwIfAborted();
  const entries=(await readdir(descriptorPath(directory),{withFileTypes:true})).sort((a,b)=>a.name.localeCompare(b.name));
  if(entries.length===0)output.push({path:prefix+'/',bytes:Buffer.alloc(0),mode:0o40755});
@@ -171,10 +174,10 @@ async function readDirectory(directory:FileHandle,prefix:string,output:ArchiveEn
   const path=join(descriptorPath(directory),entry.name);
   if(entry.isDirectory()){
    const child=await openDirectory(path);
-   try{await readDirectory(child,childPath,output,state,signal);}finally{await child.close();}
+   try{await readDirectory(child,childPath,output,state,signal,limit);}finally{await child.close();}
   }else{
    if(entry.isSymbolicLink()||!entry.isFile())throw new Error('Output must be a regular file; symbolic links are forbidden');
-   const file=await readFileBytes(path,MAX_ARCHIVE_BYTES-state.bytes);
+   const file=await readFileBytes(path,limit-state.bytes);
    state.bytes+=file.bytes.length;
    output.push({path:childPath,...file});
   }

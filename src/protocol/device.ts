@@ -20,10 +20,10 @@ export const deviceAgentReportSchema = z.object({
 }).strict();
 export type DeviceAgentReport = z.infer<typeof deviceAgentReportSchema>;
 
-const knownServiceTypes = new Set(['development', 'task_execution', 'assistant_engine', 'maintenance']);
+const knownServiceTypes = new Set(['codebase_preparation', 'task_execution', 'assistant_engine', 'maintenance']);
 const serviceFeatureSchema = z.enum([
   'task_scope', 'live_progress',
-  'browse', 'repository', 'native_history', 'terminal', 'codebase_preparation',
+  'codebase_preparation',
   ...requiredDeviceEngineFeatures,
   'git',
 ]);
@@ -65,7 +65,7 @@ export const deviceServiceReportSchema = z.object({
   }
   const required: Record<string, string[]> = {
     task_execution: ['task_scope', 'live_progress'],
-    development: ['browse', 'repository', 'native_history', 'terminal', 'codebase_preparation'],
+    codebase_preparation: ['codebase_preparation'],
     assistant_engine: [...requiredDeviceEngineFeatures],
     maintenance: ['git'],
   };

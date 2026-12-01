@@ -17,13 +17,13 @@ test('exports a strict development command contract with no arbitrary startup fi
   for(const action of ['git_status','git_diff','git_branch','git_commit','run_check'])expect(protocol.developmentCommandSchema.safeParse({action,path:'/tmp/project'}).success).toBe(false);
 });
 
-test('validates correlated development results and exclusive errors on the wire', () => {
+test('Engine transport rejects native development command and response envelopes', () => {
   const request = { type: 'development_request', request_id: 'r1', command: open };
-  expect(protocol.serverMessageSchema.safeParse(request).success).toBe(true);
+  expect(protocol.serverMessageSchema.safeParse(request).success).toBe(false);
   const response = { type: 'development_response', request_id: 'r1', result: { action: 'roots', roots: ['/tmp'] } };
-  expect(protocol.workerMessageSchema.safeParse(response).success).toBe(true);
+  expect(protocol.workerMessageSchema.safeParse(response).success).toBe(false);
   expect(protocol.workerMessageSchema.safeParse({ ...response, error: 'bad' }).success).toBe(false);
-  expect(protocol.workerMessageSchema.safeParse({ type: 'development_response', request_id: 'r1', error: 'bad' }).success).toBe(true);
+  expect(protocol.workerMessageSchema.safeParse({ type: 'development_response', request_id: 'r1', error: 'bad' }).success).toBe(false);
   expect(protocol.workerMessageSchema.safeParse({ ...response, result: { action: 'roots', roots: ['/tmp'], extra: true } }).success).toBe(false);
 });
 
@@ -54,11 +54,13 @@ test('validates bounded active development sessions without transcript data', ()
   ]) expect(protocol.developmentCommandSchema.safeParse(change).success || protocol.developmentResultSchema.safeParse(change).success).toBe(false);
 });
 
-test('validates scoped history requests and bounded transcript responses on the wire', () => {
+test('owner-native HTTP history contracts remain valid without Engine envelopes', () => {
   const command = { action: 'history', path: '/tmp/project', agent: 'codex', engine_session_id: 'native-1' };
   const result = { ...command, text: '用户\n之前的请求\n\nCodex\n之前的回复\n', truncated: false };
-  expect(protocol.serverMessageSchema.safeParse({ type: 'development_request', request_id: 'r1', command }).success).toBe(true);
-  expect(protocol.workerMessageSchema.safeParse({ type: 'development_response', request_id: 'r1', result }).success).toBe(true);
+  expect(protocol.developmentCommandSchema.safeParse(command).success).toBe(true);
+  expect(protocol.serverMessageSchema.safeParse({ type: 'development_request', request_id: 'r1', command }).success).toBe(false);
+  expect(protocol.developmentResultSchema.safeParse(result).success).toBe(true);
+  expect(protocol.workerMessageSchema.safeParse({ type: 'development_response', request_id: 'r1', result }).success).toBe(false);
   for (const invalid of [
     { ...command, path: '' }, { ...command, agent: 'shell' }, { ...command, engine_session_id: '../rollout.jsonl' },
     { ...command, rollout_path: '/tmp/rollout.jsonl' },
@@ -66,20 +68,20 @@ test('validates scoped history requests and bounded transcript responses on the 
   expect(protocol.developmentResultSchema.safeParse({ ...result, text: 'x'.repeat(256 * 1024 + 1) }).success).toBe(false);
 });
 
-test('accepts bounded push output events with session state and cursor sequence', () => {
+test('Engine transport rejects native terminal output envelopes', () => {
   const output = { type: 'development_output', session_id: 'session_1', sequence: 1, data: '中文\n', session: { id: 'session_1', agent: 'codex', cwd: '/tmp/project', mode: 'new', status: 'running' } };
-  expect(protocol.workerMessageSchema.safeParse(output).success).toBe(true);
+  expect(protocol.workerMessageSchema.safeParse(output).success).toBe(false);
   expect(protocol.workerMessageSchema.safeParse({ ...output, sequence: 0 }).success).toBe(false);
   expect(protocol.workerMessageSchema.safeParse({ ...output, data: 'x'.repeat(512 * 1024 + 1) }).success).toBe(false);
   expect(protocol.workerMessageSchema.safeParse({ ...output, extra: true }).success).toBe(false);
 });
 
-test('v10 rejects the retired independent configuration write paths',()=>{
+test('v11 rejects the retired independent configuration write paths',()=>{
  for(const command of [{action:'roots_update',roots:[],revision:'11111111-1111-4111-8111-111111111111'}, {action:'codex_settings_update',mode:'danger-full-access',expected_revision:'r'}]) expect(protocol.developmentCommandSchema.safeParse(command).success).toBe(false);
  expect(protocol.serverMessageSchema.safeParse({type:'worker_config_read',request_id:'old'}).success).toBe(false);
 });
 
-test('v10 configuration separates desired and actual applied revisions',()=>{
+test('v11 configuration separates desired and actual applied revisions',()=>{
  const config={name:'专用 Codex',capacity:4,agent_paths:{codex:'/opt/codex'},development_policy:{mode:'custom',roots:['/srv/code']},maintenance_roots:[],codex_sandbox:'danger-full-access'};
  const request={type:'device_configuration_request',request_id:'config_1',device_id:'device',connection_generation:2,expected_revision:'original',desired_revision:'next',config};
  expect(protocol.serverMessageSchema.safeParse(request).success).toBe(true);

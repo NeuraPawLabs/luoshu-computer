@@ -175,3 +175,10 @@ test('a native __proto__ question gets a safe public alias and replies with the 
   expect(JSON.parse(JSON.stringify(result)).answers['__proto__']).toEqual({answers:['selected']});
  }finally{bridge.close();await pending.catch(()=>{});}
 });
+
+test('answered approval outcome retains the exact one-time decision for reconnect confirmation',async()=>{
+ const events:any[]=[];const interactions=new CodexInteractions('thread','turn',event=>events.push(event));
+ const pending=interactions.handle({id:'approval',method:'item/commandExecution/requestApproval',params:{threadId:'thread',turnId:'turn',itemId:'item',command:'read'}});
+ const id=events[0].request_id;interactions.respond(id,{kind:'approval',decision:'allow_once'});await expect(pending).resolves.toEqual({decision:'accept'});interactions.resolved('approval');
+ expect(interactions.outcomes()).toEqual([{request_id:id,resolution:'answered',approval_decision:'allow_once'}]);
+});
