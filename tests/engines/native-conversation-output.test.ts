@@ -38,7 +38,7 @@ test('live message questions remain nonblocking through native progress and serv
  }finally{await f.close();}
 });
 
-test('native request answer stays unconfirmed until cleanup and exact outcome survives terminal inspection without persistence',async()=>{
+test('native request answer stays unconfirmed until cleanup and only the outcome survives terminal inspection',async()=>{
  const f=await fixture();
  try{
   const request=f.service.serverRequest({id:'native-original',method:'item/tool/requestUserInput',params:{threadId:'thread',turnId:'turn',itemId:'native-question',isBlocking:true,questions:[{id:'native-q',question:'Continue?',options:null}]}});void request.catch(()=>{});
@@ -49,6 +49,7 @@ test('native request answer stays unconfirmed until cleanup and exact outcome su
   f.service.notification('turn/completed',{threadId:'thread',turn:{id:'turn',status:'completed',items:[]}});
   expect(await f.service.handle({action:'inspect',...f.control})).toMatchObject({state:'completed',attached:false,interactions:[],interaction_outcomes:[{request_id:prompt.request_id,resolution:'answered'}]});
   for(const table of ['codex_native_sessions','codex_native_submissions'])expect(JSON.stringify(f.db.prepare(`SELECT * FROM ${table}`).all())).not.toContain(prompt.request_id);
+  expect(new CodexSessionStore(f.db).interactionReceipts('submission')).toEqual([{request_id:prompt.request_id,resolution:'answered'}]);
  }finally{await f.close();}
 });
 

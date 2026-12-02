@@ -36,6 +36,11 @@ export function attachAssistantEngine(options:{client:WorkerClient;stateDir:stri
  client.assistantEngineActiveCount=()=>store.activeCount()+files.activeCount();
  const unloadIdle=()=>service.releaseIdle();
  client.onAssistantEngineDisconnected=()=>service.disconnect();
+ let sweeping:Promise<void>|undefined;
+ const sweep=()=>{
+  if(!closed&&!sweeping)sweeping=files.sweepTransferCaches().catch(()=>{console.warn('Native file transfer cache cleanup failed');}).finally(()=>{sweeping=undefined;});
+ };
+ const cacheTimer=setInterval(sweep,60_000);cacheTimer.unref();sweep();
  let closing:Promise<void>|undefined;
- return{service,store,unloadIdle,audit:()=>pool.audit(options.workerId),describe:():DeviceServiceReport=>({id:'assistant-engine',type:'assistant_engine',version:'1',agent_id:'codex',status:closed||!executable?'unavailable':'ready',reason:closed?'engine_closed':!executable?'agent_not_detected':null,features:[...requiredDeviceEngineFeatures]}),applyConfig(config:{agent_paths?:Partial<Record<'codex'|'opencode',string>>}){executable=config.agent_paths?.codex;pool.setExecutable(executable);},close(){if(closing)return closing;closed=true;closing=(async()=>{await service.close();await pool.close();client.onAssistantEngineRequest=undefined;client.onAssistantEngineDisconnected=undefined;})();return closing;}};
+ return{service,store,unloadIdle,audit:()=>pool.audit(options.workerId),describe:():DeviceServiceReport=>({id:'assistant-engine',type:'assistant_engine',version:'1',agent_id:'codex',status:closed||!executable?'unavailable':'ready',reason:closed?'engine_closed':!executable?'agent_not_detected':null,features:[...requiredDeviceEngineFeatures]}),applyConfig(config:{agent_paths?:Partial<Record<'codex'|'opencode',string>>}){executable=config.agent_paths?.codex;pool.setExecutable(executable);},close(){if(closing)return closing;closed=true;clearInterval(cacheTimer);closing=(async()=>{await sweeping;await service.close();await pool.close();client.onAssistantEngineRequest=undefined;client.onAssistantEngineDisconnected=undefined;})();return closing;}};
 }

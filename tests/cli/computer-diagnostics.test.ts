@@ -2,7 +2,7 @@ import { expect, test } from 'vitest';
 import { computerDoctor, computerStatus, uninstallComputer } from '../../src/cli/diagnostics.js';
 import { COMPUTER_VERSION } from '../../src/cli/version.js';
 
-test('doctor distinguishes missing service, unreachable Core, and missing Agents', async () => {
+test('doctor distinguishes missing service, unreachable Engine, and missing Agents', async () => {
   const checks = await computerDoctor({
     paths: { root: '/tmp/luoshu', state: '/tmp/luoshu/state', versions: '/tmp/luoshu/versions', current: '/tmp/luoshu/current', executable: '/tmp/bin/luoshu-computer', service: '/tmp/service' },
     serviceState: 'missing', fetchImpl: async () => { throw new Error('offline'); }, probe: async () => undefined,

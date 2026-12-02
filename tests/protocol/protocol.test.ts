@@ -3,7 +3,7 @@ import { deviceObservationSchema, taskFilesSchema, workerEventSchema, workerMess
 const report={protocol_version: 11,report_revision:1,platform:{os:'linux',arch:'x64',computer_version:'0.1.0'},software:[],agents:[],services:[],git_credentials:[]};
 test('requires v11 reports without local authority fields',()=>{
  expect(deviceObservationSchema.safeParse(report).success).toBe(true);
- for(const changed of [{protocol_version:5},{protocol_version:undefined},{agents:undefined},{scopes:['personal']},{default_agent:'codex'},{runtimes:['codex']}])expect(deviceObservationSchema.safeParse({...report,...changed}).success).toBe(false);
+ for(const changed of [{protocol_version:5},{protocol_version:10},{protocol_version:undefined},{agents:undefined},{scopes:['personal']},{default_agent:'codex'},{runtimes:['codex']}])expect(deviceObservationSchema.safeParse({...report,...changed}).success).toBe(false);
 });
 test('authentication requires a current report and events require positive sequence',()=>{
  expect(workerMessageSchema.safeParse({type:'auth',worker_id:'a',signature:'sig'}).success).toBe(false);

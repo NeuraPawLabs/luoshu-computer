@@ -114,7 +114,7 @@ test('native session cannot start or resume with an inherited colliding permissi
  const service=new CodexSessionService(store,()=>withNativePolicy(rpc.client));
  try{
   await expect(service.submit(submission())).rejects.toThrow(/collides/);
-  expect(rpc.calls).toEqual([]);expect(store.active('session')?.status).toBe('unknown');
+  expect(rpc.calls).toEqual([]);expect(store.notDispatched('submission')).toBe(true);expect(store.active('session')).toBeUndefined();
  }finally{db.close();}
 });
 test('prepared empty native thread is used in-place instead of resuming an unavailable rollout',async()=>{
@@ -173,7 +173,7 @@ test('real native loaded-thread behavior returning its old profile cannot start 
   rpc.client.resumeThread=async()=>({id:first.native_thread_id,policy:saved,activePermissionProfile:{id:saved.permissions.id,extends:null},runtimeWorkspaceRoots:[saved.cwd]});
   await expect(service.submit({...submission('second'),resources:{read:[],write:['/state/second']}})).rejects.toThrow(/profile identity/);
   expect(rpc.calls.filter(c=>c[0]==='turn/start')).toHaveLength(1);
-  expect(store.session('session')?.native_status).toBe('unknown');expect(store.submission('second')?.status).toBe('unknown');
+  expect(store.session('session')?.native_status).toBe('unknown');expect(store.notDispatched('second')).toBe(true);
   expect(JSON.parse(store.session('session')!.policy_json!)).toEqual(saved);
  }finally{db.close();}
 });
@@ -245,8 +245,8 @@ test('lost thread acknowledgement never causes a new thread or turn on retry',as
  const db=new Database(':memory:'),store=new CodexSessionStore(db),rpc=fakeRpc();let calls=0;
  rpc.client.startThread=async()=>{calls++;throw Object.assign(Error('lost response'),{code:'CODEX_RPC_UNKNOWN'});};
  try{const service=new CodexSessionService(store,()=>withNativePolicy(rpc.client));await expect(service.submit(submission())).rejects.toThrow();
-  expect(store.submission('submission')).toMatchObject({status:'unknown'});
-  await expect(service.submit(submission())).rejects.toMatchObject({code:'CODEX_SUBMISSION_UNKNOWN'});
+  expect(store.notDispatched('submission')).toBe(true);expect(store.session('session')?.native_status).toBe('unknown');
+  await expect(service.submit(submission())).rejects.toMatchObject({code:'DEVICE_AGENT_NOT_DISPATCHED'});
   await expect(service.submit(submission('next'))).rejects.toMatchObject({code:'CODEX_SESSION_BUSY'});expect(calls).toBe(1);
  }finally{db.close();}
 });

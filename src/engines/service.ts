@@ -1,4 +1,4 @@
-import {engineWireRequestSchema,type EngineWireResponse,type EngineSubmission,type EngineEventPayload,type EngineWireEvent,type CodexSandboxMode,type EngineInteractionOutcome} from '../protocol/index.js';
+import {engineWireRequestSchema,type EngineWireResponse,type EngineSubmission,type EngineEventPayload,type EngineWireEvent,type CodexSandboxMode} from '../protocol/index.js';
 import {randomUUID,createHash} from 'node:crypto';
 import {isDeepStrictEqual} from 'node:util';
 import type {CodexAppServerClient,CodexRpcServerRequest} from './codex-rpc.js';
@@ -39,9 +39,8 @@ export class CodexEngineService {
  private readonly unsubscribeRoots:()=>void;
  private readonly sessions:CodexSessionService;
  private readonly active=new Map<string,ActiveTurn>();
- // Public confirmations only, retained in memory across terminal inspection.
- private readonly interactionReceipts=new Map<string,{sessionId:string;outcomes:EngineInteractionOutcome[]}>();
  private readonly terminalControls=new Map<string,Promise<unknown>>();
+ private readonly startup:Promise<void>;
  private idleTimer?:ReturnType<typeof setTimeout>;
  private idleRelease?:Promise<boolean>;
  private cleanupBarrier?:Promise<void>;
@@ -82,13 +81,18 @@ export class CodexEngineService {
    const roots=options.rootPolicy!.roots();
    for(const s of this.rootSubmissions.values())if(s.codebases?.some(c=>c.source.kind==='local'&&!roots.some(r=>containsDirectory(r,c.source.kind==='local'?c.source.path:''))))this.stopRevokedRoots(s);
   })??(()=>{});
+  this.store.rejectInterruptedPreparations();
+  const cleanup:Promise<void>[]=[];
   for(const identity of options.files?.pending()??[]){
-   const s=this.store.metadata(identity.engine_session_id,identity.submission_id);this.reserveRoots(s,true);
+   const s=this.store.metadata(identity.engine_session_id,identity.submission_id);
+   if(this.store.notDispatched(identity.submission_id)){cleanup.push(options.files!.cancelPreparation(identity));continue;}
+   this.reserveRoots(s,true);
    if(!this.store.submission(s.submission_id)){
     if(this.store.preparationState(s)==='cancelling')this.stopRevokedRoots(s);
     else{const deadline=this.store.preparationDeadline(s.submission_id);if(deadline!==null)this.armPreparationLease(s,deadline);}
    }
   }
+  this.startup=Promise.all(cleanup).then(()=>{},error=>{this.cleanupFailure=error;});
  }
  private clearPreparationLease(id:string){const timer=this.preparationTimers.get(id);if(timer)clearTimeout(timer);this.preparationTimers.delete(id);}
  private armPreparationLease(s:EngineSubmission,deadline:number){
@@ -118,7 +122,7 @@ export class CodexEngineService {
    this.store.cancelPreparation(submission);
    if(submission.codebases?.length)await this.options.codebases?.cancel({engine_session_id:submission.engine_session_id,run_id:submission.run_id,submission_id:submission.submission_id});
    await Promise.allSettled([...(this.preparations.get(submission.submission_id)??[])]);
-   this.options.files?.cancelPreparation({engine_session_id:submission.engine_session_id,run_id:submission.run_id,submission_id:submission.submission_id});
+   await this.options.files?.cancelPreparation({engine_session_id:submission.engine_session_id,run_id:submission.run_id,submission_id:submission.submission_id});
    this.releaseRoots(submission.submission_id);return;
   }
   const active=row.native_thread_id?this.active.get(row.native_thread_id):undefined;
@@ -129,7 +133,7 @@ export class CodexEngineService {
  async handle(raw:unknown):Promise<EngineWireResponse>{
   const generation=this.options.generation?.()??1,epoch=this.epoch;
   const assertCurrent=()=>{if(this.closing||this.closed)throw Error('Codex engine is closing');if(this.options.authorized?.()===false||generation!==(this.options.generation?.()??1)||epoch!==this.epoch)throw Error('Codex engine connection authority or generation changed');};
-  assertCurrent();if(this.idleRelease)await this.idleRelease;assertCurrent();
+  assertCurrent();await this.startup;if(this.idleRelease)await this.idleRelease;assertCurrent();
   while(this.cleanupBarrier){await this.cleanupBarrier.catch(()=>{});assertCurrent();}
   if(this.cleanupFailure&&engineWireRequestSchema.parse(raw).action!=='session_close')throw this.cleanupFailure;
   this.clearIdleTimer();
@@ -167,7 +171,6 @@ export class CodexEngineService {
     const remove=async()=>{
      cleanupCurrent();await this.options.cleanupOwned?.(request.engine_session_id,cleanupCurrent);cleanupCurrent();
      this.store.finishSessionClose(request.engine_session_id,()=>{cleanupCurrent();this.options.finalizeCleanup?.(request.engine_session_id);cleanupCurrent();});
-     for(const [id,value] of this.interactionReceipts)if(value.sessionId===request.engine_session_id)this.interactionReceipts.delete(id);
     };
     if(this.options.cleanupOwned){
      if(!this.options.quiesce)throw Error('Native cleanup quiescence is unavailable');
@@ -200,8 +203,12 @@ export class CodexEngineService {
   if(request.action==='workspace_cancel'){
    const s=request.submission;
    if(s.binding.engine.device_id!==this.workerId)throw Error('Native cancellation targets another Worker');
-   if(this.store.submission(s.submission_id))throw Error('Native submission may have started; preparation cancellation is forbidden');
-   await this.stopRootWork(s);assertCurrent();
+   this.store.cancelPreparation(s);
+   this.clearPreparationLease(s.submission_id);
+   await this.options.codebases?.cancel({engine_session_id:s.engine_session_id,run_id:s.run_id,submission_id:s.submission_id});
+   await Promise.allSettled([...(this.preparations.get(s.submission_id)??[])]);assertCurrent();
+   await this.options.files?.cancelPreparation({engine_session_id:s.engine_session_id,run_id:s.run_id,submission_id:s.submission_id});
+   this.releaseRoots(s.submission_id);
    const session=this.store.session(s.engine_session_id);
    return{action:'workspace_cancel',request_id:request.request_id,engine_session_id:s.engine_session_id,run_id:s.run_id,submission_id:s.submission_id,authorization_revision:s.binding.authorization_revision,session_state:session?.native_status??'missing',native:session?.native_thread_id?{native_thread_id:session.native_thread_id,session_tree_id:session.session_tree_id}:null};
   }
@@ -226,7 +233,7 @@ export class CodexEngineService {
    let prepared:PreparedNativeCodebases;
    if(this.store.submission(s.submission_id))prepared=await this.options.codebases.prepared(identity,assertCurrent);
    else{
-    await this.options.files.prepare({cwd,...identity,input_files:files});assertCurrent();
+    this.options.files.plan({cwd,...identity,input_files:files});assertCurrent();
     prepared=await this.options.codebases.prepare({...identity,codebases:s.codebases},assertCurrent);
    }
    assertCurrent();
@@ -249,17 +256,6 @@ export class CodexEngineService {
    const sessionId=request.engine_session_id;const native=await this.sessions.prepare({session_key:sessionId,binding:request.binding,execution_workspace_id:request.execution_workspace_id,developer_instructions:request.developer_instructions,...(resources?{resources:{read:resources.read,write:resources.write,resourceRoot:resources.workspace.path}}:{})},assertCurrent);
    return{action:'session_prepare',request_id:request.request_id,engine_session_id:sessionId,native:{native_thread_id:native.native_thread_id,session_tree_id:native.session_tree_id}};
   }
-  if(request.action==='input_chunk'){
-   const s=request.submission,binding=s.binding,session=this.store.session(s.engine_session_id);
-   if(!this.options.files||!session||binding.engine.device_id!==this.workerId||s.engine_session_id!==request.engine_session_id||s.submission_id!==request.submission_id||s.run_id!==request.run_id||binding.authorization_revision!==request.authorization_revision||s.input_files_sha256!==createHash('sha256').update(JSON.stringify(request.manifest)).digest('hex'))throw Error('Native input transport identity mismatch');
-   this.options.files.assertSubmissionAllowed(s.engine_session_id,s.run_id,s.submission_id);
-   if(!this.options.files.hasIntent(s.engine_session_id,s.run_id,s.submission_id)&&this.store.activeCount()+this.options.files.activeCount()+(this.options.otherActiveCount?.()??0)>=(this.options.capacity?.()??1))throw Error('Worker assistant engine capacity is full');
-   this.store.registerSubmission(s);
-   if(!this.store.submission(s.submission_id))this.armPreparationLease(s,this.store.renewPreparation(s,request.lease_ms));
-   await this.options.files.prepare({cwd:session.cwd,engine_session_id:s.engine_session_id,run_id:s.run_id,submission_id:s.submission_id,input_files:request.manifest});assertCurrent();
-   this.options.files.inputChunk({...request,manifest:request.manifest});
-   const {submission:_submission,manifest:_manifest,content_base64:_bytes,lease_ms:_lease,...receipt}=request;return receipt;
-  }
   if(request.action==='submit'){
    if(this.preparations.get(request.submission.submission_id)?.size)throw Error('Native workspace preparation is pending');
    if(createHash('sha256').update(JSON.stringify(request.input)).digest('hex')!==request.submission.input_sha256)throw Error('Codex submission input digest mismatch');
@@ -268,15 +264,31 @@ export class CodexEngineService {
    if(files.length&&!this.options.files)throw Error('Native input file service unavailable');
    const binding=request.submission.binding; if(binding.engine.device_id!==this.workerId)throw Error('Engine request targets another Worker');
    const session=this.store.session(request.submission.engine_session_id);if(!session?.native_thread_id)throw Error('Codex session is not prepared');
-   this.options.files?.assertSubmissionAllowed(request.submission.engine_session_id,request.submission.run_id,request.submission.submission_id);
-   if(!this.store.submission(request.submission.submission_id)&&!this.options.files?.hasIntent(request.submission.engine_session_id,request.submission.run_id,request.submission.submission_id)&&this.store.activeCount()+(this.options.files?.activeCount()??0)+(this.options.otherActiveCount?.()??0)>=(this.options.capacity?.()??1)){
-    const error=Error('Worker assistant engine capacity is full');
-    // Only this pre-reservation refusal proves that no Core turn started.
-    // Unknown receipts and failures after reservation must never be replayed.
-    throw Object.assign(error,{code:'DEVICE_AGENT_CAPACITY_UNAVAILABLE',retryable:true});
-   }
+   const assertCapacity=()=>{
+    this.options.files?.assertSubmissionAllowed(request.submission.engine_session_id,request.submission.run_id,request.submission.submission_id);
+    if(!this.store.submission(request.submission.submission_id)&&!this.options.files?.hasIntent(request.submission.engine_session_id,request.submission.run_id,request.submission.submission_id)&&
+     this.store.activeCount()+(this.options.files?.activeCount()??0)+(this.options.otherActiveCount?.()??0)>=(this.options.capacity?.()??1))
+     throw Object.assign(Error('Worker assistant engine capacity is full'),{code:'DEVICE_AGENT_CAPACITY_UNAVAILABLE',retryable:true});
+   };
+   assertCapacity();
+   if(!this.store.submission(request.submission.submission_id))await this.sessions.assertCurrentRuntime(this.workerId,assertCurrent);
+   assertCurrent();assertCapacity();
    this.store.registerSubmission(request.submission);
-   if(!this.store.submission(request.submission.submission_id))this.assertPreparationAuthority(request.submission.submission_id);
+   if(request.submission.codebases?.length&&!this.store.submission(request.submission.submission_id))this.assertPreparationAuthority(request.submission.submission_id);
+   let paths:Awaited<ReturnType<NativeRunFiles['prepare']>>|undefined;
+   if(this.options.files&&!this.store.submission(request.submission.submission_id)){
+    const identity={engine_session_id:request.submission.engine_session_id,run_id:request.submission.run_id,submission_id:request.submission.submission_id};
+    try{
+     paths=await this.options.files.prepare({cwd:session.cwd,...identity,input_files:files});
+     assertCurrent();this.assertPreparationAuthority(identity.submission_id);
+    }catch(error){
+     if(!this.store.submission(identity.submission_id)){
+      await this.stopRootWork(request.submission);
+      throw Object.assign(Error('Native input verification failed before the turn started',{cause:error}),{code:'DEVICE_AGENT_NOT_DISPATCHED'});
+     }
+     throw error;
+    }
+   }
    let releaseAcknowledgement!:()=>void;const acknowledged=new Promise<void>(resolve=>releaseAcknowledgement=resolve);
    const state:ActiveTurn={submission:request.submission,threadId:session.native_thread_id,turnId:null,acknowledged,releaseAcknowledgement,projection:null,interactions:null,early:[],generation:this.options.generation?.()??1,deadline:Date.now()+request.lease_ms,stopped:false};
    const previous=this.active.get(session.native_thread_id);
@@ -289,12 +301,20 @@ export class CodexEngineService {
      resources=await this.options.codebases.prepared({engine_session_id:request.submission.engine_session_id,submission_id:request.submission.submission_id,run_id:request.submission.run_id},assertCurrent);assertCurrent();
     }
     if(!this.options.files)return request.input;
-    this.options.files.assertInputsComplete({engine_session_id:request.submission.engine_session_id,run_id:request.submission.run_id,submission_id:request.submission.submission_id},files);
-    const paths=await this.options.files.prepare({cwd:session.cwd,engine_session_id:request.submission.engine_session_id,run_id:request.submission.run_id,submission_id:request.submission.submission_id,input_files:files});
+    if(!paths)throw Error('Native input files were not verified before starting');
     if(state.stopped||Date.now()>=state.deadline||this.options.authorized?.()===false||state.generation!==(this.options.generation?.()??1))throw Error('Native file preparation authority expired');
     return[{type:'text',text:JSON.stringify({luoshu_run:{run_id:request.submission.run_id,inputs:paths.inputs,input_files:files.map(f=>f.name),outputs:paths.outputs,...(resources?{codebases:resources.workspace.codebases.map(c=>({...c,commit_owner:c.access_mode==='read'?null:resources!.assignments.find(a=>a.id===c.id)!.root_path==='.'?'agent':'worker'}))}:{})},instructions:'Place this Run deliverables under its outputs directory. Subdirectories are supported and delivered as ZIP archives. Do not reuse earlier Run outputs as new deliverables. For Codebases with commit_owner=worker, edit only checkout_path; do not access parent repository metadata or commit. Worker delivery will snapshot those scoped file changes into the assigned branch.'})},...request.input];
    }});}
-   catch(error){if(this.store.submission(request.submission.submission_id))this.clearPreparationLease(request.submission.submission_id);state.stopped=true;state.releaseAcknowledgement();if(this.active.get(state.threadId)===state){if(state.leaseTimer)clearTimeout(state.leaseTimer);this.active.delete(state.threadId);}throw error;}
+   catch(error){
+    const submissionId=request.submission.submission_id;
+    if(this.store.submission(submissionId))this.clearPreparationLease(submissionId);
+    state.stopped=true;state.releaseAcknowledgement();if(this.active.get(state.threadId)===state){if(state.leaseTimer)clearTimeout(state.leaseTimer);this.active.delete(state.threadId);}
+    if(this.store.notDispatched(submissionId)){
+     await this.options.files?.cancelPreparation({engine_session_id:request.submission.engine_session_id,run_id:request.submission.run_id,submission_id:submissionId});
+     this.releaseRoots(submissionId);
+    }
+    throw error;
+   }
    this.clearPreparationLease(request.submission.submission_id);
    if(this.active.get(state.threadId)===state){
     state.turnId=result.turn_id;state.projection=new CodexTurnProjection(result.native_thread_id,result.turn_id);
@@ -330,6 +350,22 @@ export class CodexEngineService {
    }
    return{action:'submit',request_id:request.request_id,engine_session_id:request.submission.engine_session_id,turn_id:result.turn_id};
   }
+  if(request.action==='input_chunk'){
+   const {submission,manifest,content_base64,lease_ms:_lease,...chunk}=request;
+   if(submission.engine_session_id!==chunk.engine_session_id||submission.run_id!==chunk.run_id||submission.submission_id!==chunk.submission_id||
+    submission.binding.authorization_revision!==chunk.authorization_revision||submission.binding.engine.device_id!==this.workerId||
+    submission.input_files_sha256!==createHash('sha256').update(JSON.stringify(manifest)).digest('hex'))throw Error('Native input transfer scope or manifest mismatch');
+   const session=this.store.session(chunk.engine_session_id);
+   if(!this.options.files||!session?.native_thread_id||!isDeepStrictEqual(this.store.binding(chunk.engine_session_id),submission.binding)||this.store.submission(chunk.submission_id))throw Error('Native input transfer has no prepared authority');
+   this.options.files.assertSubmissionAllowed(chunk.engine_session_id,chunk.run_id,chunk.submission_id);
+   const reserved=this.options.files.hasIntent(chunk.engine_session_id,chunk.run_id,chunk.submission_id);
+   if(!reserved&&this.store.activeCount()+this.options.files.activeCount()+(this.options.otherActiveCount?.()??0)>=(this.options.capacity?.()??1))throw Error('Worker assistant engine capacity is full');
+   this.store.registerSubmission(submission);
+   this.assertPreparationAuthority(chunk.submission_id);
+   this.armPreparationLease(submission,this.store.renewPreparation(submission,request.lease_ms));
+   await this.options.files.writeInput({engine_session_id:chunk.engine_session_id,run_id:chunk.run_id,submission_id:chunk.submission_id,cwd:session.cwd,input_files:manifest},chunk.file_key,chunk.offset,Buffer.from(content_base64,'base64'),assertCurrent);
+   return chunk;
+  }
   const metadata=this.store.metadata(request.engine_session_id,request.submission_id);
   if(metadata.run_id!==request.run_id||metadata.binding.authorization_revision!==request.authorization_revision||metadata.binding.engine.device_id!==this.workerId)throw Error('Codex control request identity mismatch');
   if(request.action==='inspect'){
@@ -337,13 +373,7 @@ export class CodexEngineService {
    if(!row||row.session_key!==request.engine_session_id)throw Error('Native submission identity missing');
    const state=row.native_thread_id?this.active.get(row.native_thread_id):null;
    const attached=Boolean(state&&!state.stopped&&Date.now()<state.deadline&&state.submission.submission_id===request.submission_id&&state.generation===(this.options.generation?.()??1)&&state.turnId===row.turn_id);
-   return{...request,native:row.native_thread_id?{native_thread_id:row.native_thread_id,turn_id:row.turn_id}:session?.native_thread_id?{native_thread_id:session.native_thread_id,turn_id:null}:null,state:row.status,attached,event_sequence:this.store.eventSequence(row.submission_id),interactions:attached?state!.interactions?.snapshot()??[]:[],interaction_outcomes:structuredClone(this.interactionReceipts.get(row.submission_id)?.outcomes??[])};
-  }
-  if(request.action==='output_chunk'){
-   if(!this.options.files)throw Error('Native delivery unavailable');return {...request,content_base64:await this.options.files.outputChunk(request,request.delivery_id,request.file_key,request.offset)};
-  }
-  if(request.action==='release_delivery'){
-   if(!this.options.files)throw Error('Native delivery unavailable');await this.options.files.releaseDelivery(request,request.delivery_id,request.package_sha256);assertCurrent();return request;
+   return{...request,native:row.native_thread_id?{native_thread_id:row.native_thread_id,turn_id:row.turn_id}:session?.native_thread_id?{native_thread_id:session.native_thread_id,turn_id:null}:null,state:row.status,attached,event_sequence:this.store.eventSequence(row.submission_id),interactions:attached?state!.interactions?.snapshot()??[]:[],interaction_outcomes:this.store.interactionReceipts(row.submission_id)};
   }
   if(request.action==='collect_result'){
    if(!this.options.files||!this.store.result(request.engine_session_id,request.submission_id))throw Error('Native delivery requires a terminal execution and file service');
@@ -353,6 +383,18 @@ export class CodexEngineService {
     const cached=this.options.files!.cached(request.engine_session_id,request.run_id,request.submission_id);if(cached)return{...request,delivery:cached};
     await this.sessions.assertQuiescent(request.engine_session_id,request.submission_id,assertCurrent);assertCurrent();
     const delivery=await this.options.files!.collect(request.engine_session_id,request.run_id,request.submission_id,assertCurrent);assertCurrent();this.releaseRoots(request.submission_id);return{...request,delivery};
+   });
+  }
+  if(request.action==='output_chunk'){
+   if(!this.options.files)throw Error('Native file service unavailable');
+   const bytes=await this.options.files.outputChunk(request,request.delivery_id,request.file_key,request.offset,assertCurrent);
+   return {...request,content_base64:bytes.toString('base64')};
+  }
+  if(request.action==='release_delivery'){
+   if(!this.options.files)throw Error('Native file service unavailable');
+   return this.terminalControl(request.engine_session_id,async()=>{
+    await this.options.files!.releaseDelivery(request,request.delivery_id,request.package_sha256,assertCurrent);
+    return request;
    });
   }
   if(request.action==='renew'||request.action==='result'){
@@ -406,6 +448,7 @@ export class CodexEngineService {
    const {response:_response,...receipt}=request;return receipt;
   }
   if(this.store.binding(request.engine_session_id).engine.device_id!==this.workerId)throw Error('Foreign Worker binding');
+  if(this.store.notDispatched(request.submission_id)||!this.store.submission(request.submission_id)&&this.store.preparationState(metadata)==='cancelling')return{...request,status:'not_dispatched'};
   const active=this.store.active(request.engine_session_id);if(active&&active.submission_id!==request.submission_id)throw Error('Codex reconciliation targets another submission');
   return{...request,status:await this.sessions.reconcile(request.engine_session_id,assertCurrent)};
  }
@@ -522,13 +565,13 @@ export class CodexEngineService {
  close():Promise<void>{
   if(this.closePromise)return this.closePromise;
   this.closing=true;this.clearIdleTimer();this.unsubscribeRoots();for(const id of this.preparationTimers.keys())this.clearPreparationLease(id);
-  this.closePromise=(async()=>{await this.idleRelease?.catch(()=>{});await this.disconnect();await Promise.allSettled([...this.requests,...this.terminalControls.values()]);this.nativeConnectionLost();for(const id of this.rootActivities.keys())this.releaseRoots(id);this.closed=true;})();
+  this.closePromise=(async()=>{await this.startup;await this.idleRelease?.catch(()=>{});await this.disconnect();await Promise.allSettled([...this.requests,...this.terminalControls.values()]);this.nativeConnectionLost();for(const id of this.rootActivities.keys())this.releaseRoots(id);this.closed=true;})();
   return this.closePromise;
  }
  private async stop(state:ActiveTurn):Promise<void>{
   state.stopped=true;state.checks?.close();state.releaseAcknowledgement();if(state.leaseTimer)clearTimeout(state.leaseTimer);state.interactions?.close();state.taskTools?.close();state.titleTools?.close();state.knowledgeTools?.close();
   if(state.turnId){try{await this.sessions.interrupt(state.submission.engine_session_id,state.turnId);}catch{this.store.unknown(state.submission.submission_id);}}
-  else this.store.unknown(state.submission.submission_id);
+  else if(!this.store.rejectBeforeDispatch(state.submission.submission_id))this.store.unknown(state.submission.submission_id);
  }
  private renewLease(state:ActiveTurn,duration:number){
   if(state.leaseTimer)clearTimeout(state.leaseTimer);state.deadline=Date.now()+duration;
@@ -536,8 +579,8 @@ export class CodexEngineService {
  }
  private publish(state:ActiveTurn,event:EngineEventPayload){
   if(event.kind==='interaction.resolved'){
-   const id=state.submission.submission_id,entry=this.interactionReceipts.get(id)??{sessionId:state.submission.engine_session_id,outcomes:[]};
-   entry.outcomes.push({request_id:event.request_id,resolution:event.resolution,...(event.approval_decision?{approval_decision:event.approval_decision}:{})});this.interactionReceipts.set(id,entry);
+   const {kind:_kind,...receipt}=event;
+   this.store.recordInteraction(state.submission.engine_session_id,state.submission.submission_id,state.turnId!,receipt);
   }
   const packet=this.eventPacket(state,event);
   try{void Promise.resolve(this.options.emit?.(packet)).catch(()=>{/* Durable final result remains available for reconciliation. */});}catch{/* Durable final result remains available for reconciliation. */}

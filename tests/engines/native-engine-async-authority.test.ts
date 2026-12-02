@@ -40,7 +40,7 @@ test.each(['generation','disconnect'] as const)('%s during thread policy revalid
   const pending=f.service.handle(f.submit);void pending.catch(()=>{});await expect.poll(()=>entered).toBe(true);
   if(loss==='generation')f.change();else await f.service.disconnect();
   gate.release();await expect(pending).rejects.toThrow(/authority|generation|connection/i);expect(f.calls).not.toContain('turn/start');
-  expect(f.store.submission('submission')?.status).toBe('unknown');
+  expect(f.store.submission('submission')?.status).toBe('failed');expect(f.store.notDispatched('submission')).toBe(true);
  }finally{gate.release();await f.close();}
 });
 
@@ -80,8 +80,8 @@ test('close drains an in-flight preparation and rejects new requests without cre
 
 test.each(['generation','close'] as const)('%s during file collection cannot publish a delivery packet',async loss=>{
  const f=await fixture(),gate=barrier();let closing:Promise<void>|undefined;
- const collect=outputFiles.collectOutputSnapshot;let entered=false;
- const spy=vi.spyOn(outputFiles,'collectOutputSnapshot').mockImplementation(async(...args)=>{const snapshot=await collect(...args);entered=true;await gate.promise;return snapshot;});
+ const collect=outputFiles.visitOutputSnapshot;let entered=false;
+ const spy=vi.spyOn(outputFiles,'visitOutputSnapshot').mockImplementation(async(...args)=>{const snapshot=await collect(...args);entered=true;await gate.promise;return snapshot;});
  try{
   await f.service.handle(f.prepare);await f.service.handle(f.submit);f.terminal();
   const pending=f.service.handle({action:'collect_result',...f.control});void pending.catch(()=>{});

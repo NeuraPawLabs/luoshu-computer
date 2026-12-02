@@ -93,8 +93,8 @@ test('native submit cannot race a replay that is still staging its workspace',as
  try{
   await f.service.handle(f.prepare);
   await f.service.handle({action:'session_prepare',request_id:'p',engine_session_id:'session',binding:f.submission.binding,execution_workspace_id:'session',developer_instructions:'custom',resources:{run_id:'run',submission_id:'submission'}});
-  let entered=false;const original=f.files.prepare.bind(f.files);
-  vi.spyOn(f.files,'prepare').mockImplementation(async(input)=>{entered=true;await gate;return original(input);});
+  let entered=false;const original=f.codebases.prepare.bind(f.codebases);
+  vi.spyOn(f.codebases,'prepare').mockImplementation(async(...input)=>{entered=true;await gate;return original(...input);});
   const preparing=f.service.handle(f.prepare);void preparing.catch(()=>{});
   await expect.poll(()=>entered).toBe(true);
   const sending=f.service.handle({action:'submit',request_id:'s',submission:f.submission,input:f.input,lease_ms:120000}).then(()=>({kind:'sent'}),error=>({kind:'error',message:String(error)}));
@@ -292,8 +292,7 @@ test('preparation lease expiry is durable and releases capacity only after pendi
   expect(f.files.activeCount()).toBe(1);
   await expect(f.service.handle(renew)).rejects.toThrow(/cancel|expir/i);
   release();await expect(preparing).rejects.toThrow(/cancel|expir/i);
-  await new Promise(resolve=>setImmediate(resolve));
-  expect(f.files.activeCount()).toBe(0);expect(f.starts()).toBe(0);
+  vi.useRealTimers();await expect.poll(()=>f.files.activeCount()).toBe(0);expect(f.starts()).toBe(0);
  }finally{release();await f.close();vi.useRealTimers();}
 });
 test('preparation renewal survives its original deadline and then yields to native turn authority',async()=>{
@@ -316,7 +315,7 @@ test('malformed native input cannot disarm a pending preparation lease',async()=
   await f.service.handle({action:'session_prepare',request_id:'p',engine_session_id:'session',binding:f.submission.binding,execution_workspace_id:'session',developer_instructions:'custom',resources:{run_id:'run',submission_id:'submission'}});
   await expect(f.service.handle({action:'submit',request_id:'s',submission:f.submission,input:[{type:'text',text:'changed'}],lease_ms:120000})).rejects.toThrow(/digest/i);
   await vi.advanceTimersByTimeAsync(101);
-  await expect(f.service.handle({action:'workspace_inspect',request_id:'i',submission:f.submission})).resolves.toMatchObject({state:'cancelled'});
+  vi.useRealTimers();await expect.poll(()=>f.service.handle({action:'workspace_inspect',request_id:'i',submission:f.submission})).toMatchObject({state:'cancelled'});
   expect(f.files.activeCount()).toBe(0);
  }finally{await f.close();vi.useRealTimers();}
 });
@@ -336,7 +335,7 @@ test('failed reservation of an unknown native session leaves the preparation exp
   f.db.prepare("UPDATE codex_native_sessions SET thread_id='lost-thread',native_status='unknown'").run();
   await expect(f.service.handle({action:'submit',request_id:'s',submission:f.submission,input:f.input,lease_ms:120000})).rejects.toThrow(/active|unresolved/i);
   await vi.advanceTimersByTimeAsync(101);
-  await expect(f.service.handle({action:'workspace_inspect',request_id:'i',submission:f.submission})).resolves.toMatchObject({state:'cancelled',session_state:'unknown'});
+  vi.useRealTimers();await expect.poll(()=>f.service.handle({action:'workspace_inspect',request_id:'i',submission:f.submission})).toMatchObject({state:'cancelled',session_state:'unknown'});
  }finally{await f.close();vi.useRealTimers();}
 });
 test('reopened Worker preserves the original preparation deadline instead of extending it',async()=>{
@@ -349,7 +348,7 @@ test('reopened Worker preserves the original preparation deadline instead of ext
   reopened=new CodexEngineService(new CodexSessionStore(reopenedDb),'worker',()=>{throw Error('Must not spawn');},{workspacePath:async()=>f.store.session('session')!.cwd,files:new NativeRunFiles(reopenedDb,()=>false)});
   await expect(reopened.handle({action:'workspace_inspect',request_id:'i',submission:f.submission})).resolves.toMatchObject({state:'open'});
   await vi.advanceTimersByTimeAsync(41);
-  await expect(reopened.handle({action:'workspace_inspect',request_id:'i',submission:f.submission})).resolves.toMatchObject({state:'cancelled'});
+  vi.useRealTimers();await expect.poll(()=>reopened!.handle({action:'workspace_inspect',request_id:'i',submission:f.submission})).toMatchObject({state:'cancelled'});
  }finally{await reopened?.close();reopenedDb?.close();await f.close();vi.useRealTimers();}
 });
 test.each(['cancel','expiry','disconnect','close','revoke'] as const)('%s interrupts actual blocked Git before freeing native preparation capacity',async mode=>{

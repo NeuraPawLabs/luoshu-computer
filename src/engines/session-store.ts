@@ -1,6 +1,6 @@
 import type Database from 'better-sqlite3';
 import {isAbsolute,normalize} from 'node:path';
-import {engineBindingSchema,engineSubmissionSchema,nativeCommandReceiptSchema,type NativeCommandReceipt,type EngineBinding,type EngineSubmission,type EngineEventPayload} from '../protocol/index.js';
+import {engineBindingSchema,engineSubmissionSchema,engineInteractionOutcomeSchema,nativeCommandReceiptSchema,type NativeCommandReceipt,type EngineBinding,type EngineSubmission,type EngineEventPayload,type EngineInteractionOutcome} from '../protocol/index.js';
 import type {NativePolicy} from './codex-policy.js';
 import {isDeepStrictEqual} from 'node:util';
 import {nativeCheckReceiptSchema,type NativeCheckReceipt} from '../protocol/index.js';
@@ -33,6 +33,7 @@ export class CodexSessionStore {
    CREATE TABLE IF NOT EXISTS codex_preparation_leases(submission_id TEXT PRIMARY KEY REFERENCES codex_native_turn_results(submission_id),deadline INTEGER NOT NULL);
    CREATE TABLE IF NOT EXISTS codex_native_submission_policies(submission_id TEXT PRIMARY KEY REFERENCES codex_native_submissions(submission_id),thread_id TEXT NOT NULL,policy_json TEXT NOT NULL);
    CREATE TABLE IF NOT EXISTS codex_native_command_receipts(submission_id TEXT NOT NULL REFERENCES codex_native_submissions(submission_id),item_id TEXT NOT NULL,receipt_json TEXT NOT NULL,PRIMARY KEY(submission_id,item_id));
+   CREATE TABLE IF NOT EXISTS codex_native_interaction_receipts(submission_id TEXT NOT NULL REFERENCES codex_native_submissions(submission_id),request_id TEXT NOT NULL,receipt_json TEXT NOT NULL,PRIMARY KEY(submission_id,request_id));
    CREATE TABLE IF NOT EXISTS codex_native_check_receipts(submission_id TEXT NOT NULL REFERENCES codex_native_submissions(submission_id),check_id TEXT NOT NULL,receipt_json TEXT NOT NULL,PRIMARY KEY(submission_id,check_id));
    CREATE TABLE IF NOT EXISTS codex_closed_bindings(session_key TEXT PRIMARY KEY,binding_json TEXT NOT NULL,closed_at INTEGER);
    CREATE TABLE IF NOT EXISTS codex_session_unsubscriptions(session_key TEXT PRIMARY KEY REFERENCES codex_closed_bindings(session_key),binding_json TEXT NOT NULL,thread_id TEXT,completed_at INTEGER NOT NULL);`);
@@ -80,7 +81,7 @@ export class CodexSessionStore {
    // Resource owners share this transaction. A failure must retain both their
    // recovery data and ours; filesystem removal is idempotent on retry.
    finalizeResources();
-   for(const table of ['codex_native_command_receipts','codex_native_check_receipts','codex_native_submission_policies']){
+   for(const table of ['codex_native_command_receipts','codex_native_check_receipts','codex_native_interaction_receipts','codex_native_submission_policies']){
     this.db.prepare(`DELETE FROM ${table} WHERE submission_id IN (SELECT submission_id FROM codex_native_submissions WHERE session_key=?)`).run(key);
    }
    this.db.prepare('DELETE FROM codex_preparation_leases WHERE submission_id IN (SELECT submission_id FROM codex_native_turn_results WHERE session_key=?)').run(key);
@@ -92,6 +93,20 @@ export class CodexSessionStore {
   })();
  }
  submission(id:string):SubmissionRow|undefined{return this.db.prepare('SELECT submission_id,session_key,input_sha256,thread_id AS native_thread_id,turn_id,status,created_at,updated_at FROM codex_native_submissions WHERE submission_id=?').get(id) as SubmissionRow|undefined;}
+ recordInteraction(sessionId:string,submissionId:string,turnId:string,raw:EngineInteractionOutcome){
+  const row=this.submission(submissionId),receipt=engineInteractionOutcomeSchema.parse(raw);
+  if(row?.session_key!==sessionId||row.turn_id!==turnId)throw Error('Native interaction receipt identity mismatch');
+  const json=JSON.stringify(receipt);
+  this.db.transaction(()=>{
+   const prior=this.db.prepare('SELECT receipt_json FROM codex_native_interaction_receipts WHERE submission_id=? AND request_id=?').get(submissionId,receipt.request_id) as {receipt_json:string}|undefined;
+   if(prior&&prior.receipt_json!==json)throw Error('Native interaction receipt conflict');
+   if(!prior)this.db.prepare('INSERT INTO codex_native_interaction_receipts VALUES(?,?,?)').run(submissionId,receipt.request_id,json);
+  })();
+ }
+ interactionReceipts(submissionId:string):EngineInteractionOutcome[]{
+  return (this.db.prepare('SELECT receipt_json FROM codex_native_interaction_receipts WHERE submission_id=? ORDER BY rowid').all(submissionId) as {receipt_json:string}[])
+   .map(row=>engineInteractionOutcomeSchema.parse(JSON.parse(row.receipt_json)));
+ }
  active(key:string):SubmissionRow|undefined{return this.db.prepare("SELECT submission_id,session_key,input_sha256,thread_id AS native_thread_id,turn_id,status,created_at,updated_at FROM codex_native_submissions WHERE session_key=? AND status IN ('prepared','starting','running','stopping','unknown')").get(key) as SubmissionRow|undefined;}
  activeCount():number{return(this.db.prepare("SELECT COUNT(*) AS n FROM codex_native_submissions WHERE status IN ('prepared','starting','running','stopping','unknown')").get() as {n:number}).n;}
  canUnload(ignoreRevoked=false):boolean{
@@ -138,11 +153,11 @@ export class CodexSessionStore {
  }
  unknownThread(key:string):void{this.db.prepare("UPDATE codex_native_sessions SET native_status='unknown',updated_at=? WHERE session_key=? AND native_status='creating'").run(Date.now(),key);}
  start(id:string,threadId:string):void{
-  const row=this.submission(id);if(!row||row.status!=='prepared'||this.session(row.session_key)?.native_thread_id!==threadId)throw Error('Codex submission cannot start');
   this.db.transaction(()=>{
+   const row=this.submission(id);if(!row||row.status!=='prepared'||this.session(row.session_key)?.native_thread_id!==threadId)throw Error('Codex submission cannot start');
    const policy=this.session(row.session_key)?.policy_json;if(!policy)throw Error('Native execution policy is not pinned');
+   if(!this.db.prepare("UPDATE codex_native_submissions SET thread_id=?,status='starting',updated_at=? WHERE submission_id=? AND status='prepared'").run(threadId,Date.now(),id).changes)throw Error('Codex submission cannot start');
    this.db.prepare('INSERT INTO codex_native_submission_policies VALUES(?,?,?)').run(id,threadId,policy);
-   this.db.prepare("UPDATE codex_native_submissions SET thread_id=?,status='starting',updated_at=? WHERE submission_id=?").run(threadId,Date.now(),id);
   })();
  }
  submissionPolicy(id:string):{native_thread_id:string;policy:NativePolicy}|null{
@@ -158,6 +173,19 @@ export class CodexSessionStore {
   this.db.prepare("UPDATE codex_native_submissions SET turn_id=?,status='unknown',updated_at=? WHERE submission_id=? AND status IN ('starting','unknown')").run(turnId,Date.now(),id);
  }
  unknown(id:string):void{this.db.prepare("UPDATE codex_native_submissions SET status='unknown',updated_at=? WHERE submission_id=? AND status IN ('prepared','starting','running','stopping')").run(Date.now(),id);}
+ rejectBeforeDispatch(id:string):boolean{
+  this.db.prepare(`UPDATE codex_native_submissions SET status='failed',updated_at=? WHERE submission_id=? AND turn_id IS NULL
+   AND status IN ('prepared','unknown') AND NOT EXISTS(SELECT 1 FROM codex_native_submission_policies WHERE submission_id=?)`).run(Date.now(),id,id);
+  return this.notDispatched(id);
+ }
+ notDispatched(id:string):boolean{
+  return Boolean(this.db.prepare(`SELECT 1 FROM codex_native_submissions WHERE submission_id=? AND status='failed' AND turn_id IS NULL
+   AND NOT EXISTS(SELECT 1 FROM codex_native_submission_policies WHERE submission_id=?)`).get(id,id));
+ }
+ rejectInterruptedPreparations():void{
+  this.db.prepare(`UPDATE codex_native_submissions SET status='failed',updated_at=? WHERE status IN ('prepared','unknown') AND turn_id IS NULL
+   AND NOT EXISTS(SELECT 1 FROM codex_native_submission_policies policy WHERE policy.submission_id=codex_native_submissions.submission_id)`).run(Date.now());
+ }
  settle(key:string,threadId:string,turnId:string,status:'completed'|'failed'|'cancelled'):void{
   const row=this.db.prepare('SELECT submission_id,session_key,input_sha256,thread_id AS native_thread_id,turn_id,status,created_at,updated_at FROM codex_native_submissions WHERE session_key=? AND thread_id=? AND turn_id=?').get(key,threadId,turnId) as SubmissionRow|undefined;
   if(!row||!terminal.has(status))throw Error('Codex terminal native identity mismatch');

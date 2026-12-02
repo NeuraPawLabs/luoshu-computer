@@ -107,10 +107,23 @@ export async function withOutputRoot<T>(path:string,read:(root:FileHandle)=>Prom
 export async function collectOutputFiles(outputs:string):Promise<TaskFile[]>{
  return (await collectOutputSnapshot(outputs)).files;
 }
-export async function collectOutputSnapshot(outputs:string,signal?:AbortSignal,nativeLimit?:number):Promise<{files:TaskFile[];source_sha256:string}>{
+export async function collectOutputSnapshot(outputs:string,signal?:AbortSignal):Promise<{files:TaskFile[];source_sha256:string}>{
+ const files:TaskFile[]=[];
+ const source_sha256=await visitOutputSnapshot(outputs,async (name,mimeType,content,size)=>{
+  const bytes=Buffer.isBuffer(content)?content:Buffer.alloc(size);
+  if(!Buffer.isBuffer(content))for(let offset=0;offset<size;){
+   const {bytesRead}=await content.read(bytes,offset,size-offset,offset);
+   if(!bytesRead)throw Error('Output file ended early');offset+=bytesRead;
+  }
+  files.push(taskFile(name,mimeType,bytes));
+  return createHash('sha256').update(bytes).digest('hex');
+ },MAX_FILE_BYTES,signal);
+ return {files:taskFilesSchema.parse(files),source_sha256};
+}
+export async function visitOutputSnapshot(outputs:string,consume:(name:string,mimeType:string,content:Buffer|FileHandle,size:number)=>Promise<string>,fileLimit:number,signal?:AbortSignal):Promise<string>{
  signal?.throwIfAborted();
  return withOutputRoot(outputs,async root=>{
-  const limit=nativeLimit??MAX_FILE_BYTES;
+  const limit=MAX_ARCHIVE_BYTES;
   const entries=(await readdir(descriptorPath(root),{withFileTypes:true})).sort((a,b)=>a.name.localeCompare(b.name));
   if(entries.length>MAX_TASK_FILES)throw new Error('Too many output files');
   const sourceNames=new Set<string>(),deliverableNames=new Set<string>();
@@ -126,8 +139,7 @@ export async function collectOutputSnapshot(outputs:string,signal?:AbortSignal,n
    deliverableNames.add(normalized(name));
    return {entry,name};
   });
-  const output=(name:string,mime_type:string,bytes:Buffer):TaskFile=>nativeLimit?{name,mime_type,content_base64:bytes.toString('base64')}:taskFile(name,mime_type,bytes);
-  const result:TaskFile[]=[];
+  let total=0;
   const source:Array<{path:string;mode:number;size:number;sha256:string}>=[];
   const record=(entry:ArchiveEntry)=>source.push({path:entry.path,mode:entry.mode,size:entry.bytes.length,sha256:createHash('sha256').update(entry.bytes).digest('hex')});
   for(const {entry,name} of planned){
@@ -139,18 +151,25 @@ export async function collectOutputSnapshot(outputs:string,signal?:AbortSignal,n
      const archive:ArchiveEntry[]=[];
      await readDirectory(directory,entry.name,archive,{bytes:0,entries:0},signal,limit);
      for(const item of archive)record(item);
-     result.push(output(name,'application/zip',await createOutputZip(archive,limit)));
+     const zip=await createOutputZip(archive,MAX_FILE_BYTES);total+=zip.length;
+     if(total>fileLimit)throw Error('Output files exceed the aggregate transfer limit');
+     await consume(name,'application/zip',zip,zip.length);
     }finally{await directory.close();}
    }else{
     if(entry.isSymbolicLink()||!entry.isFile())throw new Error('Output must be a regular file; symbolic links are forbidden');
-    const file=await readFileBytes(path,limit);record({path:entry.name,...file});
-    result.push(output(name,mime(name),file.bytes));
+    const handle=await open(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+    try{
+     const before=await handle.stat();total+=before.size;
+     if(!before.isFile()||before.nlink!==1||total>fileLimit)throw Error('Output file exceeds the transfer limit or is not a regular file without hard links');
+     const sha256=await consume(name,mime(name),handle,before.size),after=await handle.stat();
+     if(after.size!==before.size||after.mtimeMs!==before.mtimeMs||after.ctimeMs!==before.ctimeMs||after.nlink!==1)throw Error('Output file changed during collection');
+     source.push({path:entry.name,mode:0o100644|(before.mode&0o111),size:before.size,sha256});
+    }finally{await handle.close();}
    }
   }
   signal?.throwIfAborted();
   source.sort((a,b)=>a.path<b.path?-1:a.path>b.path?1:0);
-  if(nativeLimit&&result.reduce((total,file)=>total+Buffer.byteLength(file.content_base64,'base64'),0)>limit)throw Error('Output total exceeds file limit');
-  return {files:nativeLimit?result:taskFilesSchema.parse(result),source_sha256:createHash('sha256').update(JSON.stringify(source)).digest('hex')};
+  return createHash('sha256').update(JSON.stringify(source)).digest('hex');
  });
 }
 

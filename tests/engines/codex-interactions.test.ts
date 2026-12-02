@@ -9,6 +9,7 @@ test('native approval waits for a matching explicit allow-once response',async()
  bridge.respond(events[0].request_id,{kind:'approval',decision:'allow_once'});
  await expect(pending).resolves.toEqual({decision:'accept'});
  expect(()=>bridge.respond(events[0].request_id,{kind:'approval',decision:'allow_once'})).toThrow();
+ bridge.resolved(1);expect(bridge.outcomes()).toEqual([{request_id:events[0].request_id,resolution:'answered',approval_decision:'allow_once'}]);
 });
 test('concurrent requests with string and numeric ids never answer one another',async()=>{
  const events:any[]=[],bridge=new CodexInteractions('thread','turn',e=>events.push(e));

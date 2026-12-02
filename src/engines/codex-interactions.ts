@@ -111,7 +111,10 @@ export class CodexInteractions {
  close():void{this.closed=true;for(const pending of this.pending.values())pending.reject?.(Error('Codex interaction authority revoked or turn closed'));this.pending.clear();this.nativeIds.clear();}
  snapshot():Pending['event'][] {if(this.closed||!this.authorized())return[];return [...this.pending.values()].filter(p=>p.state==='unanswered').map(p=>structuredClone(p.event));}
  outcomes():EngineInteractionOutcome[]{return structuredClone(this.receipts);}
- private receipt(request_id:string,resolution:EngineInteractionOutcome['resolution'],approval_decision?:Decision){const receipt={request_id,resolution,...(approval_decision?{approval_decision}:{})};this.receipts.push(receipt);this.emit({kind:'interaction.resolved',...receipt});}
+ private receipt(request_id:string,resolution:EngineInteractionOutcome['resolution'],approval_decision?:Decision){
+  const outcome={request_id,resolution,...(approval_decision&&resolution==='answered'?{approval_decision}:{})};
+  this.receipts.push(outcome);this.emit({kind:'interaction.resolved',...outcome});
+ }
  private delete(id:string){const pending=this.pending.get(id);if(pending?.nativeId!==undefined)this.nativeIds.delete(nativeKey(pending.nativeId));this.pending.delete(id);}
  private assertAuthorized(){if(this.closed||!this.authorized())throw Error('Codex interaction is no longer authorized');}
 }

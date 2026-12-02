@@ -88,6 +88,7 @@ export class CodexSessionService {
   const reserved=this.store.reserve(input.binding,input.session_key,input.cwd,input.submission_id,input.input_sha256);
   if(!reserved.created){
    const pending=this.pending.get(input.submission_id);if(pending)return pending;
+   if(this.store.notDispatched(input.submission_id))throw Object.assign(Error('Native turn did not start'),{code:'DEVICE_AGENT_NOT_DISPATCHED'});
    if(reserved.row.status==='unknown'||!reserved.row.turn_id||!reserved.row.native_thread_id)throw unknown();
    return{native_thread_id:reserved.row.native_thread_id,turn_id:reserved.row.turn_id};
   }
@@ -106,7 +107,10 @@ export class CodexSessionService {
    const turn=await client.startTurn({threadId:thread.id,input:nativeInput,runtimeWorkspaceRoots:thread.policy.permissions.runtimeWorkspaceRoots,permissions:thread.policy.permissions.id,outputSchema:input.output_schema});
    try{assertCurrent();this.store.acknowledge(input.submission_id,thread.id,turn.id);}catch(error){try{this.store.lateAcknowledge(input.submission_id,thread.id,turn.id);}catch{this.store.unknown(input.submission_id);}try{await client.interruptTurn({threadId:thread.id,turnId:turn.id});}catch{/** retain unknown for reconciliation */}throw error;}
    return{native_thread_id:thread.id,turn_id:turn.id};
-  }catch(error){this.store.unknown(input.submission_id);throw error;}
+  }catch(error){
+   if(this.store.rejectBeforeDispatch(input.submission_id))throw Object.assign(Error(error instanceof Error?error.message:'Native turn did not start',{cause:error}),{code:'DEVICE_AGENT_NOT_DISPATCHED'});
+   this.store.unknown(input.submission_id);throw error;
+  }
  }
  async interrupt(key:string,turnId:string,assertCurrent:()=>void=()=>{}):Promise<void>{
   assertCurrent();

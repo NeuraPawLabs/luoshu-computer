@@ -123,8 +123,10 @@ export class WorkerClient {
       const generation=this.generation,socket=this.ws;
       try{const response=engineWireResponseSchema.parse(await this.onAssistantEngineRequest(message.request));if(this.authenticated&&this.generation===generation&&this.ws===socket)await this.send({type:'assistant_engine_response',response});}
       catch(error){
-       const capacity=message.request.action==='submit'&&(error as {code?:unknown})?.code==='DEVICE_AGENT_CAPACITY_UNAVAILABLE'&&(error as {retryable?:unknown})?.retryable===true;
-       if(this.authenticated&&this.generation===generation&&this.ws===socket)await this.send({type:'assistant_engine_error',request_id:message.request.request_id,code:capacity?'DEVICE_AGENT_CAPACITY_UNAVAILABLE':'ENGINE_REQUEST_FAILED',message:String(error instanceof Error?error.message:error).slice(0,2000),retryable:capacity});
+       const code=(error as {code?:unknown})?.code;
+       const capacity=message.request.action==='submit'&&code==='DEVICE_AGENT_CAPACITY_UNAVAILABLE'&&(error as {retryable?:unknown})?.retryable===true;
+       const rejected=message.request.action==='submit'&&code==='DEVICE_AGENT_NOT_DISPATCHED';
+       if(this.authenticated&&this.generation===generation&&this.ws===socket)await this.send({type:'assistant_engine_error',request_id:message.request.request_id,code:capacity||rejected?String(code):'ENGINE_REQUEST_FAILED',message:String(error instanceof Error?error.message:error).slice(0,2000),retryable:capacity});
       }
       return;
     }
