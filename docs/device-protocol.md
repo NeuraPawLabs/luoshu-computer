@@ -1,6 +1,6 @@
 # Device protocol
 
-This source tree and Engine require device protocol **v11**. The existing **v0.2.0** tag uses v10; **v0.1.1** uses v8. A v11 release needs a new version and tag. Install a matching signed Computer package when upgrading Engine, then reconnect the device. The signed manifest declares the protocol version. Installers and automatic updates only accept the current protocol, so upgrades across protocol versions use the [matching signed installer](releasing.md#installation-and-updates). Packaged releases target Linux x64 with systemd 254+ user services and cgroup v2; the build uses Node.js 22.17.1.
+Computer **v0.3.0** and the current Engine use device protocol **v11**. Computer **v0.2.0** uses v10, and **v0.1.1** uses v8. Install a matching signed Computer package when upgrading Engine, then reconnect the device. The signed manifest declares the protocol version. Installers and automatic updates only accept their own protocol version, so upgrades across protocol versions use the [matching signed installer](releasing.md#installation-and-updates). Packaged releases target Linux x64 with systemd 254+ user services and cgroup v2. The build uses Node.js 22.17.1.
 
 The Computer wire schemas in `src/protocol` and Core's device wire schemas in `packages/protocol/src` must agree. Device identity (`device_id`), connection generation, conversation, native Agent session, native thread, and execution workspace have separate identities. Device reports describe observed services; Core grants execution authority.
 
