@@ -47,7 +47,7 @@ luoshu-computer update
 
 The installer needs Linux x64, curl, OpenSSL with Ed25519 support, Python 3, tar and flock. It verifies the exact manifest bytes with the embedded public key **before downloading the archive**. It then checks protocol, platform, tag, digest, size and archive paths before activating the installed version. Verification failure preserves the old version and device identity.
 
-The verified repository and public key are saved in local `release-source.json`; setup copies them into local device configuration without sending them to Core. CLI and daemon updates use GitHub's latest formal release and repeat signature and archive checks. Downloads accept only HTTPS redirects to official GitHub release-asset domains. Unsigned releases are rejected, and active work defers updates.
+The installer saves the verified repository and public key in local `release-source.json`. Setup copies them into the device's local configuration. CLI and daemon updates use GitHub's latest formal release and repeat signature and archive checks. Downloads accept only HTTPS redirects to official GitHub release-asset domains. Unsigned releases are rejected, and active work defers updates.
 
 Existing devices on an earlier protocol must use the v11 installer. The old `luoshu-computer update` rejects a different protocol. After upgrading Engine to v11, let active work finish, then install under the same OS user and restart the existing service.
 

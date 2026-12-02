@@ -1,8 +1,8 @@
 # Luoshu Computer
 
-Core and Computer must use device protocol v11. Install the matching Computer release and reconnect the device before using native Agents.
+Engine and Computer must use device protocol v11. Install the matching Computer release and reconnect the device before using native Agents.
 
-MIT-licensed local execution client for [Luoshu](https://github.com/NeuraPawLabs/luoshu). Device runtime, wire protocol and local tests live in this independent repository; Core and Console are maintained separately. Dependencies retain their own licenses.
+MIT-licensed local execution client for [Luoshu](https://github.com/NeuraPawLabs/luoshu). This repository contains the device runtime, wire protocol, and local tests. The main Luoshu repository contains Engine and Console. Dependencies retain their own licenses.
 
 The supported target is Linux x64 with systemd 254+ user services and cgroup v2. Codex/OpenCode are installed and authenticated separately by each user.
 
@@ -23,7 +23,7 @@ The installer uses the repository's latest signed formal GitHub Release. It veri
 luoshu-computer update
 ```
 
-Setup remembers the installer-verified GitHub repository and signing key locally. CLI and daemon updates verify signed GitHub Releases with this pinned key and accept only official GitHub asset redirects. Active work defers updates; activation and startup rollback are atomic. Source/key settings are not sent to Core or editable from its control plane.
+Setup remembers the installer-verified GitHub repository and signing key locally. CLI and daemon updates verify signed GitHub Releases with this pinned key and accept only official GitHub asset redirects. Active work defers updates; activation and startup rollback are atomic. The device owner manages the release source and signing key settings locally.
 
 For a trusted custom repository, set `LUOSHU_COMPUTER_REPOSITORY=owner/repository` and `LUOSHU_RELEASE_KEY=/trusted/public.pem` during installation. Static signed feeds are also supported with `setup --release-url https://downloads.example/computer --release-key /trusted/public.pem`. The manifest cannot replace the pinned trust key.
 
@@ -42,7 +42,7 @@ npm run test:package
 
 The self-contained Linux x64 output is `dist/computer/`. Packaging includes the current Node binary, native modules and licenses, and must run on Linux x64. Set `LUOSHU_NODE_LICENSE_FILE` if the Node distribution's LICENSE cannot be found automatically.
 
-Local/protocol tests do not claim to validate production Core or real model quality. Protocol changes must pass tests in both repositories before release. Initial source provenance is recorded in `docs/provenance/source-import.json`.
+Tests in this repository cover the local runtime and protocol. Protocol changes must pass tests in both repositories before release. Initial source provenance is recorded in `docs/provenance/source-import.json`.
 
 ## Signed releases
 
@@ -62,7 +62,7 @@ src/
   engines/      Native Agent sessions and supervised processes
   development/  Directory access and interactive development sessions
   maintenance/  Authorized repository maintenance
-  protocol/     Core/device wire schemas, protocol v11
+  protocol/     Engine/device wire schemas, protocol v11
   shared/       Security, execution budgets and release validation
 tests/         Behavioral suites grouped by module
 scripts/       Runtime packaging, signing, publishing and installers
@@ -71,6 +71,6 @@ docs/          Compatibility, release procedure and import provenance
 
 The root package owns all dependencies and the application version; there are no workspaces. `npm run build` emits `dist/lib`, and `npm run package` produces an archive containing `app/dist/main.js`, production dependencies and a bundled Node runtime. A generated entry forwarder supports launchers written by pre-migration updaters; no workspace implementation is included. `npm run dev -- status` runs the public CLI from source. The low-level Worker CLI remains available through `npm run worker -- agents`.
 
-The protocol directory is an explicit boundary: it may import Zod and Node utilities but not device runtime modules. Compare protocol changes with Core's `packages/protocol/src` before release. Historical import hashes describe the original split, not the current file layout. Source release archives are made directly from the verified tagged Git tree; no secondary source-export tree is generated.
+The protocol directory is an explicit boundary: it may import Zod and Node utilities but not device runtime modules. Compare protocol changes with `packages/protocol/src` in the main Luoshu repository before release. Historical import hashes describe the original split, not the current file layout. Source release archives are made directly from the verified tagged Git tree; no secondary source-export tree is generated.
 
 Owner-only native development uses an independent direct listener and a dedicated OS account. See [setup, HTTP contract, and security boundaries](docs/owner-native-development.md).
