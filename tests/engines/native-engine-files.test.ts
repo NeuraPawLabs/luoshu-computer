@@ -1,11 +1,12 @@
 import {mkdtemp,mkdir,readFile,writeFile,symlink,link,rm} from 'node:fs/promises';
 import {join} from 'node:path';
-import {createHash} from 'node:crypto';
+import {createHash,randomBytes} from 'node:crypto';
 import {tmpdir} from 'node:os';
 import Database from 'better-sqlite3';
 import {expect,test} from 'vitest';
 import {NativeRunFiles} from '../../src/engines/native-files.js';
 import {verifyNativeDelivery} from '../../src/protocol/assistant-engine-files-hash.js';
+import {CodexSessionStore} from '../../src/engines/session-store.js';
 
 async function fixture(){const root=await mkdtemp(join(tmpdir(),'luoshu-native-files-')),db=new Database(':memory:');const files=new NativeRunFiles(db,()=>true);return{root,db,files,close:async()=>{db.close();await rm(root,{recursive:true,force:true});}};}
 const bytes=Buffer.from('authorized input');
@@ -57,6 +58,49 @@ test('output subdirectories become ZIPs and immutable collection never includes 
   await writeFile(join(first.outputs,'lottery','index.html'),'changed after publication');
   expect(await f.files.collect('session','run-a','submission-run-a')).toEqual(delivery);
   await expect(f.files.collect('session','run-a','foreign')).rejects.toThrow(/identity|scope/i);
+ }finally{await f.close();}
+});
+
+test('native ZIP outputs can exceed the ordinary task limit',async()=>{
+ const f=await fixture();try{
+  const {outputs}=await prepare(f.files,f.root);
+  const size=12*1024*1024;
+  await mkdir(join(outputs,'project'));
+  await writeFile(join(outputs,'project','data.bin'),randomBytes(size));
+  const delivery=await f.files.collect('session','run-a','submission-run-a');
+  expect(delivery.manifest[0]).toMatchObject({name:'project.zip',mime_type:'application/zip'});
+  expect(delivery.manifest[0].size_bytes).toBeGreaterThan(size);
+ }finally{await f.close();}
+});
+
+test.each(['sweep','collect'] as const)('terminal transfer cache gives priority to the %s that starts first',async first=>{
+ const f=await fixture();try{
+  const store=new CodexSessionStore(f.db);
+  store.ensure({role:'main',session_id:'room',agent_id:'agent',actor_id:'alice',agent_revision:1,authorization_revision:1,
+   engine:{kind:'device',device_id:'worker',agent:'codex',adapter_version:1}},'session',f.root);
+  const {inputs,outputs}=await prepare(f.files,f.root);
+  await writeFile(join(outputs,'answer.txt'),'result');
+  f.db.prepare("INSERT INTO codex_native_submissions VALUES('submission-run-a','session',?,'thread','turn','completed',0,0)").run(file.sha256);
+
+  if(first==='sweep'){
+   const sweep=f.files.sweepTransferCaches();
+   try{await expect(f.files.collect('session','run-a','submission-run-a')).rejects.toThrow(/expired/i);}
+   finally{await sweep;}
+  }else{
+   const collecting=f.files.collect('session','run-a','submission-run-a');
+   await f.files.sweepTransferCaches();
+   const delivery=await collecting;
+   await f.files.sweepTransferCaches();
+   expect(await output(f.files,delivery)).toEqual(Buffer.from('result'));
+   const afterExpiry=Date.now()+24*60*60*1000+1000;
+   const downloading=output(f.files,delivery);
+   await f.files.sweepTransferCaches(afterExpiry);
+   expect(await downloading).toEqual(Buffer.from('result'));
+   await f.files.sweepTransferCaches(afterExpiry);
+   await expect(f.files.collect('session','run-a','submission-run-a')).rejects.toThrow(/expired/i);
+  }
+  await expect(readFile(join(inputs,'input.txt'))).rejects.toMatchObject({code:'ENOENT'});
+  expect(await readFile(join(outputs,'answer.txt'),'utf8')).toBe('result');
  }finally{await f.close();}
 });
 test('links cannot escape native input or output roots and an input cannot be overwritten on replay',async()=>{

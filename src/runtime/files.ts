@@ -7,7 +7,6 @@ import {createOutputZip, type ArchiveEntry} from './output-zip.js';
 
 export interface Workspace {path:string; inputs:string; outputs:string}
 export const MAX_ARCHIVE_ENTRIES = 10_000;
-const MAX_ARCHIVE_BYTES = MAX_FILE_BYTES;
 const MAX_ARCHIVE_PATH = 500;
 function assertName(name:string):void {taskFileSchema.parse({name,mime_type:'application/octet-stream',content_base64:''});}
 function contained(root:string,p:string):void {
@@ -117,13 +116,12 @@ export async function collectOutputSnapshot(outputs:string,signal?:AbortSignal):
   }
   files.push(taskFile(name,mimeType,bytes));
   return createHash('sha256').update(bytes).digest('hex');
- },MAX_FILE_BYTES,signal);
+ },{fileBytes:MAX_FILE_BYTES},signal);
  return {files:taskFilesSchema.parse(files),source_sha256};
 }
-export async function visitOutputSnapshot(outputs:string,consume:(name:string,mimeType:string,content:Buffer|FileHandle,size:number)=>Promise<string>,fileLimit:number,signal?:AbortSignal):Promise<string>{
+export async function visitOutputSnapshot(outputs:string,consume:(name:string,mimeType:string,content:Buffer|FileHandle,size:number)=>Promise<string>,limits:{fileBytes:number;totalBytes?:number},signal?:AbortSignal):Promise<string>{
  signal?.throwIfAborted();
  return withOutputRoot(outputs,async root=>{
-  const limit=MAX_ARCHIVE_BYTES;
   const entries=(await readdir(descriptorPath(root),{withFileTypes:true})).sort((a,b)=>a.name.localeCompare(b.name));
   if(entries.length>MAX_TASK_FILES)throw new Error('Too many output files');
   const sourceNames=new Set<string>(),deliverableNames=new Set<string>();
@@ -140,6 +138,10 @@ export async function visitOutputSnapshot(outputs:string,consume:(name:string,mi
    return {entry,name};
   });
   let total=0;
+  const addOutput=(size:number)=>{
+   total+=size;
+   if(limits.totalBytes!==undefined&&total>limits.totalBytes)throw Error('Output files exceed the aggregate transfer limit');
+  };
   const source:Array<{path:string;mode:number;size:number;sha256:string}>=[];
   const record=(entry:ArchiveEntry)=>source.push({path:entry.path,mode:entry.mode,size:entry.bytes.length,sha256:createHash('sha256').update(entry.bytes).digest('hex')});
   for(const {entry,name} of planned){
@@ -149,18 +151,20 @@ export async function visitOutputSnapshot(outputs:string,consume:(name:string,mi
     const directory=await openDirectory(path);
     try{
      const archive:ArchiveEntry[]=[];
-     await readDirectory(directory,entry.name,archive,{bytes:0,entries:0},signal,limit);
+     await readDirectory(directory,entry.name,archive,{bytes:0,entries:0},limits.fileBytes,signal);
      for(const item of archive)record(item);
-     const zip=await createOutputZip(archive,MAX_FILE_BYTES);total+=zip.length;
-     if(total>fileLimit)throw Error('Output files exceed the aggregate transfer limit');
+     const zip=await createOutputZip(archive,limits.fileBytes);
+     addOutput(zip.length);
      await consume(name,'application/zip',zip,zip.length);
     }finally{await directory.close();}
    }else{
     if(entry.isSymbolicLink()||!entry.isFile())throw new Error('Output must be a regular file; symbolic links are forbidden');
     const handle=await open(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
     try{
-     const before=await handle.stat();total+=before.size;
-     if(!before.isFile()||before.nlink!==1||total>fileLimit)throw Error('Output file exceeds the transfer limit or is not a regular file without hard links');
+     const before=await handle.stat();
+     if(!before.isFile()||before.nlink!==1)throw Error('Output must be a regular file without hard links');
+     if(before.size>limits.fileBytes)throw Error(`Output file exceeds ${limits.fileBytes/1024**2} MiB`);
+     addOutput(before.size);
      const sha256=await consume(name,mime(name),handle,before.size),after=await handle.stat();
      if(after.size!==before.size||after.mtimeMs!==before.mtimeMs||after.ctimeMs!==before.ctimeMs||after.nlink!==1)throw Error('Output file changed during collection');
      source.push({path:entry.name,mode:0o100644|(before.mode&0o111),size:before.size,sha256});
@@ -179,7 +183,7 @@ function assertArchivePath(path:string,component:string):void{
  if(path.length>MAX_ARCHIVE_PATH)throw new Error('Output archive path is too long');
 }
 interface ArchiveState {bytes:number;entries:number}
-async function readDirectory(directory:FileHandle,prefix:string,output:ArchiveEntry[],state:ArchiveState,signal?:AbortSignal,limit=MAX_ARCHIVE_BYTES):Promise<void>{
+async function readDirectory(directory:FileHandle,prefix:string,output:ArchiveEntry[],state:ArchiveState,limit:number,signal?:AbortSignal):Promise<void>{
  signal?.throwIfAborted();
  const entries=(await readdir(descriptorPath(directory),{withFileTypes:true})).sort((a,b)=>a.name.localeCompare(b.name));
  if(entries.length===0)output.push({path:prefix+'/',bytes:Buffer.alloc(0),mode:0o40755});
@@ -193,25 +197,24 @@ async function readDirectory(directory:FileHandle,prefix:string,output:ArchiveEn
   const path=join(descriptorPath(directory),entry.name);
   if(entry.isDirectory()){
    const child=await openDirectory(path);
-   try{await readDirectory(child,childPath,output,state,signal,limit);}finally{await child.close();}
+   try{await readDirectory(child,childPath,output,state,limit,signal);}finally{await child.close();}
   }else{
    if(entry.isSymbolicLink()||!entry.isFile())throw new Error('Output must be a regular file; symbolic links are forbidden');
-   const file=await readFileBytes(path,limit-state.bytes);
+   const file=await readFileBytes(path,limit,state.bytes);
    state.bytes+=file.bytes.length;
    output.push({path:childPath,...file});
   }
  }
 }
 
-async function readFileBytes(path:string,maxBytes=MAX_FILE_BYTES):Promise<{bytes:Buffer;mode:number}>{
+async function readFileBytes(path:string,archiveLimit:number,archivedBytes:number):Promise<{bytes:Buffer;mode:number}>{
  let handle:FileHandle|undefined;
  try{
   handle=await open(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
   const info=await handle.stat();
   if(!info.isFile()||info.nlink!==1)throw new Error('Output must be a regular file without hard links');
-  if(info.size>maxBytes)throw new Error('Output file or directory exceeds 10 MiB');
-  // Actual file size plus one byte to detect concurrent growth, not 10 MiB
-  // retained for each tiny file in a project.
+  if(info.size+archivedBytes>archiveLimit)throw new Error(`Output directory exceeds ${archiveLimit/1024**2} MiB`);
+  // Read one extra byte to detect concurrent growth.
   const content=Buffer.alloc(info.size+1);let bytesRead=0;
   while(bytesRead<content.length){
    const chunk=await handle.read(content,bytesRead,content.length-bytesRead,bytesRead);

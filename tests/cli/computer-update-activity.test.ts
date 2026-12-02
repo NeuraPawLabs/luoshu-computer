@@ -8,7 +8,8 @@ test('update activity checks legacy and native work without creating missing sch
   expect(computerUpdateBlockers(db)).toEqual([]);
   expect(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all()).toEqual([]);
   db.exec("CREATE TABLE worker_executions(attempt_id TEXT,status TEXT); INSERT INTO worker_executions VALUES('legacy','running'),('done','succeeded'); CREATE TABLE codex_native_submissions(submission_id TEXT,status TEXT); INSERT INTO codex_native_submissions VALUES('native','unknown'),('old','completed'); CREATE TABLE assistant_native_run_files(run_id TEXT,state TEXT,delivery_json TEXT); INSERT INTO assistant_native_run_files VALUES('delivery','ready',NULL),('delivered','ready','{}'),('cancelled','cancelled',NULL)");
-  expect(computerUpdateBlockers(db)).toEqual(['attempt:legacy','native:native','delivery:delivery']);
+  db.exec("INSERT INTO assistant_native_run_files VALUES('sweeping','expiring','{}'),('expired','expired',NULL)");
+  expect(computerUpdateBlockers(db)).toEqual(['attempt:legacy','native:native','delivery:delivery','delivery:sweeping']);
  }finally{db.close();}
 });
 

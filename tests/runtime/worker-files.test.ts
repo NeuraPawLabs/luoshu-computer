@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, test } from 'vitest';
 import { collectOutputFiles, collectOutputSnapshot, prepareWorkspace, MAX_ARCHIVE_ENTRIES } from '../../src/runtime/files.js';
+import { fileByteLength } from '../../src/protocol/task-files.js';
 import { promisify } from 'node:util';
 
 const command = promisify(execFile);
@@ -29,6 +30,15 @@ test('prepares private task inputs and collects bounded regular output files', a
  const workspace=await prepareWorkspace({stateDir:root,attemptId:'attempt_1',inputFiles:[{name:'note.txt',mime_type:'text/plain',content_base64:'aGVsbG8='}]});
  expect((await lstat(workspace.path)).mode&0o077).toBe(0); await writeFile(join(workspace.outputs,'answer.txt'),'done');
  expect(await collectOutputFiles(workspace.outputs)).toEqual([{name:'answer.txt',mime_type:'text/plain',content_base64:'ZG9uZQ=='}]);
+});
+
+test('ordinary task outputs use a per-file limit', async()=>{
+ const root=await mkdtemp(join(tmpdir(),'luoshu-multiple-outputs-'));
+ const {outputs}=await prepareWorkspace({stateDir:root,attemptId:'multiple',inputFiles:[]});
+ const size=6*1024*1024;
+ await writeFile(join(outputs,'first.bin'),Buffer.alloc(size));
+ await writeFile(join(outputs,'second.bin'),Buffer.alloc(size));
+ expect((await collectOutputFiles(outputs)).map(file=>fileByteLength(file.content_base64))).toEqual([size,size]);
 });
 
 test('rejects output symlinks, traversal names, duplicates, and oversized files',async()=>{

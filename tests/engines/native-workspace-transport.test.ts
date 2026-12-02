@@ -76,6 +76,29 @@ test('prepared native resources establish exact permissions before the first thr
  }finally{await f.close();}
 });
 
+test('an expired uncollected native run releases its Codebase root',async()=>{
+ const f=await fixture();try{
+  await f.service.handle(f.prepare);
+  await f.service.handle({action:'session_prepare',request_id:'p',engine_session_id:'session',binding:f.submission.binding,execution_workspace_id:'session',developer_instructions:'custom',resources:{run_id:'run',submission_id:'submission'}});
+  await f.service.handle({action:'submit',request_id:'s',submission:f.submission,input:f.input,lease_ms:120000});
+  f.service.notification('turn/completed',{threadId:'thread',turn:{id:'turn',status:'completed',items:[]}});
+  await expect(f.rootPolicy.update([join(f.root,'state')],'narrowed',[])).resolves.toMatchObject({status:'blocked'});
+
+  const afterExpiry=Date.now()+24*60*60*1000+1000;
+  const background=vi.spyOn(f.rpc,'backgroundTerminals').mockResolvedValueOnce({data:[{processId:'process',itemId:'command'}],nextCursor:null});
+  await f.service.sweepTransferCaches(afterExpiry);
+  expect(background).toHaveBeenCalled();
+  expect(f.files.pending()).toHaveLength(1);
+  await expect(f.rootPolicy.update([join(f.root,'state')],'narrowed',[])).resolves.toMatchObject({status:'blocked'});
+
+  await f.service.sweepTransferCaches(afterExpiry);
+  expect(f.files.pending()).toEqual([]);
+  await f.service.handle(f.prepare); // A replay of a terminal Run must leave the root free.
+  await expect(f.rootPolicy.update([join(f.root,'state')],'narrowed',[])).resolves.toMatchObject({status:'applied'});
+  await expect(f.service.handle({action:'collect_result',request_id:'collect',engine_session_id:'session',run_id:'run',submission_id:'submission',authorization_revision:1})).rejects.toThrow(/expired/i);
+ }finally{await f.close();}
+});
+
 test('Codebase delivery rejects session policy drift from the exact policy pinned before native execution',async()=>{
  const f=await fixture();try{
   await f.service.handle(f.prepare);

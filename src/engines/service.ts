@@ -115,6 +115,32 @@ export class CodexEngineService {
   if(restoring&&paths.some(p=>!this.options.rootPolicy!.roots().some(r=>containsDirectory(r,p))))this.stopRevokedRoots(submission);
  }
  private releaseRoots(id:string){this.rootActivities.get(id)?.();this.rootActivities.delete(id);this.rootSubmissions.delete(id);}
+ async sweepTransferCaches(now=Date.now()):Promise<void>{
+  await this.startup;
+  if(this.closing||this.closed||this.cleanupBarrier||!this.options.files)return;
+  let expired=false;
+  const sweep=this.options.files.sweepTransferCaches(now,{
+   canExpire:async identity=>{
+    if(this.closing||this.closed)return false;
+    if(!this.rootActivities.has(identity.submission_id))return true;
+    try{
+     await this.sessions.assertQuiescent(identity.engine_session_id,identity.submission_id,()=>{
+      if(this.closing||this.closed)throw Error('Codex engine is closing');
+     });
+     return true;
+    }catch{return false;}
+   },
+   onExpired:identity=>{
+    this.releaseRoots(identity.submission_id);
+    expired=true;
+   },
+  });
+  this.requests.add(sweep);
+  try{await sweep;}finally{
+   this.requests.delete(sweep);
+   if(expired)this.scheduleIdle();
+  }
+ }
  private async stopRootWork(submission:EngineSubmission){
   const row=this.store.submission(submission.submission_id);
   if(!row){
@@ -228,7 +254,7 @@ export class CodexEngineService {
    this.store.ensure({...binding,engine:binding.engine},s.engine_session_id,cwd,request.developer_instructions);
    this.store.registerSubmission(s);
    if(!this.store.submission(s.submission_id))this.armPreparationLease(s,this.store.renewPreparation(s,request.lease_ms));
-   if(!this.options.files.cached(s.engine_session_id,s.run_id,s.submission_id))this.reserveRoots(s);
+   if(!this.store.result(s.engine_session_id,s.submission_id)&&!this.options.files.cached(s.engine_session_id,s.run_id,s.submission_id))this.reserveRoots(s);
    const identity={engine_session_id:s.engine_session_id,run_id:s.run_id,submission_id:s.submission_id};
    let prepared:PreparedNativeCodebases;
    if(this.store.submission(s.submission_id))prepared=await this.options.codebases.prepared(identity,assertCurrent);
@@ -377,12 +403,11 @@ export class CodexEngineService {
   }
   if(request.action==='collect_result'){
    if(!this.options.files||!this.store.result(request.engine_session_id,request.submission_id))throw Error('Native delivery requires a terminal execution and file service');
-   const cached=this.options.files.cached(request.engine_session_id,request.run_id,request.submission_id);if(cached)return{...request,delivery:cached};
    return this.terminalControl(request.engine_session_id,async()=>{
     assertCurrent();
-    const cached=this.options.files!.cached(request.engine_session_id,request.run_id,request.submission_id);if(cached)return{...request,delivery:cached};
-    await this.sessions.assertQuiescent(request.engine_session_id,request.submission_id,assertCurrent);assertCurrent();
-    const delivery=await this.options.files!.collect(request.engine_session_id,request.run_id,request.submission_id,assertCurrent);assertCurrent();this.releaseRoots(request.submission_id);return{...request,delivery};
+    const delivery=await this.options.files!.collect(request.engine_session_id,request.run_id,request.submission_id,assertCurrent,
+     ()=>this.sessions.assertQuiescent(request.engine_session_id,request.submission_id,assertCurrent));
+    assertCurrent();this.releaseRoots(request.submission_id);return{...request,delivery};
    });
   }
   if(request.action==='output_chunk'){

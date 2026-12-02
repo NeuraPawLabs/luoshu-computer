@@ -10,10 +10,11 @@ import type {NativeCheckTarget,NativeDeliveredCheck} from '../protocol/index.js'
 
 interface Identity {engine_session_id:string;run_id:string;submission_id:string}
 interface Input extends Identity {cwd:string;input_files:NativeFileEntry[]}
-interface Row extends Identity {cwd:string;input_sha256:string;state:'preparing'|'ready'|'cancelled'|'released';delivery_json:string|null}
+interface Row extends Identity {cwd:string;input_sha256:string;state:'preparing'|'ready'|'cancelled'|'released'|'expiring'|'expired';delivery_json:string|null}
 export type NativeFileDelivery=NativeDelivery;
 const digest=(value:string|Buffer)=>createHash('sha256').update(value).digest('hex');
 const CACHE_LIFETIME_MS=24*60*60*1000;
+const outputLimits={fileBytes:NATIVE_FILE_LIMIT,totalBytes:NATIVE_FILE_LIMIT};
 const descriptor=(handle:FileHandle)=>'/proc/self/fd/'+handle.fd;
 const flags=constants.O_RDONLY|constants.O_DIRECTORY|constants.O_NOFOLLOW|constants.O_NONBLOCK;
 function id(value:string){if(!/^[a-zA-Z0-9_-]{1,100}$/.test(value))throw Error('Invalid native file identity');return value;}
@@ -25,18 +26,29 @@ export class NativeRunFiles {
  private readonly collecting=new Map<string,Promise<NativeFileDelivery>>();
  private readonly uploading=new Set<string>();
  private readonly cancelling=new Map<string,Promise<void>>();
+ private readonly readers=new Map<string,number>();
+ private readonly removing=new Set<string>();
  constructor(private db:Database.Database,private terminal:(identity:Identity)=>boolean,private collectCodebases:(identity:Identity,assertCurrent:()=>void)=>Promise<NativeCodebaseReceipt[]>=async()=>[],private collectCommands:(identity:Identity)=>Promise<import('../protocol/index.js').NativeCommandReceipt[]>=async()=>[],private collectChecks:(identity:Identity,outputSha:string,current:()=>void)=>Promise<{content:NativeCheckTarget[];checks:NativeDeliveredCheck[]}>=async(_i,sha)=>({content:[{kind:'outputs',sha256:sha}],checks:[]}),private collectDocuments:(identity:Identity,outputs:string,current:()=>void)=>Promise<void>=async()=>{}){db.exec(`
   CREATE TABLE IF NOT EXISTS assistant_native_run_files(
    run_id TEXT PRIMARY KEY,session_id TEXT NOT NULL,submission_id TEXT NOT NULL UNIQUE,cwd TEXT NOT NULL,
-   input_sha256 TEXT NOT NULL,state TEXT NOT NULL,delivery_json TEXT);
+   input_sha256 TEXT NOT NULL,state TEXT NOT NULL,delivery_json TEXT,delivery_accessed_at INTEGER);
  CREATE TABLE IF NOT EXISTS assistant_native_input_chunks(run_id TEXT NOT NULL,file_key TEXT NOT NULL,offset INTEGER NOT NULL,bytes BLOB NOT NULL,PRIMARY KEY(run_id,file_key,offset));
  CREATE TABLE IF NOT EXISTS assistant_native_delivery_files(run_id TEXT NOT NULL,file_key TEXT NOT NULL,bytes BLOB NOT NULL,PRIMARY KEY(run_id,file_key));
- CREATE TABLE IF NOT EXISTS assistant_native_delivery_releases(run_id TEXT PRIMARY KEY,delivery_id TEXT NOT NULL,package_sha256 TEXT NOT NULL);`);}
+ CREATE TABLE IF NOT EXISTS assistant_native_delivery_releases(run_id TEXT PRIMARY KEY,delivery_id TEXT NOT NULL,package_sha256 TEXT NOT NULL);`);
+  const columns=db.prepare('PRAGMA table_info(assistant_native_run_files)').all() as {name:string}[];
+  if(!columns.some(column=>column.name==='delivery_accessed_at'))db.exec('ALTER TABLE assistant_native_run_files ADD COLUMN delivery_accessed_at INTEGER');
+ }
  private row(run:string){return this.db.prepare('SELECT run_id,session_id AS engine_session_id,submission_id,cwd,input_sha256,state,delivery_json FROM assistant_native_run_files WHERE run_id=?').get(run) as Row|undefined;}
- pending():Identity[]{return this.db.prepare("SELECT session_id AS engine_session_id,run_id,submission_id FROM assistant_native_run_files WHERE delivery_json IS NULL AND state!='cancelled'").all() as Identity[];}
+ pending():Identity[]{return this.db.prepare("SELECT session_id AS engine_session_id,run_id,submission_id FROM assistant_native_run_files WHERE state='expiring' OR (delivery_json IS NULL AND state NOT IN ('cancelled','expired'))").all() as Identity[];}
+ private busy(run:string){
+  return this.preparing.has(run)||this.uploading.has(run)||this.cancelling.has(run)||this.collecting.has(run)||this.readers.has(run)||this.removing.has(run);
+ }
  private settledSession(session:string){
-  const rows=this.db.prepare('SELECT session_id AS engine_session_id,run_id,cwd,state,delivery_json FROM assistant_native_run_files WHERE session_id=?').all(session) as Array<{engine_session_id:string;run_id:string;cwd:string;state:string;delivery_json:string|null}>;
-  for(const row of rows){id(row.run_id);if(row.engine_session_id!==session||!row.delivery_json&&row.state!=='cancelled'||this.preparing.has(row.run_id)||this.collecting.has(row.run_id)||this.uploading.has(row.run_id))throw Error('Native owned file delivery is not settled');}
+  const rows=this.db.prepare('SELECT run_id,cwd,state,delivery_json FROM assistant_native_run_files WHERE session_id=?').all(session) as Pick<Row,'run_id'|'cwd'|'state'|'delivery_json'>[];
+  for(const row of rows){
+   id(row.run_id);
+   if(row.state==='expiring'||(!row.delivery_json&&row.state!=='cancelled'&&row.state!=='expired')||this.busy(row.run_id))throw Error('Native owned file delivery is not settled');
+  }
   return rows;
  }
  purgeSessionData(session:string):void{
@@ -50,7 +62,7 @@ export class NativeRunFiles {
   for(const row of rows){current();await removeOwnedWorkspace(join(row.cwd,'runs',row.run_id),current);current();}
  }
  assertSubmissionAllowed(session:string,run:string,submission:string):void{
-  const pending=this.db.prepare("SELECT run_id,submission_id FROM assistant_native_run_files WHERE session_id=? AND delivery_json IS NULL AND state!='cancelled'").all(session) as Array<{run_id:string;submission_id:string}>;
+  const pending=this.db.prepare("SELECT run_id,submission_id FROM assistant_native_run_files WHERE session_id=? AND delivery_json IS NULL AND state NOT IN ('cancelled','expired')").all(session) as Array<{run_id:string;submission_id:string}>;
   if(pending.some(row=>row.run_id!==run||row.submission_id!==submission))throw Error('Native delivery is pending; collect the original result before another turn');
  }
  cached(session:string,run:string,submission:string):NativeFileDelivery|null{
@@ -58,12 +70,12 @@ export class NativeRunFiles {
   if(row.engine_session_id!==session||row.submission_id!==submission)throw Error('Native delivery scope identity mismatch');
   return row.delivery_json?verifyNativeDelivery(JSON.parse(row.delivery_json)):null;
  }
- activeCount():number{return(this.db.prepare(`SELECT COUNT(*) AS n FROM assistant_native_run_files f WHERE f.delivery_json IS NULL AND f.state!='cancelled' AND NOT EXISTS(SELECT 1 FROM codex_native_submissions s WHERE s.submission_id=f.submission_id)`).get() as {n:number}).n;}
+ activeCount():number{return(this.db.prepare(`SELECT COUNT(*) AS n FROM assistant_native_run_files f WHERE f.delivery_json IS NULL AND f.state NOT IN ('cancelled','expired') AND NOT EXISTS(SELECT 1 FROM codex_native_submissions s WHERE s.submission_id=f.submission_id)`).get() as {n:number}).n;}
  async cancelPreparation(identity:Identity):Promise<void>{
   const row=this.row(identity.run_id);if(!row)return;
   if(row.engine_session_id!==identity.engine_session_id||row.submission_id!==identity.submission_id||row.delivery_json)throw Error('Native file cancellation identity conflict');
-  if(this.preparing.has(identity.run_id)||this.collecting.has(identity.run_id)||this.uploading.has(identity.run_id))throw Error('Native file work has not drained');
   const active=this.cancelling.get(row.run_id);if(active)return active;
+  if(this.busy(row.run_id)||row.state==='expiring'||row.state==='expired')throw Error('Native file work has not drained');
   const work=removeOwnedWorkspace(join(row.cwd,'runs',id(row.run_id))).then(()=>{
    this.db.prepare("UPDATE assistant_native_run_files SET state='cancelled' WHERE run_id=?").run(identity.run_id);
   });this.cancelling.set(row.run_id,work);
@@ -76,7 +88,7 @@ export class NativeRunFiles {
  }
  async fingerprint(identity:Identity,current:()=>void):Promise<string>{
   current();const row=this.row(identity.run_id);if(!row||row.state!=='ready'||row.engine_session_id!==identity.engine_session_id||row.submission_id!==identity.submission_id)throw Error('Native check output scope mismatch');
- const fingerprint=await visitOutputSnapshot(join(row.cwd,'runs',row.run_id,'outputs'),async(_name,_mime,source,size)=>transfer(source,size,current),NATIVE_FILE_LIMIT);current();return fingerprint;
+  const fingerprint=await visitOutputSnapshot(join(row.cwd,'runs',row.run_id,'outputs'),async(_name,_mime,source,size)=>transfer(source,size,current),outputLimits);current();return fingerprint;
  }
  private register(raw:Input){
   id(raw.run_id);id(raw.engine_session_id);id(raw.submission_id);
@@ -84,6 +96,7 @@ export class NativeRunFiles {
   const files=nativeFileManifestSchema.parse(raw.input_files),sha=digest(JSON.stringify(files)),prior=this.row(raw.run_id);
   if(prior?.state==='cancelled')throw Error('Native preparation was cancelled');
   if(prior&&(prior.engine_session_id!==raw.engine_session_id||prior.submission_id!==raw.submission_id||prior.cwd!==raw.cwd||prior.input_sha256!==sha))throw Error('Native file intent conflict');
+  if(prior&&((prior.state!=='preparing'&&prior.state!=='ready')||this.removing.has(raw.run_id)))throw Error('Native input workspace is closed');
   if(!prior)this.db.prepare("INSERT INTO assistant_native_run_files(run_id,session_id,submission_id,cwd,input_sha256,state,delivery_json) VALUES(?,?,?,?,?,'preparing',NULL)").run(raw.run_id,raw.engine_session_id,raw.submission_id,raw.cwd,sha);
   return files;
  }
@@ -160,49 +173,89 @@ export class NativeRunFiles {
   current();const row=this.row(id(identity.run_id));
   const delivery=this.cached(identity.engine_session_id,identity.run_id,identity.submission_id);
   const file=delivery?.manifest.find(value=>value.file_key===fileKey);
-  if(!row||row.state!=='ready'||delivery?.delivery_id!==deliveryId||!file||offset%NATIVE_CHUNK_BYTES!==0||offset>=file.size_bytes||!this.terminal(identity))throw Error('Native output chunk is outside the original available delivery');
-  return withOutputRoot(join(row.cwd,'runs',row.run_id,'delivery'),async directory=>{
-   const reader=await open(join(descriptor(directory),file.file_key),constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
-   try{
-    const info=await reader.stat();if(!info.isFile()||info.nlink!==1||info.size!==file.size_bytes)throw Error('Native output snapshot changed');
-    const bytes=Buffer.alloc(Math.min(NATIVE_CHUNK_BYTES,file.size_bytes-offset));
-    const {bytesRead}=await reader.read(bytes,0,bytes.length,offset);current();
-    if(bytesRead!==bytes.length)throw Error('Incomplete native output chunk');
-    return bytes;
-   }finally{await reader.close();}
-  });
+  if(!row||row.state!=='ready'||this.removing.has(row.run_id)||delivery?.delivery_id!==deliveryId||!file||offset%NATIVE_CHUNK_BYTES!==0||offset>=file.size_bytes||!this.terminal(identity))throw Error('Native output chunk is outside the original available delivery');
+  this.touchDelivery(row.run_id);
+  this.readers.set(row.run_id,(this.readers.get(row.run_id)??0)+1);
+  try{
+   return await withOutputRoot(join(row.cwd,'runs',row.run_id,'delivery'),async directory=>{
+    const reader=await open(join(descriptor(directory),file.file_key),constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+    try{
+     const info=await reader.stat();if(!info.isFile()||info.nlink!==1||info.size!==file.size_bytes)throw Error('Native output snapshot changed');
+     const bytes=Buffer.alloc(Math.min(NATIVE_CHUNK_BYTES,file.size_bytes-offset));
+     const {bytesRead}=await reader.read(bytes,0,bytes.length,offset);current();
+     if(bytesRead!==bytes.length)throw Error('Incomplete native output chunk');
+     return bytes;
+    }finally{await reader.close();}
+   });
+  }finally{
+   const remaining=this.readers.get(row.run_id)!-1;
+   if(remaining)this.readers.set(row.run_id,remaining);else this.readers.delete(row.run_id);
+  }
+ }
+ private touchDelivery(run:string){
+  this.db.prepare('UPDATE assistant_native_run_files SET delivery_accessed_at=? WHERE run_id=?').run(Date.now(),run);
  }
  async releaseDelivery(identity:Identity,deliveryId:string,packageHash:string,current:()=>void){
   current();const row=this.row(id(identity.run_id)),delivery=this.cached(identity.engine_session_id,identity.run_id,identity.submission_id);
   if(!row||delivery?.delivery_id!==deliveryId||delivery.package_sha256!==packageHash||!this.terminal(identity))throw Error('Native delivery release identity mismatch');
-  const root=join(row.cwd,'runs',row.run_id);
-  await removeOwnedWorkspace(join(root,'delivery'),current);
-  await removeOwnedWorkspace(join(root,'inputs'),current);
-  current();this.db.prepare("UPDATE assistant_native_run_files SET state='released' WHERE run_id=? AND submission_id=?").run(row.run_id,row.submission_id);
+  if(row.state==='released'||row.state==='expired')return;
+  if(row.state==='expiring'||this.busy(row.run_id))throw Error('Native delivery cleanup or transfer is in progress');
+  await this.removeTransferCache(row,'released',current);
  }
- async sweepTransferCaches(now=Date.now()){
-  const entries=this.db.prepare(`SELECT f.run_id,f.session_id AS engine_session_id,f.submission_id,f.cwd,f.delivery_json FROM assistant_native_run_files f
-   JOIN codex_native_submissions s ON s.submission_id=f.submission_id AND s.session_key=f.session_id
-   WHERE f.state='ready' AND s.status IN ('completed','failed','cancelled') AND s.updated_at<=? ORDER BY s.updated_at LIMIT 16`).all(now-CACHE_LIFETIME_MS) as Row[];
-  for(const row of entries){
-   if(!this.terminal(row)||this.collecting.has(row.run_id)||this.preparing.has(row.run_id)||this.uploading.has(row.run_id))continue;
+ private async removeTransferCache(row:Pick<Row,'cwd'|'run_id'|'submission_id'>,state:'released'|'expired',current:()=>void=()=>{}){
+  this.removing.add(row.run_id);
+  try{
    const root=join(row.cwd,'runs',id(row.run_id));
-   await removeOwnedWorkspace(join(root,'delivery'));
-   await removeOwnedWorkspace(join(root,'inputs'));
-   this.db.prepare("UPDATE assistant_native_run_files SET state=? WHERE run_id=? AND state='ready'").run(row.delivery_json?'released':'cancelled',row.run_id);
-  }
+   await removeOwnedWorkspace(join(root,'delivery'),current);
+   await removeOwnedWorkspace(join(root,'inputs'),current);
+   current();
+   this.db.prepare('UPDATE assistant_native_run_files SET state=? WHERE run_id=? AND submission_id=?').run(state,row.run_id,row.submission_id);
+  }finally{this.removing.delete(row.run_id);}
  }
- async collect(session:string,run:string,submission:string,assertCurrent:()=>void=()=>{}):Promise<NativeFileDelivery>{
+ async sweepTransferCaches(now=Date.now(),hooks:{
+  canExpire?:(identity:Identity)=>boolean|Promise<boolean>;
+  onExpired?:(identity:Identity)=>void;
+ }={}){
+  const cutoff=now-CACHE_LIFETIME_MS;
+  const entries=this.db.prepare(`SELECT f.run_id,f.session_id AS engine_session_id,f.submission_id,f.cwd,s.updated_at AS terminal_at FROM assistant_native_run_files f
+   JOIN codex_native_submissions s ON s.submission_id=f.submission_id AND s.session_key=f.session_id
+   WHERE s.status IN ('completed','failed','cancelled')
+    AND (f.state='expiring' OR (f.state='ready' AND COALESCE(f.delivery_accessed_at,s.updated_at)<=?))
+   ORDER BY COALESCE(f.delivery_accessed_at,s.updated_at) LIMIT 16`).all(cutoff) as (Identity&{cwd:string;terminal_at:number})[];
+  const claim=this.db.prepare(`UPDATE assistant_native_run_files SET state='expiring' WHERE run_id=? AND submission_id=?
+   AND (state='expiring' OR (state='ready' AND COALESCE(delivery_accessed_at,?)<=?))`);
+  const errors:unknown[]=[];
+  for(const row of entries){
+   if(this.busy(row.run_id)||!this.terminal(row))continue;
+   if(hooks.canExpire&&(!await hooks.canExpire(row)||this.busy(row.run_id)))continue;
+   // Recheck the deadline before claiming the Run. Earlier deletions in this batch may have yielded to a downloader.
+   if(!claim.run(row.run_id,row.submission_id,row.terminal_at,cutoff).changes)continue;
+   try{await this.removeTransferCache(row,'expired');hooks.onExpired?.(row);}
+   catch(error){errors.push(error);}
+  }
+  if(errors.length)throw new AggregateError(errors,'Native file transfer cache cleanup failed');
+ }
+ async collect(session:string,run:string,submission:string,assertCurrent:()=>void=()=>{},assertQuiescent?:()=>Promise<void>):Promise<NativeFileDelivery>{
   assertCurrent();
   const row=this.row(id(run));if(!row||row.engine_session_id!==session||row.submission_id!==submission)throw Error('Native delivery scope identity mismatch');
   if(!this.terminal(row))throw Error('Native execution is active or terminal state is unknown');
-  if(row.delivery_json)return verifyNativeDelivery(JSON.parse(row.delivery_json));
+  if(row.state==='expiring'||row.state==='expired')throw Error('Native delivery transfer cache has expired');
+  if(this.removing.has(run))throw Error('Native delivery release is in progress');
+  if(row.delivery_json){
+   const delivery=verifyNativeDelivery(JSON.parse(row.delivery_json));
+   if(row.state==='ready')this.touchDelivery(run);
+   return delivery;
+  }
   if(row.state!=='ready')throw Error('Native file intent was not sealed');
   const current=this.collecting.get(run);if(current)return current;
-  const promise=this.snapshot(row,assertCurrent).catch(async error=>{
-   if(!this.row(row.run_id)?.delivery_json)await removeOwnedWorkspace(join(row.cwd,'runs',row.run_id,'delivery'));
-   throw error;
-  });this.collecting.set(run,promise);
+  const promise=(async()=>{
+   await assertQuiescent?.();
+   return this.snapshot(row,assertCurrent).catch(async error=>{
+    if(!this.row(row.run_id)?.delivery_json)await removeOwnedWorkspace(join(row.cwd,'runs',row.run_id,'delivery'));
+    throw error;
+   });
+  })();
+  this.collecting.set(run,promise);
   try{return await promise;}finally{this.collecting.delete(run);}
  }
  private async snapshot(row:Row,assertCurrent:()=>void):Promise<NativeFileDelivery>{
@@ -218,7 +271,7 @@ export class NativeRunFiles {
     const sha256=await transfer(source,size,assertCurrent,writer);await writer.sync();
     manifest.push({file_key,name,mime_type,size_bytes:size,sha256});return sha256;
    }finally{await writer.close();}
-  },NATIVE_FILE_LIMIT));
+  },outputLimits));
   const commands=await this.collectCommands(identity);assertCurrent();
   const evidence=await this.collectChecks(identity,source_sha256,assertCurrent);assertCurrent();
   return this.db.transaction(()=>{
@@ -226,7 +279,7 @@ export class NativeRunFiles {
    if(!this.terminal(row))throw Error('Native terminal state changed during collection');
    const prior=this.row(row.run_id);if(prior?.delivery_json)return verifyNativeDelivery(JSON.parse(prior.delivery_json));
    const result=sealNativeDelivery({engine_session_id:row.engine_session_id,run_id:row.run_id,submission_id:row.submission_id,delivery_id:randomUUID(),manifest,source_sha256,codebases,commands,...evidence});
-   this.db.prepare('UPDATE assistant_native_run_files SET delivery_json=? WHERE run_id=? AND submission_id=?').run(JSON.stringify(result),row.run_id,row.submission_id);
+   this.db.prepare('UPDATE assistant_native_run_files SET delivery_json=?,delivery_accessed_at=? WHERE run_id=? AND submission_id=?').run(JSON.stringify(result),Date.now(),row.run_id,row.submission_id);
    return result;
   })();
  }

@@ -56,14 +56,18 @@ test('generation change while turn start is in flight saves exact late identity 
 });
 
 test.each(['collect_result','interrupt'] as const)('old %s cannot act after background list crosses a generation',async action=>{
- const f=await fixture(),gate=barrier();try{
+ const f=await fixture(),gate=barrier(),snapshot=vi.spyOn(outputFiles,'visitOutputSnapshot');try{
   await f.service.handle(f.prepare);await f.service.handle(f.submit);f.terminal();let entered=false;
   f.rpc.backgroundTerminals=async()=>{entered=true;await gate.promise;return{data:action==='interrupt'?[{processId:'owned',itemId:'item'}]:[],nextCursor:null};};
-  const collect=vi.spyOn(f.files,'collect');
   const pending=f.service.handle({action,...f.control,...(action==='interrupt'?{turn_id:'turn'}:{})});void pending.catch(()=>{});
-  await expect.poll(()=>entered).toBe(true);f.change();gate.release();await expect(pending).rejects.toThrow(/authority|generation|connection/i);
-  expect(f.calls).not.toContain('background/terminate');expect(collect).not.toHaveBeenCalled();expect(f.files.cached('session','run','submission')).toBeNull();
- }finally{gate.release();await f.close();}
+  await expect.poll(()=>entered).toBe(true);
+  if(action==='collect_result'){
+   await f.service.sweepTransferCaches(Date.now()+24*60*60*1000+1000);
+   expect(f.files.pending()).toHaveLength(1);
+  }
+  f.change();gate.release();await expect(pending).rejects.toThrow(/authority|generation|connection/i);
+  expect(f.calls).not.toContain('background/terminate');expect(snapshot).not.toHaveBeenCalled();expect(f.files.cached('session','run','submission')).toBeNull();
+ }finally{gate.release();snapshot.mockRestore();await f.close();}
 });
 
 test('close drains an in-flight preparation and rejects new requests without creating a thread',async()=>{

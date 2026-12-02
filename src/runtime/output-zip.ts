@@ -26,7 +26,7 @@ export async function createOutputZip(entries:ArchiveEntry[],maxBytes:number):Pr
   record.writeUInt16LE(name.length,28);
   record.writeUInt32LE(((entry.mode<<16)|(directory?0x10:0))>>>0,38);record.writeUInt32LE(offset,42);
   offset+=local.length+name.length+data.length;centralSize+=record.length+name.length;
-  if(offset+centralSize+22>maxBytes)throw new Error('Output ZIP exceeds 10 MiB');
+  if(offset+centralSize+22>maxBytes)throw new Error(`Output ZIP exceeds ${maxBytes/1024**2} MiB`);
   chunks.push(local,name,data);central.push(record,name);
  }
  const end=Buffer.alloc(22);
