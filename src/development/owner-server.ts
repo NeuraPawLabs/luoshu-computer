@@ -1,5 +1,4 @@
 import {createServer as createHttpServer, type IncomingMessage, type ServerResponse} from 'node:http';
-import {createServer as createHttpsServer} from 'node:https';
 import {mkdir,readdir,rm} from 'node:fs/promises';
 import {validateDevelopmentRoots} from './root-policy.js';
 import {join} from 'node:path';
@@ -10,9 +9,8 @@ import {DevelopmentKeyUnavailable, DevelopmentTicketVerifier} from './developmen
 import {resolveDevelopmentAgent} from './sessions.js';
 
 export interface OwnerServerOptions {
- stateDir:string; roots:string[]; host?:string; port?:number; origins?:string[];
+ stateDir:string; roots:string[];
  agentPaths?:Partial<Record<AgentId,string>>; maxSessions?:number;
- tls?:{cert:string|Buffer;key:string|Buffer};
 }
 class HttpFailure extends Error {constructor(readonly status:number,message:string){super(message);}}
 const unauthorized=()=>new HttpFailure(401,'Unauthorized');
@@ -23,10 +21,6 @@ async function jsonBody(request:IncomingMessage):Promise<any> {
  try{return JSON.parse(Buffer.concat(chunks).toString('utf8'));}catch{throw new HttpFailure(400,'Invalid JSON');}
 }
 export async function startOwnerDevelopmentServer(options:OwnerServerOptions):Promise<{url:string;close:()=>Promise<void>}> {
- const host=options.host??'127.0.0.1';
- if(!['127.0.0.1','::1'].includes(host)&&!options.tls)throw Error('Non-loopback native development requires explicit TLS');
- const origins=new Set(options.origins??[]);
- for(const origin of origins){let parsed:URL;try{parsed=new URL(origin);}catch{throw Error('Invalid browser origin');}if(!['http:','https:'].includes(parsed.protocol)||parsed.origin!==origin)throw Error('Invalid browser origin');}
  const roots=validateDevelopmentRoots(options.roots);
  const access=new OwnerAccess(options.stateDir);
  const ticketVerifier = new DevelopmentTicketVerifier();
@@ -52,28 +46,17 @@ export async function startOwnerDevelopmentServer(options:OwnerServerOptions):Pr
  };
  const send=(response:ServerResponse,status:number,body?:unknown)=>{response.statusCode=status;response.setHeader('Content-Type','application/json');response.end(body===undefined?undefined:JSON.stringify(body));};
  const handle=async(request:IncomingMessage,response:ServerResponse)=>{
-  response.setHeader('Cache-Control','no-store');response.setHeader('Vary','Origin');response.setHeader('X-Content-Type-Options','nosniff');
+  response.setHeader('Cache-Control','no-store');response.setHeader('X-Content-Type-Options','nosniff');
   try{
    const origin=request.headers.origin;
    const accessRequest = request.url === '/native/v1/access';
-   if (!['/native/v1/pair', '/native/v1/access', '/native/v1/commands'].includes(request.url ?? '')) throw new HttpFailure(404, 'Not found');
+   if (!accessRequest && request.url !== '/native/v1/commands') throw new HttpFailure(404, 'Not found');
    const binding = access.developmentBinding();
-   const boundBrowser = origin !== undefined && origin === binding?.issuer;
-   if (origin) {
-    const allowed = accessRequest ? boundBrowser : origins.has(origin) || request.url === '/native/v1/commands' && boundBrowser;
-    if (!allowed) throw new HttpFailure(403, 'Forbidden origin');
-    response.setHeader('Access-Control-Allow-Origin', origin);
-   }
-   if(request.method==='OPTIONS'){
-    if(!origin||request.headers['access-control-request-method']!=='POST')throw new HttpFailure(403,'Forbidden preflight');
-    const headers=String(request.headers['access-control-request-headers']??'').toLowerCase().split(',').map(h=>h.trim()).filter(Boolean);
-    if(headers.some(h=>!['authorization','content-type'].includes(h)))throw new HttpFailure(403,'Forbidden preflight');
-    response.setHeader('Access-Control-Allow-Methods','POST');response.setHeader('Access-Control-Allow-Headers','Authorization, Content-Type');send(response,204);return;
-   }
+   if (!binding || origin === undefined) throw unauthorized();
+   if (origin !== binding.issuer) throw new HttpFailure(403, 'Forbidden origin');
    if(request.method!=='POST')throw new HttpFailure(405,'Method not allowed');
    if(closing)throw new HttpFailure(503,'Worker shutting down');
    if (accessRequest) {
-    if (!binding || !boundBrowser) throw unauthorized();
     const body: unknown = await jsonBody(request);
     if (typeof body !== 'object' || !body || !('ticket' in body) || typeof body.ticket !== 'string' || Object.keys(body).length !== 1) {
      throw unauthorized();
@@ -94,11 +77,6 @@ export async function startOwnerDevelopmentServer(options:OwnerServerOptions):Pr
     }
     return;
    }
-   if(request.url==='/native/v1/pair'){
-    const body=await jsonBody(request);
-    if(!body||typeof body.proof!=='string'||body.proof.length>512||Object.keys(body).length!==1)throw unauthorized();
-    try{send(response,200,access.pair(body.proof));}catch{throw unauthorized();}return;
-   }
    const match=/^Bearer ([A-Za-z0-9_-]{43})$/.exec(request.headers.authorization??'');
    if(!match)throw unauthorized();
    let authorization;try{authorization=access.authenticate(match[1]);}catch{throw unauthorized();}
@@ -115,12 +93,12 @@ export async function startOwnerDevelopmentServer(options:OwnerServerOptions):Pr
   }catch(error){if(!response.writableEnded)send(response,error instanceof HttpFailure?error.status:500,{error:error instanceof HttpFailure?error.message:'Native development unavailable'});}
  };
  const handler=(request:IncomingMessage,response:ServerResponse)=>{void handle(request,response);};
- const server=options.tls?createHttpsServer(options.tls,handler):createHttpServer(handler);
+ const server=createHttpServer(handler);
  server.requestTimeout=10000;server.headersTimeout=10000;
- try{await new Promise<void>((resolve,reject)=>{server.once('error',reject);server.listen(options.port??47831,host,()=>{server.off('error',reject);resolve();});});}
+ try{await new Promise<void>((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',()=>{server.off('error',reject);resolve();});});}
  catch(error){access.close();throw error;}
  const address=server.address();if(!address||typeof address==='string')throw Error('Native listener address unavailable');
- return {url:`${options.tls?'https':'http'}://${host.includes(':')?`[${host}]`:host}:${address.port}`,close:async()=>{
+ return {url:`http://127.0.0.1:${address.port}`,close:async()=>{
   closing=true;const stopped=new Promise<void>((resolve,reject)=>server.close(error=>error?reject(error):resolve()));server.closeIdleConnections();
   await stopped;await Promise.all([...services.values()].map(async service=>{const ready=await service.catch(()=>undefined);if(ready)await ready.stopAll();}));access.close();
  }};

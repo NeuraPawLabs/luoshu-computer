@@ -1,3 +1,4 @@
+import { resolveComputerPaths } from '../../src/cli/paths.js';
 import { expect, test } from 'vitest';
 import { computerDoctor, computerStatus, uninstallComputer } from '../../src/cli/diagnostics.js';
 import { COMPUTER_VERSION } from '../../src/cli/version.js';
@@ -33,10 +34,31 @@ test('doctor reports Agents from the current environment report', async () => {
   expect(checks).toEqual(expect.arrayContaining([expect.objectContaining({ id: 'agents', status: 'ok', message: '至少检测到一个 Agent' })]));
 });
 
-test('uninstall keeps identity unless purge is explicit', async () => {
-  const removed: string[] = [];
-  await uninstallComputer({ paths: { root: '/tmp/luoshu', state: '/tmp/luoshu/state', versions: '/tmp/luoshu/versions', current: '/tmp/luoshu/current', executable: '/tmp/bin/luoshu-computer', service: '/tmp/service' }, purge: false, run: async () => undefined, remove: async path => { removed.push(path); } });
-  expect(removed).not.toContain('/tmp/luoshu/state');
-  await uninstallComputer({ paths: { root: '/tmp/luoshu', state: '/tmp/luoshu/state', versions: '/tmp/luoshu/versions', current: '/tmp/luoshu/current', executable: '/tmp/bin/luoshu-computer', service: '/tmp/service' }, purge: true, run: async () => undefined, remove: async path => { removed.push(path); } });
-  expect(removed).toContain('/tmp/luoshu/state');
+const uninstallPaths=[resolveComputerPaths('/home/test'),resolveComputerPaths('/home/test','development')];
+
+test('uninstall skips a missing task unit, removes the development unit, and keeps state unless purged', async () => {
+  const removed:string[]=[],commands:string[][]=[];
+  const run=async (_program:string,args:string[])=>{
+    commands.push(args);
+    if(args[1]==='show')return args.at(-1)==='luoshu-computer.service'?'LoadState=not-found\nActiveState=inactive':'LoadState=loaded\nActiveState=active';
+    if(args.at(-1)==='luoshu-computer.service')throw Error('Unit file luoshu-computer.service does not exist');
+    return '';
+  };
+  const options={paths:uninstallPaths,run,remove:async(path:string)=>{removed.push(path);}};
+  await uninstallComputer(options);
+  expect(commands).toContainEqual(['--user','disable','--now','luoshu-computer-development.service']);
+  expect(commands).not.toContainEqual(['--user','disable','--now','luoshu-computer.service']);
+  expect(removed).toEqual([...uninstallPaths.map(path=>path.service),uninstallPaths[0].executable]);
+  await uninstallComputer({...options,purge:true});
+  for(const path of uninstallPaths)expect(removed).toContain(path.state);
+});
+
+test('uninstall reports real service control errors before removing files',async()=>{
+  const removed:string[]=[];
+  const run=async(_program:string,args:string[])=>{
+    if(args[1]==='show')return 'LoadState=loaded\nActiveState=active';
+    throw Error('Access denied');
+  };
+  await expect(uninstallComputer({paths:uninstallPaths,run,remove:async path=>{removed.push(path);}})).rejects.toThrow('Access denied');
+  expect(removed).toEqual([]);
 });

@@ -13,7 +13,7 @@ const secret=()=>randomBytes(32).toString('base64url');
 const unauthorized=()=>new Error('Unauthorized');
 const BROWSER_CREDENTIAL_LIFETIME_MS = 12 * 60 * 60_000;
 
-/** Device-local authorization for legacy pairing proofs and the explicitly bound Engine. */
+/** Device-local authorization for the bound Engine and its owner. */
 export class OwnerAccess {
  readonly path:string;
  private readonly db:Database.Database;
@@ -22,8 +22,6 @@ export class OwnerAccess {
   this.path=join(dir,'owner.db');this.db=new Database(this.path);chmodSync(this.path,0o600);
   this.db.pragma('busy_timeout = 5000');
   this.db.exec(`CREATE TABLE IF NOT EXISTS binding (singleton INTEGER PRIMARY KEY CHECK(singleton=1),issuer TEXT NOT NULL,subject TEXT NOT NULL,generation TEXT NOT NULL);
-   CREATE TABLE IF NOT EXISTS proofs (hash TEXT PRIMARY KEY,generation TEXT NOT NULL,expires INTEGER NOT NULL);
-   CREATE TABLE IF NOT EXISTS credentials (id TEXT PRIMARY KEY,hash TEXT UNIQUE NOT NULL,generation TEXT NOT NULL);
    CREATE TABLE IF NOT EXISTS development_binding (
     singleton INTEGER PRIMARY KEY CHECK(singleton=1), device_id TEXT NOT NULL, origin TEXT NOT NULL, binding_id TEXT NOT NULL
    );
@@ -33,34 +31,12 @@ export class OwnerAccess {
    );`);
  }
  binding():Binding|undefined {return this.db.prepare('SELECT issuer,subject,generation FROM binding WHERE singleton=1').get() as Binding|undefined;}
- preparePair(owner:NativeOwner, now=Date.now()):{proof:string;expires_at:number;owner:NativeOwner;generation:string} {
-  return this.db.transaction(()=>{
-   const binding=this.confirmOwner(owner);
-   const proof=secret(),expires_at=now+300000;
-   this.db.prepare('DELETE FROM proofs WHERE expires <= ?').run(now);
-   this.db.prepare('INSERT INTO proofs VALUES (?,?,?)').run(digest(proof),binding.generation,expires_at);
-   return {proof,expires_at,owner:{issuer:binding.issuer,subject:binding.subject},generation:binding.generation};
-  }).immediate();
- }
- pair(proof:string,now=Date.now()):OwnerAuthorization&{credential:string} {
-  return this.db.transaction(()=>{
-   const binding=this.binding();
-   const record=this.db.prepare('SELECT generation,expires FROM proofs WHERE hash=?').get(digest(proof)) as {generation:string;expires:number}|undefined;
-   if(!binding||!record||record.generation!==binding.generation||record.expires<=now)throw unauthorized();
-   this.db.prepare('DELETE FROM proofs WHERE hash=?').run(digest(proof));
-   const credential=secret(),credential_id=randomUUID();
-   this.db.prepare('INSERT INTO credentials VALUES (?,?,?)').run(credential_id,digest(credential),binding.generation);
-   return {credential,credential_id,owner:{issuer:binding.issuer,subject:binding.subject},generation:binding.generation};
-  }).immediate();
- }
  developmentBinding(): DevelopmentBinding | undefined {
   return this.db.prepare(`SELECT b.issuer,b.subject,b.generation,d.device_id,d.origin,d.binding_id
     FROM binding b JOIN development_binding d USING (singleton)`).get() as DevelopmentBinding | undefined;
  }
- bindDevelopment(owner: NativeOwner, deviceId: string, endpoint: string): NativeDevelopmentDescriptor {
-  const origin = new URL(endpoint).origin;
-  if (endpoint !== origin && endpoint !== `${origin}/`) throw new Error('Expected the native development service origin');
-  const descriptor = nativeDevelopmentDescriptorSchema.parse({issuer: owner.issuer, device_id: deviceId, origin, binding_id: randomUUID()});
+ bindDevelopment(owner: NativeOwner, deviceId: string): NativeDevelopmentDescriptor {
+  const descriptor = nativeDevelopmentDescriptorSchema.parse({issuer: owner.issuer, device_id: deviceId, origin: owner.issuer, binding_id: randomUUID()});
   return this.db.transaction(() => {
    this.confirmOwner(owner);
    const prior = this.developmentBinding();
@@ -88,21 +64,19 @@ export class OwnerAccess {
  authenticate(credential:string, now = Date.now()):OwnerAuthorization {
   const hash = digest(credential);
   const row=this.db.prepare(`SELECT b.issuer,b.subject,b.generation,c.id FROM binding b
-   JOIN (SELECT id,generation FROM credentials WHERE hash=? UNION ALL
-    SELECT id,generation FROM development_credentials WHERE hash=? AND expires>?) c ON b.generation=c.generation`).get(hash,hash,now) as Binding&{id:string}|undefined;
+   JOIN development_credentials c ON b.generation=c.generation WHERE c.hash=? AND c.expires>?`).get(hash,now) as Binding&{id:string}|undefined;
   if(!row)throw unauthorized();
   return {owner:{issuer:row.issuer,subject:row.subject},generation:row.generation,credential_id:row.id};
  }
  revoke(id:string):void {
   this.db.transaction(() => {
-   this.db.prepare('DELETE FROM credentials WHERE id=?').run(id);
    this.db.prepare('DELETE FROM development_credentials WHERE id=?').run(id);
   }).immediate();
  }
  unbind():void {
   this.db.transaction(() => {
    this.db.exec(`DELETE FROM used_development_tickets; DELETE FROM development_credentials;
-    DELETE FROM development_binding; DELETE FROM proofs; DELETE FROM credentials; DELETE FROM binding;`);
+    DELETE FROM development_binding; DELETE FROM binding;`);
   }).immediate();
  }
  private confirmOwner(owner: NativeOwner): Binding {

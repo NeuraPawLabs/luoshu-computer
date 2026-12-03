@@ -118,6 +118,6 @@ test('a narrowing update waits for a confirmed running task to finish without ab
 
 test('setup rejects invalid development roots before consuming the pairing code',async()=>{
  const {root}=await fixture();let calls=0;
- await expect(pairWorker({stateDir:join(root,'state'),url:'https://example.test',code:'pairing-code',name:'test',capacity:1,developmentRoots:[join(root,'missing')],fetchImpl:async()=>{calls++;throw Error('must not pair');}})).rejects.toThrow();
+ await expect(pairWorker({stateDir:join(root,'state'),url:'https://example.test',code:'pairing-code',capacity:1,developmentRoots:[join(root,'missing')],fetchImpl:async()=>{calls++;throw Error('must not pair');}})).rejects.toThrow();
  expect(calls).toBe(0);
 });

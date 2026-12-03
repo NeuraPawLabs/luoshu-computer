@@ -10,15 +10,11 @@ export const nativeDevelopmentOriginSchema = z.string().max(512).refine(value =>
   }
 }, 'Expected a canonical HTTPS origin or loopback HTTP origin');
 
-export const nativeDevelopmentReportSchema = z.object({
+export const nativeDevelopmentDescriptorSchema = z.object({
   origin: nativeDevelopmentOriginSchema,
   binding_id: z.uuid(),
-}).strict();
-
-export const nativeDevelopmentDescriptorSchema = nativeDevelopmentReportSchema.extend({
   device_id: z.uuid(),
   issuer: nativeDevelopmentOriginSchema,
-});
+}).strict();
 
 export type NativeDevelopmentDescriptor = z.infer<typeof nativeDevelopmentDescriptorSchema>;
-export type NativeDevelopmentReport = z.infer<typeof nativeDevelopmentReportSchema>;

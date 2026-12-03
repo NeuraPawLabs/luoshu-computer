@@ -38,16 +38,16 @@ async function fixture() {
   await writeFile(codex, '#!/bin/sh\ncat\n', {mode: 0o700});
   const access = new OwnerAccess(root);
   alive.push(async () => access.close());
-  const native = await startOwnerDevelopmentServer({stateDir: root, roots: [root], port: 0,
+  const native = await startOwnerDevelopmentServer({stateDir: root, roots: [root],
     agentPaths: {codex, opencode: join(root, 'missing-opencode')}});
   alive.push(native.close);
   const owner = {issuer, subject: 'device-owner'};
   const deviceId = randomUUID();
-  const configure = () => access.bindDevelopment(owner, deviceId, native.url);
+  const configure = () => access.bindDevelopment(owner, deviceId);
   const makeTicket = (binding: ReturnType<typeof configure>, override = {}, privateKey = key.privateKey) => {
     const now = Date.now();
     const payload = Buffer.from(JSON.stringify({iss: issuer, sub: owner.subject, device_id: deviceId,
-      binding_id: binding.binding_id, aud: native.url, iat: now, exp: now + 60_000, jti: randomUUID(), ...override})).toString('base64url');
+      binding_id: binding.binding_id, aud: issuer, iat: now, exp: now + 60_000, jti: randomUUID(), ...override})).toString('base64url');
     return `${payload}.${sign(null, Buffer.from(`luoshu:owner-development:v1:${payload}`), privateKey).toString('base64url')}`;
   };
   const nativePost = (path: string, body: unknown, credential?: string, origin: string | null = issuer) => fetch(`${native.url}/native/v1/${path}`, {
@@ -60,17 +60,15 @@ async function fixture() {
 
 test('exchanges a valid owner ticket once and preserves the local Harness generation', async () => {
   const f = await fixture();
-  const old = f.access.preparePair(f.owner);
   const binding = f.configure();
-  expect(binding).toEqual({issuer: f.issuer, device_id: f.deviceId, origin: f.native.url, binding_id: expect.any(String)});
+  expect(binding).toEqual({issuer: f.issuer, device_id: f.deviceId, origin: f.issuer, binding_id: expect.any(String)});
   expect(f.configure()).toEqual(binding);
   const ticket = f.makeTicket(binding);
   const responses = await Promise.all([f.nativePost('access', {ticket}), f.nativePost('access', {ticket})]);
   expect(responses.map(response => response.status).sort()).toEqual([200, 401]);
   const accepted = responses.find(response => response.ok)!;
-  expect(accepted.headers.get('Access-Control-Allow-Origin')).toBe(f.issuer);
   const body = await accepted.json() as {credential: string; credential_id: string; expires_at: number};
-  expect(body).toMatchObject({owner: f.owner, generation: old.generation, device_id: f.deviceId,
+  expect(body).toMatchObject({owner: f.owner, generation: f.access.binding()?.generation, device_id: f.deviceId,
     agents: [{id:'codex', version:null, detected:true}, {id:'opencode', version:null, detected:false}]});
   expect(await (await f.nativePost('commands', {action: 'roots'}, body.credential)).json()).toEqual({action: 'roots', roots: [f.root]});
   expect(() => f.access.authenticate(body.credential, body.expires_at)).toThrow(/Unauthorized/);
@@ -83,11 +81,6 @@ test('exchanges a valid owner ticket once and preserves the local Harness genera
 test('checks exact issuer, audience, owner, device, binding, time and browser origin before redemption', async () => {
   const f = await fixture();
   const binding = f.configure();
-  const preflight = await fetch(`${f.native.url}/native/v1/access`, {method: 'OPTIONS', headers: {
-    origin: f.issuer, 'access-control-request-method': 'POST', 'access-control-request-headers': 'content-type',
-  }});
-  expect(preflight.status).toBe(204);
-  expect(preflight.headers.get('Access-Control-Allow-Origin')).toBe(f.issuer);
   const now = Date.now();
   for (const claims of [{iss: 'https://another.test'}, {aud: 'https://another.test'}, {sub: 'shared-admin'},
     {device_id: randomUUID()}, {binding_id: randomUUID()}, {iat: now - 60_500, exp: now - 500}, {iat: now, exp: now + 60_001}]) {
@@ -119,8 +112,16 @@ test('unbinding and rebinding while a key request is in flight rejects the old t
 test('temporary issuer failure does not invalidate an admitted owner session', async () => {
   const f = await fixture();
   const binding = f.configure();
-  const paired = f.access.pair(f.access.preparePair(f.owner).proof);
+  const admitted = await f.nativePost('access', {ticket: f.makeTicket(binding)});
+  const {credential} = await admitted.json();
+  f.takeIssuerOffline();
+  expect((await f.nativePost('commands', {action: 'roots'}, credential)).status).toBe(200);
+});
+
+
+test('an unavailable Engine signing key prevents a new access exchange', async () => {
+  const f = await fixture();
+  const binding = f.configure();
   f.takeIssuerOffline();
   expect((await f.nativePost('access', {ticket: f.makeTicket(binding)})).status).toBe(503);
-  expect((await f.nativePost('commands', {action: 'roots'}, paired.credential)).status).toBe(200);
 });

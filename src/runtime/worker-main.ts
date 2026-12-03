@@ -1,9 +1,7 @@
 #!/usr/bin/env node
-import {isOwnerDevelopmentCommand, runOwnerDevelopmentCommand} from '../development/owner-cli.js';
 import {lockAccountExecution} from './account-execution-lock.js';
-import {codexSandboxModeSchema} from '../protocol/index.js';
 import {CodexPermissions} from './codex-permissions.js';
-import { pairWorker, WorkerClient } from './client.js';
+import { WorkerClient } from './client.js';
 import { loadWorkerConfig, buildEnvironmentReport, updateWorkerConfig } from './environment.js';
 import {gitSshCommand,startGitCredentialServer} from './git-helper.js';
 import { Executor } from './executor.js';
@@ -20,14 +18,7 @@ import {attachAssistantEngine} from '../engines/runtime.js';
 function args(argv:string[],allowed:string[]):Record<string,string>{const out:Record<string,string>={};for(let i=0;i<argv.length;i++){const key=argv[i]?.slice(2);if(!argv[i]?.startsWith('--')||!allowed.includes(key!)||Object.hasOwn(out,key!))throw new Error(`Unknown or repeated argument ${argv[i]}`);const value=argv[++i];if(value===undefined||value.startsWith('--'))throw new Error(`Missing value for --${key}`);out[key!]=value;}return out;}
 async function main():Promise<void>{
  const [command,...rest]=process.argv.slice(2);
- if (isOwnerDevelopmentCommand(command)) return runOwnerDevelopmentCommand(command, rest);
 
- if(command==='join'){
-  const a=args(rest,['url','code','name','state','capacity','codex-path','opencode-path','maintenance-root','development-root','codex-sandbox']);
-  if(!a.url||!a.code||!a.name||!a.state)throw new Error('join requires --url --code --name --state');
-  if(a['maintenance-root']&&!a['maintenance-root'].startsWith('/'))throw new Error('Maintenance root must be absolute');
-  console.log(JSON.stringify(await pairWorker({stateDir:a.state,url:a.url,code:a.code,name:a.name,codexSandbox:codexSandboxModeSchema.parse(a['codex-sandbox']??'workspace-write'),capacity:Number(a.capacity??'1'),codexPath:a['codex-path'],opencodePath:a['opencode-path'],...(a['development-root']?{developmentRoots:[a['development-root']]}:{}),maintenanceRoots:a['maintenance-root']?[a['maintenance-root']]:[]})));return;
- }
  if(command==='agents'){
   const a=args(rest,['state','codex-path','opencode-path']);const mutating=a['codex-path']!==undefined||a['opencode-path']!==undefined;
   if(!a.state){if(mutating)throw new Error('Agent path changes require --state');console.log(JSON.stringify(await buildEnvironmentReport({name:'local',capacity:1})));return;}
@@ -49,6 +40,6 @@ async function main():Promise<void>{
   for(const item of interrupted)client.state.appendEvent({type:'event',attempt_id:item.attemptId,lease_epoch:item.leaseEpoch,sequence:client.state.nextSequence(item.attemptId),event:{type:'unknown',reason:'Worker restarted without a verifiable supervised process'}});
   try{await client.connect();}catch(error){await shutdown();throw error;}return;}catch(error){await releaseAccount();throw error;}
  }
- throw new Error('Usage: worker join|agents|run|native-bind|native-pair|native-run|native-revoke|native-unbind');
+ throw new Error('Usage: worker agents|run');
 }
 main().catch(error=>{console.error(String(error));process.exitCode=1;});

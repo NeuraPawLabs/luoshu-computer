@@ -2,7 +2,6 @@ import { z } from 'zod';
 import { agentIdSchema, idSchema, PROTOCOL_VERSION } from './wire-base.js';
 import { gitHostSchema } from './git.js';
 import { requiredDeviceEngineFeatures } from './assistant-engine.js';
-import { nativeDevelopmentReportSchema } from './native-development.js';
 
 const nonEmpty = z.string().trim().min(1);
 const absolutePath = z.string().min(1).max(4096).startsWith('/').refine(v => !/[\x00-\x1f\x7f]/.test(v));
@@ -98,7 +97,6 @@ export const deviceObservationSchema = z.object({
   agents: z.array(deviceAgentReportSchema).max(2),
   services: z.array(deviceServiceReportSchema).max(100),
   git_credentials: z.array(gitCredentialSchema).max(100),
-  native_development: nativeDevelopmentReportSchema.optional(),
 }).strict().superRefine((value, ctx) => {
   if (new Set(value.agents.map(a => a.id)).size !== value.agents.length) ctx.addIssue({ code: 'custom', path: ['agents'], message: 'Duplicate agents' });
   if (new Set(value.services.map(s => s.id)).size !== value.services.length) ctx.addIssue({ code: 'custom', path: ['services'], message: 'Duplicate services' });

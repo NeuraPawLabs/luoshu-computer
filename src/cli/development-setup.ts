@@ -39,7 +39,7 @@ async function enroll(options:DevelopmentSetupOptions, issuer:string, name:strin
     const identity = await createIdentity(state);
     const response = await fetch(`${issuer}/api/devices/join`,{
       method:'POST',headers:{'content-type':'application/json'},
-      body:JSON.stringify({code:options.code,name,public_key:identity.publicKey,mode:'development'}),
+      body:JSON.stringify({code:options.code,name,public_key:identity.publicKey}),
       redirect:'error',signal:AbortSignal.timeout(15_000),
     });
     if (!response.ok) {
@@ -47,7 +47,7 @@ async function enroll(options:DevelopmentSetupOptions, issuer:string, name:strin
       throw Error(`Development registration failed (${response.status})`);
     }
     const result = enrolledDevice.parse(await response.json());
-    const {binding_id} = access.bindDevelopment({issuer,subject:result.owner_id},result.device_id,issuer);
+    const {binding_id} = access.bindDevelopment({issuer,subject:result.owner_id},result.device_id);
     const config = {...result,...releaseSource,issuer,name,roots,binding_id};
     const {status:_status,...saved} = config;
     await saveDevelopmentConfig(state,saved);

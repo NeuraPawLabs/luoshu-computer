@@ -1,8 +1,10 @@
-import { readFile, rm, unlink } from 'node:fs/promises';
+import { readFile, rm } from 'node:fs/promises';
 import type { DeviceObservation } from '../protocol/index.js';
 import type { ComputerPaths } from './paths.js';
 import { COMPUTER_VERSION } from './version.js';
 import { execFile } from 'node:child_process';
+import {basename} from 'node:path';
+import {promisify} from 'node:util';
 
 export interface ComputerStatus { version: string; service: string; server?: string; worker_id?: string; agents: DeviceObservation['agents']; assistant_engines?: DeviceObservation['services'] }
 export interface DoctorCheck { id: 'config' | 'permissions' | 'service' | 'core' | 'agents'; status: 'ok' | 'warn' | 'error'; message: string }
@@ -29,10 +31,32 @@ export async function computerDoctor(options: { paths: ComputerPaths; serviceSta
   return checks;
 }
 
-export async function uninstallComputer(options: { paths: ComputerPaths; purge?: boolean; run: (command: string, args: string[]) => Promise<void> | void; remove?: (path: string) => Promise<void> }): Promise<void> {
-  await options.run('systemctl', ['--user', 'disable', '--now', 'luoshu-computer.service']);
-  const remove = options.remove ?? (async path => { await unlink(path).catch(() => undefined); });
-  await remove(options.paths.service);
-  await remove(options.paths.executable);
-  if (options.purge) await (options.remove ?? (async path => { await rm(path, { recursive: true, force: true }); }))(options.paths.state);
+const exec=promisify(execFile);
+
+export async function uninstallComputer(options: {
+  paths: readonly [ComputerPaths,ComputerPaths]; purge?: boolean;
+  run?: (command:string,args:string[])=>Promise<string>;
+  remove?: (path:string,recursive?:boolean)=>Promise<void>;
+}): Promise<void> {
+  const run=options.run??(async (command,args)=>(await exec(command,args)).stdout);
+  const remove=options.remove??((path,recursive=false)=>rm(path,{recursive,force:true}));
+  const systemctl=(...args:string[])=>run('systemctl',['--user',...args]);
+  const state=(unit:string)=>systemctl('show','--property=LoadState','--property=ActiveState',unit);
+  for(const paths of options.paths){
+    const unit=basename(paths.service);
+    const current=await state(unit);
+    if(current.includes('LoadState=not-found')){
+      if(!current.includes('ActiveState=inactive')&&!current.includes('ActiveState=failed'))await systemctl('stop',unit);
+      continue;
+    }
+    try { await systemctl('disable','--now',unit); }
+    catch(error){
+      const latest=await state(unit).catch(()=> '');
+      if(!latest.includes('LoadState=not-found')||!latest.includes('ActiveState=inactive'))throw error;
+    }
+  }
+  for(const paths of options.paths)await remove(paths.service);
+  await systemctl('daemon-reload');
+  await remove(options.paths[0].executable);
+  if(options.purge)for(const paths of options.paths)await remove(paths.state,true);
 }

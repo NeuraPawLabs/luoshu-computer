@@ -51,11 +51,11 @@ test('relays encrypted owner operations and resumes the same running PTY after t
   const issuer = `http://127.0.0.1:${(engine.address() as {port:number}).port}`;
   const deviceId = randomUUID(), subject = 'owner-account';
   const access = new OwnerAccess(root);
-  const {binding_id: bindingId} = access.bindDevelopment({issuer,subject},deviceId,issuer);
+  const {binding_id: bindingId} = access.bindDevelopment({issuer,subject},deviceId);
   access.close();
   const program = join(root,'agent');
   await writeFile(program, '#!/bin/sh\nprintf "prepared\\n"\nwhile IFS= read -r line; do printf "received %s\\n" "$line"; done\n', {mode:0o700});
-  const native = await startOwnerDevelopmentServer({stateDir:root,roots:[root],port:0,agentPaths:{codex:program,opencode:'/missing'}});
+  const native = await startOwnerDevelopmentServer({stateDir:root,roots:[root],agentPaths:{codex:program,opencode:'/missing'}});
   const authenticated: { socket: WebSocket; public_key: string; signature: string; nonce: string; device_id: string; binding_id: string }[] = [];
   const received = new Map<string,Reply>();
   ws.on('connection', socket => {

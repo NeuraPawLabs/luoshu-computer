@@ -1,6 +1,5 @@
 import {createPrivateKey} from 'node:crypto';
 import {execFile} from 'node:child_process';
-import {rm} from 'node:fs/promises';
 import {basename} from 'node:path';
 import {promisify} from 'node:util';
 import {agentEnvironmentPath, loadIdentity, resolveAgentPaths} from '../runtime/environment.js';
@@ -41,7 +40,7 @@ export async function runDevelopmentDaemon(options:{paths:ComputerPaths;signal?:
     const {privateKey} = await loadIdentity(paths.state);
     const agentPaths=await resolveAgentPaths();
     process.env.PATH=agentEnvironmentPath(agentPaths);
-    native=await startOwnerDevelopmentServer({stateDir:paths.state,roots:config.roots,host:'127.0.0.1',port:0,agentPaths});
+    native=await startOwnerDevelopmentServer({stateDir:paths.state,roots:config.roots,agentPaths});
     if (signal.aborted) return;
     relay=startDevelopmentRelay({issuer:config.issuer,deviceId:config.device_id,bindingId:config.binding_id,
       devicePrivateKey:createPrivateKey(privateKey),listenerUrl:native.url});
@@ -55,24 +54,16 @@ export async function runDevelopmentDaemon(options:{paths:ComputerPaths;signal?:
   }
 }
 
-type LifecycleCommand = {command:'start'|'stop'|'restart'|'status'|'doctor'|'uninstall';purge?:boolean} | {command:'update';dev?:boolean};
+type LifecycleCommand = {command:'start'|'stop'|'restart'|'status'|'doctor'} | {command:'update';dev?:boolean};
 
-export async function runDevelopmentLifecycle(command:LifecycleCommand, paths:ComputerPaths, config:DevelopmentConfig|undefined,
+export async function runDevelopmentLifecycle(command:LifecycleCommand, paths:ComputerPaths, config:DevelopmentConfig,
   control:(args:string[])=>Promise<string> = systemctl):Promise<number> {
   const unit = basename(paths.service);
   const {command:action} = command;
-  if (action === 'uninstall') {
-    await control(['disable','--now',unit]);
-    await rm(paths.service,{force:true});
-    await control(['daemon-reload']);
-    if (command.purge) await rm(paths.state,{recursive:true,force:true});
-    return 0;
-  }
   if (action === 'start' || action === 'stop' || action === 'restart') {
     await control([action,unit]);
     return 0;
   }
-  if (!config) throw Error('Set up the development device before using this command');
   const serviceRunning = async () => (await control(['is-active',unit]).catch(() => '')).trim() === 'active';
   if (action === 'update') {
     // The executable is shared, but native sessions have no task journal. Ask

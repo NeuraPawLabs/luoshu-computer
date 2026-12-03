@@ -1,7 +1,7 @@
 import {COMPUTER_VERSION} from '../../src/cli/version.js';
 import { createServer } from 'node:http';
-import { randomUUID, verify } from 'node:crypto';
-import { mkdtemp, unlink, writeFile } from 'node:fs/promises';
+import { verify } from 'node:crypto';
+import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WebSocketServer, type WebSocket } from 'ws';
@@ -99,7 +99,7 @@ test('only an epoch-matched reconciliation releases an unknown execution capacit
 
 test('a reconciled message cannot stop a running supervised execution',async()=>{const {client,send}=await setup();client.state.recordStart('live_execution',1,{});await client.connect();send({type:'reconciled',attempt_id:'live_execution',lease_epoch:1});await new Promise(resolve=>setTimeout(resolve,20));expect(client.state.status('live_execution')).toBe('running');});
 
-test('pairing persists absolute Agent paths for the service environment',async()=>{const {loadWorkerConfig}=await import('../../src/runtime/environment.js');const dir=await mkdtemp(join(tmpdir(),'luoshu-pair-'));let body:any;const paired=await pairWorker({stateDir:dir,url:'https://example.test',name:'desk',code:'pairing-code',capacity:1,codexPath:'/missing/codex',opencodePath:'/missing/opencode',fetchImpl:async(url,init)=>{expect(url).toBe('https://example.test/api/devices/join');body=JSON.parse(String(init?.body));return new Response(JSON.stringify({device_id:'worker_1',status:'pending'}),{status:200});}});expect(paired).toEqual({workerId:'worker_1',status:'pending'});expect(body).toMatchObject({code:'pairing-code',public_key:expect.stringContaining('PUBLIC KEY')});expect(body).not.toHaveProperty('report');expect(await loadWorkerConfig(dir)).toMatchObject({agent_paths:{codex:'/missing/codex',opencode:'/missing/opencode'}});expect(await loadWorkerConfig(dir)).not.toHaveProperty('enabled_agents');});
+test('pairing persists absolute Agent paths for the service environment',async()=>{const {loadWorkerConfig}=await import('../../src/runtime/environment.js');const dir=await mkdtemp(join(tmpdir(),'luoshu-pair-'));let body:any;const paired=await pairWorker({stateDir:dir,url:'https://example.test',code:'pairing-code',capacity:1,codexPath:'/missing/codex',opencodePath:'/missing/opencode',fetchImpl:async(url,init)=>{expect(url).toBe('https://example.test/api/devices/task-join');body=JSON.parse(String(init?.body));return new Response(JSON.stringify({device_id:'worker_1',name:'desk'}),{status:200});}});expect(paired).toEqual({workerId:'worker_1',status:'active'});expect(body).toMatchObject({code:'pairing-code',public_key:expect.stringContaining('PUBLIC KEY')});expect(body).not.toHaveProperty('report');expect(await loadWorkerConfig(dir)).toMatchObject({agent_paths:{codex:'/missing/codex',opencode:'/missing/opencode'}});expect(await loadWorkerConfig(dir)).not.toHaveProperty('enabled_agents');});
 
 
 test('Engine transport has no native development command or response',async()=>{
@@ -117,28 +117,4 @@ test('Engine transport reports only the actual Codebase preparation adapter and 
  expect((f.client as any).describeServices()).toEqual([descriptor]);
  f.send({type:'codebase_prepare_request',request_id:'prepare-codebase',run_id:'run-codebase',codebases:[{id:'11111111-1111-4111-8111-111111111111',alias:'main',access_mode:'read',source:{kind:'local',path:'/scoped/source'},root_path:'.',default_branch:'main',branch:null}]});
  expect(await waitFor(()=>f.received.find(m=>m.type==='codebase_prepare_response'))).toMatchObject({type:'codebase_prepare_response',request_id:'prepare-codebase',run_id:'run-codebase',codebases:[{codebase_id:'11111111-1111-4111-8111-111111111111',checkout_path:'/scoped/checkout'}]});
-});
-
-
-test('advertises only the bound public native descriptor and withdraws it when the file is removed',async()=>{
- const deviceId=randomUUID(), f=await setup({},deviceId,20);
- const path=join(f.stateDir,'native-development.json');
- const binding={issuer:f.url,device_id:deviceId,origin:'https://dev-computer.example.test',binding_id:randomUUID()};
- await writeFile(path,JSON.stringify(binding));
- await f.client.connect();
- const auth=f.received.find(message=>message.type==='auth');
- expect(auth?.report).toHaveProperty('native_development',{origin:binding.origin,binding_id:binding.binding_id});
- await writeFile(path,JSON.stringify({...binding,device_id:randomUUID()}));
- const reportForOtherDevice=await waitFor(()=>f.received.find(message=>message.type==='report'));
- expect(reportForOtherDevice).toMatchObject({type:'report',report:{report_revision:2}});
- expect(reportForOtherDevice).not.toHaveProperty('report.native_development');
- await writeFile(path,JSON.stringify({...binding,issuer:'https://other-engine.example.test'}));
- await f.client.reconnect();
- const mismatched=f.received.filter(message=>message.type==='auth').at(-1);
- expect(mismatched?.report).not.toHaveProperty('native_development');
- await writeFile(path,JSON.stringify(binding));
- const latest=await waitFor(()=>f.received.find(message=>message.type==='report'&&message.report.native_development?.binding_id===binding.binding_id));
- expect(latest).toHaveProperty('report.native_development',{origin:binding.origin,binding_id:binding.binding_id});
- await unlink(path);
- expect(await waitFor(()=>f.received.find(message=>message.type==='report'&&message.connection_generation===2&&!message.report.native_development))).toMatchObject({report:{report_revision:3}});
 });

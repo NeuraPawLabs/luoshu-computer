@@ -15,7 +15,7 @@ luoshu-computer status
 luoshu-computer doctor
 ```
 
-Get a pairing code from your Luoshu instance and activate the device and grant each Agent separately after registration. The installer needs curl, OpenSSL with Ed25519 support, Python 3, tar and flock; Node.js is bundled in the release. No GitHub login or user-managed signing key is needed.
+Get a registration code from **Devices → Add device**. Once the device is online, select it to open the development workspace. The installer needs curl, OpenSSL with Ed25519 support, Python 3, tar and flock; Node.js is bundled in the release. No GitHub login or user-managed signing key is needed.
 
 The installer uses the repository's latest signed formal GitHub Release. It verifies the manifest against its embedded public key before downloading the archive, then checks the protocol, platform, digest, size and extraction paths. `LUOSHU_RELEASE_TAG=v0.1.0` selects a particular release. An absent or invalid signature stops installation and preserves existing state.
 
@@ -73,15 +73,14 @@ The root package owns all dependencies and the application version; there are no
 
 The protocol directory is an explicit boundary: it may import Zod and Node utilities but not device runtime modules. Compare protocol changes with `packages/protocol/src` in the main Luoshu repository before release. Historical import hashes describe the original split, not the current file layout. Source release archives are made directly from the verified tagged Git tree; no secondary source-export tree is generated.
 
-Owner-only native development uses an independent direct listener and a dedicated OS account. See [setup, HTTP contract, and security boundaries](docs/owner-native-development.md).
+## Connect task execution to the same device
 
-## 一命令注册独立开发设备
-
-设备添加者可以在自己的 Linux 用户下使用开发模式完成设备注册。该模式与洛书任务 Worker 使用独立状态和 systemd 用户服务：
+Open the registered device's **Device settings → Worker configuration** in Console and generate a task connection code. Install Computer under a separate Linux task account on the same machine and run the command from Console:
 
 ```sh
-luoshu-computer setup --mode development \
-  --server https://你的洛书地址 --code '<开发注册码>' --name '家庭开发机'
+luoshu-computer connect-tasks --server https://console.example --code '<task-connection-code>'
 ```
 
-默认允许浏览用户主目录，已有目录可以通过重复 `--development-root` 指定。开发服务只监听本机回环地址，由设备主动连接洛书的加密中继。网页中选择设备即可进入工作台，不需要填写设备地址或再次输入凭证。 [设备开发说明](docs/owner-native-development.md)
+The task service and development service use the same device ID and their own credentials, connections and state. Configure Agent permissions and capacity from the registered device's settings. See [device development](docs/owner-native-development.md) for development roots and service commands.
+
+`luoshu-computer uninstall` removes the installed user services and launcher for the current Linux account. Add `--purge true` to remove its local Computer state.

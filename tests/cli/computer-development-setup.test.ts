@@ -1,6 +1,6 @@
 import {createPublicKey, randomUUID} from 'node:crypto';
 import {createServer} from 'node:http';
-import {access as checkFile, mkdir, mkdtemp, readFile, rm, stat, writeFile} from 'node:fs/promises';
+import {mkdir, mkdtemp, readFile, rm, stat, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {expect, test} from 'vitest';
@@ -12,14 +12,14 @@ import {loadDevelopmentConfig} from '../../src/cli/development-config.js';
 import {OwnerAccess} from '../../src/development/owner-access.js';
 import {lockAccountExecution} from '../../src/runtime/account-execution-lock.js';
 
-const args = ['setup', '--mode', 'development', '--server', 'https://console.example.test', '--code', 'one-time-code', '--name', 'Home PC'];
+const args = ['setup', '--server', 'https://console.example.test', '--code', 'one-time-code', '--name', 'Home PC'];
 
-test('setup accepts the development profile while task mode retains its options', () => {
-  expect(parseComputerCommand(args)).toMatchObject({command:'setup', mode:'development'});
+test('setup and task attachment use different commands', () => {
+  expect(parseComputerCommand(args)).toMatchObject({command:'setup'});
   expect(parseComputerCommand([...args, '--development-root', '/work'])).toMatchObject({developmentRoots:['/work']});
-  expect(() => parseComputerCommand([...args, '--capacity', '4'])).toThrow(/task|development/);
-  expect(() => parseComputerCommand([...args, '--maintenance-root', '/work'])).toThrow(/task|development/);
-  expect(parseComputerCommand(args.map(value => value === 'development' ? 'tasks' : value))).toMatchObject({command:'setup', mode:'tasks'});
+  expect(() => parseComputerCommand([...args, '--capacity', '4'])).toThrow(/Unknown/);
+  expect(() => parseComputerCommand([...args, '--maintenance-root', '/work'])).toThrow(/Unknown/);
+  expect(parseComputerCommand(['connect-tasks','--server','https://console.example.test','--code','one-use','--capacity','4'])).toMatchObject({command:'connect-tasks',capacity:4});
 });
 
 async function fixture() {
@@ -62,7 +62,7 @@ test('enrolls and starts a dedicated development account service with no stored 
   try {
     const result = await setupDevelopmentComputer(f.options);
     expect(result).toMatchObject({workerId:f.deviceId, status:'active', service:'started'});
-    expect(f.requests).toEqual([{url:'/api/devices/join', payload:{mode:'development', name:'Home PC', code:'local-once', public_key:expect.any(String)}}]);
+    expect(f.requests).toEqual([{url:'/api/devices/join', payload:{name:'Home PC', code:'local-once', public_key:expect.any(String)}}]);
     expect(createPublicKey(f.requests[0].payload.public_key).asymmetricKeyType).toBe('ed25519');
     const text = await readFile(join(f.paths.state, 'development.json'), 'utf8');
     expect(text).not.toContain('local-once');
@@ -126,27 +126,18 @@ test('lost join response preserves the Ed25519 identity used for the retry', asy
   } finally { await f.close(); }
 });
 
-test('development lifecycle addresses only its systemd unit and preserves shared launcher',async()=>{
+test('development lifecycle addresses its own systemd unit',async()=>{
   const f = await fixture();
   try {
     await setupDevelopmentComputer(f.options);
-    const taskPaths=resolveComputerPaths(f.home);
-    await mkdir(taskPaths.state,{recursive:true});
-    await writeFile(join(taskPaths.state,'task-file'),'task-state');
-    await mkdir(join(f.home,'.local','bin'),{recursive:true});
-    await writeFile(f.paths.executable,'signed-launcher');
     const config=await loadDevelopmentConfig(f.paths.state), calls:string[][]=[];
     const control=async(args:string[])=>{calls.push(args);return 'active\n';};
     await runDevelopmentLifecycle({command:'start'},f.paths,config,control);
     await runDevelopmentLifecycle({command:'restart'},f.paths,config,control);
     await runDevelopmentLifecycle({command:'stop'},f.paths,config,control);
-    await runDevelopmentLifecycle({command:'uninstall',purge:true},f.paths,config,control);
     expect(calls).toEqual([
       ['start','luoshu-computer-development.service'],['restart','luoshu-computer-development.service'],
-      ['stop','luoshu-computer-development.service'],['disable','--now','luoshu-computer-development.service'],['daemon-reload'],
+      ['stop','luoshu-computer-development.service'],
     ]);
-    expect(await readFile(f.paths.executable,'utf8')).toBe('signed-launcher');
-    expect(await readFile(join(taskPaths.state,'task-file'),'utf8')).toBe('task-state');
-    await expect(checkFile(f.paths.state)).rejects.toMatchObject({code:'ENOENT'});
   } finally { await f.close(); }
 });

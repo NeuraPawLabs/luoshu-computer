@@ -31,7 +31,7 @@ test('permission updates persist before acknowledgement and remain independent o
 
 test('pairing stores explicit full access and validates permissions before consuming a pairing code',async()=>{
  const root=await mkdtemp(join(tmpdir(),'codex-permissions-pair-'));let requests=0;
- const options={stateDir:root,url:'https://example.test',code:'one-use',name:'dedicated codex',capacity:1,codexPath:'/missing/codex',opencodePath:'/missing/opencode',fetchImpl:async()=>{requests++;return new Response(JSON.stringify({device_id:'worker',status:'pending'}));}};
+ const options={stateDir:root,url:'https://example.test',code:'one-use',capacity:1,codexPath:'/missing/codex',opencodePath:'/missing/opencode',fetchImpl:async()=>{requests++;return new Response(JSON.stringify({device_id:'worker',name:'dedicated codex'}));}};
  try{
   await expect(pairWorker({...options,codexSandbox:'invalid' as any})).rejects.toThrow();expect(requests).toBe(0);
   await pairWorker({...options,codexSandbox:'danger-full-access'});

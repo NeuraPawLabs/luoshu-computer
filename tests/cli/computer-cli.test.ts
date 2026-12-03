@@ -24,15 +24,15 @@ test('parses stable product commands and rejects removed local authorization fla
   expect(parseComputerCommand(['setup', '--server', 'https://luoshu.test', '--code', 'secret', '--name', 'desk'])).toEqual({
     command: 'setup', server: 'https://luoshu.test', code: 'secret', name: 'desk',
   });
-  expect(parseComputerCommand(['setup', '--server', 'https://luoshu.test', '--code', 'secret', '--name', 'desk', '--maintenance-root', '/home/alice/src/luoshu'])).toEqual({
-    command: 'setup', server: 'https://luoshu.test', code: 'secret', name: 'desk', maintenanceRoot: '/home/alice/src/luoshu',
+  expect(parseComputerCommand(['connect-tasks', '--server', 'https://luoshu.test', '--code', 'secret', '--maintenance-root', '/home/alice/src/luoshu'])).toEqual({
+    command: 'connect-tasks', server: 'https://luoshu.test', code: 'secret', maintenanceRoot: '/home/alice/src/luoshu',
   });
-  expect(parseComputerCommand(['setup', '--server', 'https://luoshu.test', '--code', 'secret', '--name', 'desk', '--capacity', '4'])).toEqual({
-    command: 'setup', server: 'https://luoshu.test', code: 'secret', name: 'desk', capacity: 4,
+  expect(parseComputerCommand(['connect-tasks', '--server', 'https://luoshu.test', '--code', 'secret', '--capacity', '4'])).toEqual({
+    command: 'connect-tasks', server: 'https://luoshu.test', code: 'secret', capacity: 4,
   });
-  expect(() => parseComputerCommand(['setup', '--server', 'https://luoshu.test', '--code', 'secret', '--name', 'desk', '--capacity', '0'])).toThrow(/capacity/i);
-  expect(() => parseComputerCommand(['setup', '--server', 'https://luoshu.test', '--code', 'secret', '--name', 'desk', '--capacity', '17'])).toThrow(/capacity/i);
-  expect(() => parseComputerCommand(['setup', '--server', 'https://luoshu.test', '--code', 'secret', '--name', 'desk', '--maintenance-root', '../repo'])).toThrow(/absolute/i);
+  expect(() => parseComputerCommand(['connect-tasks', '--server', 'https://luoshu.test', '--code', 'secret', '--capacity', '0'])).toThrow(/capacity/i);
+  expect(() => parseComputerCommand(['connect-tasks', '--server', 'https://luoshu.test', '--code', 'secret', '--capacity', '17'])).toThrow(/capacity/i);
+  expect(() => parseComputerCommand(['connect-tasks', '--server', 'https://luoshu.test', '--code', 'secret', '--maintenance-root', '../repo'])).toThrow(/absolute/i);
   expect(() => parseComputerCommand(['setup', '--agents', 'codex'])).toThrow(/Unknown/);
   expect(parseComputerCommand(['start'])).toEqual({ command: 'start' });
   expect(parseComputerCommand(['stop'])).toEqual({ command: 'stop' });
@@ -41,15 +41,15 @@ test('parses stable product commands and rejects removed local authorization fla
 });
 
 test('setup supports multiple development roots independently from maintenance roots', () => {
-  expect(parseComputerCommand(['setup','--server','https://luoshu.test','--code','secret','--name','desk',
+  expect(parseComputerCommand(['connect-tasks','--server','https://luoshu.test','--code','secret',
     '--development-root','/home/alice/code','--development-root','/srv/projects','--maintenance-root','/srv/luoshu'])).toMatchObject({
       developmentRoots: ['/home/alice/code','/srv/projects'], maintenanceRoot: '/srv/luoshu',
     });
   expect(()=>parseComputerCommand(['setup','--server','https://luoshu.test','--code','secret','--name','desk','--development-root','../code'])).toThrow(/absolute/);
 });
 
-test('setup accepts an explicit Codex permission mode and rejects unsupported modes',()=>{
- const base=['setup','--server','https://luoshu.test','--code','secret','--name','desk'];
+test('task connection accepts an explicit Codex permission mode and rejects unsupported modes',()=>{
+ const base=['connect-tasks','--server','https://luoshu.test','--code','secret'];
  expect(parseComputerCommand([...base,'--codex-sandbox','danger-full-access'])).toMatchObject({codexSandbox:'danger-full-access'});
  expect(parseComputerCommand([...base,'--codex-sandbox','workspace-write'])).toMatchObject({codexSandbox:'workspace-write'});
  expect(()=>parseComputerCommand([...base,'--codex-sandbox','anything'])).toThrow();
@@ -68,8 +68,9 @@ test('setup rejects empty independent release configuration values',()=>{
  expect(()=>parseComputerCommand([...base,'--release-url','https://downloads.test/computer','--release-key',''])).toThrow(/release/i);
 });
 
-test('development setup is explicit and task-only parameters remain exclusive', () => {
-  const input = ['setup', '--mode', 'development', '--server', 'https://console.example.test', '--code', 'one-time-code', '--name', 'Home PC'];
-  expect(parseComputerCommand(input)).toMatchObject({command:'setup', mode:'development'});
-  expect(() => parseComputerCommand([...input, '--capacity', '4'])).toThrow(/task|development/);
+test('one setup command registers the device without a mode', () => {
+  const input = ['setup', '--server', 'https://console.example.test', '--code', 'one-time-code', '--name', 'Home PC'];
+  expect(parseComputerCommand(input)).toMatchObject({command:'setup',name:'Home PC'});
+  expect(() => parseComputerCommand([...input, '--mode', 'development'])).toThrow(/Unknown/);
+  expect(() => parseComputerCommand([...input, '--capacity', '4'])).toThrow(/Unknown/);
 });
