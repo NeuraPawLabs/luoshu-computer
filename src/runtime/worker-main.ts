@@ -1,9 +1,6 @@
 #!/usr/bin/env node
-import {OwnerAccess} from '../development/owner-access.js';
-import {startOwnerDevelopmentServer} from '../development/owner-server.js';
+import {isOwnerDevelopmentCommand, runOwnerDevelopmentCommand} from '../development/owner-cli.js';
 import {lockAccountExecution} from './account-execution-lock.js';
-import {readFile} from 'node:fs/promises';
-import {resolve} from 'node:path';
 import {codexSandboxModeSchema} from '../protocol/index.js';
 import {CodexPermissions} from './codex-permissions.js';
 import { pairWorker, WorkerClient } from './client.js';
@@ -23,30 +20,7 @@ import {attachAssistantEngine} from '../engines/runtime.js';
 function args(argv:string[],allowed:string[]):Record<string,string>{const out:Record<string,string>={};for(let i=0;i<argv.length;i++){const key=argv[i]?.slice(2);if(!argv[i]?.startsWith('--')||!allowed.includes(key!)||Object.hasOwn(out,key!))throw new Error(`Unknown or repeated argument ${argv[i]}`);const value=argv[++i];if(value===undefined||value.startsWith('--'))throw new Error(`Missing value for --${key}`);out[key!]=value;}return out;}
 async function main():Promise<void>{
  const [command,...rest]=process.argv.slice(2);
- if(command==='native-pair'||command==='native-revoke'||command==='native-unbind'){
-  const a=args(rest,command==='native-pair'?['state','issuer','subject']:command==='native-revoke'?['state','credential-id']:['state']);
-  if(!a.state)throw Error(`${command} requires --state`);
-  const access=new OwnerAccess(resolve(a.state));
-  try{
-   if(command==='native-pair'){if(!a.issuer||!a.subject)throw Error('native-pair requires --issuer and stable --subject');console.log(JSON.stringify(access.preparePair({issuer:a.issuer,subject:a.subject})));}
-   else if(command==='native-revoke'){if(!a['credential-id'])throw Error('native-revoke requires --credential-id');access.revoke(a['credential-id']);console.log(JSON.stringify({revoked:true}));}
-   else{access.unbind();console.log(JSON.stringify({unbound:true}));}
-  }finally{access.close();}return;
- }
- if(command==='native-run'){
-  const roots:string[]=[],origins:string[]=[],other:string[]=[];
-  for(let i=0;i<rest.length;i+=2){if(rest[i]==='--root'){if(!rest[i+1])throw Error('Missing --root');roots.push(rest[i+1]);}else if(rest[i]==='--origin'){if(!rest[i+1])throw Error('Missing --origin');origins.push(rest[i+1]);}else other.push(...rest.slice(i,i+2));}
-  const a=args(other,['state','host','port','codex-path','opencode-path','tls-cert','tls-key']);
-  if(!a.state||!roots.length)throw Error('native-run requires --state and at least one device-local --root');
-  if(Boolean(a['tls-cert'])!==Boolean(a['tls-key']))throw Error('TLS certificate and key must be specified together');
-  const port=Number(a.port??'47831');if(!Number.isInteger(port)||port<0||port>65535)throw Error('Invalid native listener port');
-  const release=await lockAccountExecution('native');
-  try{
-   const server=await startOwnerDevelopmentServer({stateDir:resolve(a.state),roots,origins,host:a.host,port,agentPaths:{...(a['codex-path']?{codex:a['codex-path']}:{}),...(a['opencode-path']?{opencode:a['opencode-path']}:{} )},...(a['tls-cert']?{tls:{cert:await readFile(a['tls-cert']),key:await readFile(a['tls-key'])}}:{})});
-   console.log(JSON.stringify({url:server.url,protocol:'owner-native-v1'}));
-   await new Promise<void>(resolve=>{let closing=false;const close=()=>{if(closing)return;closing=true;void server.close().then(resolve,error=>{console.error(String(error));process.exitCode=1;resolve();});};process.once('SIGINT',close);process.once('SIGTERM',close);});
-  }finally{await release();}return;
- }
+ if (isOwnerDevelopmentCommand(command)) return runOwnerDevelopmentCommand(command, rest);
 
  if(command==='join'){
   const a=args(rest,['url','code','name','state','capacity','codex-path','opencode-path','maintenance-root','development-root','codex-sandbox']);
@@ -75,6 +49,6 @@ async function main():Promise<void>{
   for(const item of interrupted)client.state.appendEvent({type:'event',attempt_id:item.attemptId,lease_epoch:item.leaseEpoch,sequence:client.state.nextSequence(item.attemptId),event:{type:'unknown',reason:'Worker restarted without a verifiable supervised process'}});
   try{await client.connect();}catch(error){await shutdown();throw error;}return;}catch(error){await releaseAccount();throw error;}
  }
- throw new Error('Usage: worker join|agents|run|native-pair|native-run|native-revoke|native-unbind');
+ throw new Error('Usage: worker join|agents|run|native-bind|native-pair|native-run|native-revoke|native-unbind');
 }
 main().catch(error=>{console.error(String(error));process.exitCode=1;});

@@ -1,4 +1,6 @@
 import {codexSandboxModeSchema, type CodexSandboxMode} from '../protocol/index.js';
+import {isOwnerDevelopmentCommand, runOwnerDevelopmentCommand} from '../development/owner-cli.js';
+
 export type ComputerCommand =
   | { command: 'setup'; releaseUrl?: string; releaseKey?: string; server: string; code: string; name: string; capacity?: number; maintenanceRoot?:string; developmentRoots?:string[]; codexSandbox?:CodexSandboxMode }
   | { command: 'update'; dev?: boolean }
@@ -74,10 +76,14 @@ export function parseComputerCommand(argv: string[]): ComputerCommand {
     if (rest.length) throw new Error(`Unknown or repeated argument ${rest[0]}`);
     return { command: command as 'start' | 'stop' | 'restart' | 'status' | 'doctor' | 'daemon' };
   }
-  throw new Error('Commands: setup | start | stop | restart | status | doctor | update | uninstall | daemon');
+  throw new Error('Commands: setup | start | stop | restart | status | doctor | update | uninstall | daemon | native-bind | native-run | native-pair | native-revoke | native-unbind');
 }
 
 export async function runComputerCli(argv: string[]): Promise<number> {
+  if (isOwnerDevelopmentCommand(argv[0])) {
+    await runOwnerDevelopmentCommand(argv[0], argv.slice(1));
+    return 0;
+  }
   const command = parseComputerCommand(argv);
   const paths = resolveComputerPaths();
   if (command.command === 'setup') {

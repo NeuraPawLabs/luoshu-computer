@@ -71,7 +71,11 @@ export const developmentResultSchema = z.discriminatedUnion('action', [
   z.object({action:z.literal('codex_settings'),state:codexSettingsStateSchema}).strict(),
   z.object({ action: z.literal('roots'), roots: z.array(pathValue).max(32) }).strict(),
   z.object({ action: z.literal('roots_state'), state: developmentRootStateSchema }).strict(),
-  z.object({ action: z.literal('repository'), path: pathValue, repository_path: pathValue, root_path: z.string().min(1).max(500), default_branch: z.string().min(1).max(200) }).strict(),
+  z.object({
+    action: z.literal('repository'), path: pathValue, repository_path: pathValue,
+    root_path: z.string().min(1).max(500), default_branch: z.string().min(1).max(200),
+    current_branch: z.string().min(1).max(200).nullable().optional(),
+  }).strict(),
   z.object({ action: z.literal('list'), path: pathValue, entries: z.array(z.object({ path: pathValue, name: z.string().min(1).max(255), kind: z.enum(['directory', 'file']) }).strict()).max(500), truncated: z.boolean() }).strict(),
   z.object({ action: z.literal('sessions'), path: pathValue, sessions: z.array(developmentAgentSessionSummarySchema).max(100), truncated: z.boolean() }).strict(),
   z.object({ action: z.literal('history'), path: pathValue, agent: agentIdSchema, engine_session_id: sessionId, text: z.string().max(256 * 1024), truncated: z.boolean() }).strict(),

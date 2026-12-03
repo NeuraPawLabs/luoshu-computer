@@ -9,6 +9,7 @@ import { LocalGitCredentialStore } from './git-credentials.js';
 import { validateDevelopmentRoots } from '../development/root-policy.js';
 import type {RecoveryCommand,RecoveryResponse,ImportedAck} from '../protocol/index.js';
 import {WorkerConfigController} from './config-controller.js';
+import {readNativeDevelopmentReport} from './native-development-report.js';
 import {engineWireResponseSchema,type EngineWireRequest,type EngineWireResponse} from '../protocol/index.js';
 
 export interface WorkerClientOptions {
@@ -56,6 +57,7 @@ export class WorkerClient {
   private readonly maintenanceControllers=new Map<string,AbortController>();
   private reconnectTimer?: ReturnType<typeof setTimeout>;
   private heartbeatTimer?: ReturnType<typeof setInterval>;
+  private reportingNativeDevelopment?: WebSocket;
   private welcomeResolver?: () => void;
   private readonly assignments = new Map<string, Assignment>();
   private readonly accepted = new Set<string>();
@@ -87,7 +89,8 @@ export class WorkerClient {
     if(this.configController)await this.configController.state();
     const identity = await loadIdentity(this.stateDir); const config = this.config;
     const report = this.suppliedReport ?? await buildEnvironmentReport({name:config.name,capacity:config.capacity,agentPaths:config.agent_paths,nativeAudit:this.nativeAudit,services:this.describeServices(),gitCredentials:await new LocalGitCredentialStore(this.stateDir).status()});
-    this.report=deviceObservationSchema.parse({...report,git_credentials:await new LocalGitCredentialStore(this.stateDir).status(),services:this.suppliedReport?.services??this.describeServices()});
+    const nativeDevelopment = await readNativeDevelopmentReport(this.stateDir, config);
+    this.report=deviceObservationSchema.parse({...report,git_credentials:await new LocalGitCredentialStore(this.stateDir).status(),services:this.suppliedReport?.services??this.describeServices(),native_development:nativeDevelopment});
     this.authenticated=false;this.authSent=false;this.liveProgressSupported=false;this.assignments.clear();this.accepted.clear();
     const ws = this.wsFactory(url.replace(/^http/i, 'ws').replace(/\/$/, '') + '/ws/worker'); this.ws = ws;
     const welcomed=new Promise<void>((resolve,reject)=>{const timer=setTimeout(()=>{ws.close();reject(new Error('Worker authentication timed out'));},15_000);timer.unref();this.welcomeResolver=()=>{clearTimeout(timer);resolve();};ws.once('close',()=>{clearTimeout(timer);reject(new Error('Worker connection closed before authentication'));});});
@@ -214,7 +217,12 @@ export class WorkerClient {
       this.welcomeResolver?.();this.welcomeResolver=undefined;
       this.generation=message.connection_generation;this.liveProgressSupported=message.live_progress===true;
       if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
-      this.heartbeatTimer=setInterval(()=>{void this.send({type:'heartbeat',active:this.state.activeAttemptIds()}).catch(()=>undefined);},message.heartbeat_ms);
+      const socket = this.ws!;
+      this.heartbeatTimer = setInterval(() => {
+        if (!this.authenticated || this.stopped || this.ws !== socket) return;
+        void this.send({type:'heartbeat',active:this.state.activeAttemptIds()}).catch(() => undefined);
+        void this.refreshNativeDevelopment(config, socket).catch(() => undefined);
+      }, message.heartbeat_ms);
       await this.send({type:'heartbeat',active:this.state.activeAttemptIds()});
       for(const event of this.state.unackedEvents())await this.send(event);
     }
@@ -228,12 +236,20 @@ export class WorkerClient {
     if(this.serviceReports)services.push(...this.serviceReports());
     return services;
   }
-  private async refreshReport():Promise<void>{
-    this.config=await loadWorkerConfig(this.stateDir);
-    const detected=await buildEnvironmentReport({name:this.config.name,capacity:this.config.capacity,agentPaths:this.config.agent_paths,nativeAudit:this.nativeAudit,services:this.describeServices(),gitCredentials:await new LocalGitCredentialStore(this.stateDir).status()});
-    const previous=this.report!;
-    this.report=deviceObservationSchema.parse({...detected,report_revision:previous.report_revision+1});
-    await this.send({type:'report',device_id:this.config.worker_id,connection_generation:this.generation,report:this.report});
+  private async refreshNativeDevelopment(config: WorkerConfig, socket: WebSocket): Promise<void> {
+    if (this.reportingNativeDevelopment === socket) return;
+    this.reportingNativeDevelopment = socket;
+    try {
+      const development = await readNativeDevelopmentReport(this.stateDir, config);
+      const previous = this.report;
+      if (!previous || !this.authenticated || this.stopped || this.ws !== socket) return;
+      if (previous.native_development?.binding_id === development?.binding_id && previous.native_development?.origin === development?.origin) return;
+      const report = deviceObservationSchema.parse({...previous, report_revision: previous.report_revision + 1, native_development: development});
+      await this.send({type:'report', device_id: config.worker_id, connection_generation: this.generation, report});
+      if (this.ws === socket) this.report = report;
+    } finally {
+      if (this.reportingNativeDevelopment === socket) this.reportingNativeDevelopment = undefined;
+    }
   }
 
   private authorized(assignment: Assignment): boolean {

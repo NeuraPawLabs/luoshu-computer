@@ -1,7 +1,7 @@
 import {COMPUTER_VERSION} from '../../src/cli/version.js';
 import { createServer } from 'node:http';
-import { verify } from 'node:crypto';
-import { mkdtemp } from 'node:fs/promises';
+import { randomUUID, verify } from 'node:crypto';
+import { mkdtemp, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WebSocketServer, type WebSocket } from 'ws';
@@ -16,13 +16,13 @@ afterEach(()=>{while(closers.length)closers.pop()?.();});
 const waitFor=<T>(fn:()=>T|undefined)=>new Promise<T>((resolve,reject)=>{const until=Date.now()+3000;const poll=()=>{const value=fn();if(value!==undefined)return resolve(value);if(Date.now()>until)return reject(new Error('timeout'));setTimeout(poll,10);};poll();});
 const report:DeviceObservation={protocol_version:11,report_revision:1,platform:{os:'linux',arch:'x64',computer_version:'0.1.2'},software:[{id:'opencode',version:'1.0.0',detected:true}],agents:[{id:'codex',version:null,detected:false},{id:'opencode',version:'1.0.0',detected:true}],services:[],git_credentials:[]};
 const assignment:Assignment={attempt_id:'execution_1',lease_epoch:1,agent:'opencode',instruction:'Summarize',input_files:[],codebases:[],timeout_seconds:30};
-async function setup(options:Pick<WorkerClientOptions,'codebasePreparation'|'onAssistantEngineRequest'|'maintenance'>={}){
+async function setup(options:Pick<WorkerClientOptions,'codebasePreparation'|'onAssistantEngineRequest'|'maintenance'>={},workerId='worker_1',heartbeatMs=1000){
  const stateDir=await mkdtemp(join(tmpdir(),'luoshu-client-'));const identity=await createIdentity(stateDir);const server=createServer();const wss=new WebSocketServer({server,path:'/ws/worker'});const received:WorkerMessage[]=[];
  await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));const address=server.address();if(!address||typeof address==='string')throw new Error('listen');const url=`http://127.0.0.1:${address.port}`;
- await saveWorkerConfig(stateDir,{worker_id:'worker_1',url,name:'desk',capacity:1});
- let socket:WebSocket,generation=0;wss.on('connection',ws=>{socket=ws;const connection=++generation;ws.on('message',raw=>{const msg=JSON.parse(raw.toString()) as WorkerMessage;received.push(msg);if(msg.type==='auth')ws.send(JSON.stringify({type:'welcome',device_id:'worker_1',connection_generation:connection,heartbeat_ms:1000,lease_ms:120000}));if(msg.type==='event')ws.send(JSON.stringify({type:'ack',attempt_id:msg.attempt_id,sequence:msg.sequence,accepted:true}));});ws.send(JSON.stringify({type:'challenge',nonce:'nonce_1',connection_generation:connection,protocol_version: 11}));});
+ await saveWorkerConfig(stateDir,{worker_id:workerId,url,name:'desk',capacity:1});
+ let socket:WebSocket,generation=0;wss.on('connection',ws=>{socket=ws;const connection=++generation;ws.on('message',raw=>{const msg=JSON.parse(raw.toString()) as WorkerMessage;received.push(msg);if(msg.type==='auth')ws.send(JSON.stringify({type:'welcome',device_id:workerId,connection_generation:connection,heartbeat_ms:heartbeatMs,lease_ms:120000}));if(msg.type==='event')ws.send(JSON.stringify({type:'ack',attempt_id:msg.attempt_id,sequence:msg.sequence,accepted:true}));});ws.send(JSON.stringify({type:'challenge',nonce:'nonce_1',connection_generation:connection,protocol_version: 11}));});
  const controller=new WorkerConfigController(stateDir),client=new WorkerClient({stateDir,report,configController:controller,...options});closers.push(()=>{client.stop();wss.clients.forEach(ws=>ws.terminate());wss.close();server.close();});
- return {client,controller,stateDir,received,identity,send:(value:unknown)=>socket.send(JSON.stringify(value))};
+ return {client,controller,stateDir,received,identity,url,send:(value:unknown)=>socket.send(JSON.stringify(value))};
 }
 const maintenance:MaintenanceRequest={type:'maintenance_request',request_id:'maintenance',attempt_id:'repair',lease_epoch:1,operation:'repair',repository:'/fixture',base_sha:'a'.repeat(40),branch:'luoshu/repair/incident/repair',agent:'opencode',instruction:'fix',allowed_paths:['src/**'],checks:[{name:'unit',executable:'npm',args:['test'],timeout_seconds:60}],timeout_seconds:60};
 
@@ -117,4 +117,28 @@ test('Engine transport reports only the actual Codebase preparation adapter and 
  expect((f.client as any).describeServices()).toEqual([descriptor]);
  f.send({type:'codebase_prepare_request',request_id:'prepare-codebase',run_id:'run-codebase',codebases:[{id:'11111111-1111-4111-8111-111111111111',alias:'main',access_mode:'read',source:{kind:'local',path:'/scoped/source'},root_path:'.',default_branch:'main',branch:null}]});
  expect(await waitFor(()=>f.received.find(m=>m.type==='codebase_prepare_response'))).toMatchObject({type:'codebase_prepare_response',request_id:'prepare-codebase',run_id:'run-codebase',codebases:[{codebase_id:'11111111-1111-4111-8111-111111111111',checkout_path:'/scoped/checkout'}]});
+});
+
+
+test('advertises only the bound public native descriptor and withdraws it when the file is removed',async()=>{
+ const deviceId=randomUUID(), f=await setup({},deviceId,20);
+ const path=join(f.stateDir,'native-development.json');
+ const binding={issuer:f.url,device_id:deviceId,origin:'https://dev-computer.example.test',binding_id:randomUUID()};
+ await writeFile(path,JSON.stringify(binding));
+ await f.client.connect();
+ const auth=f.received.find(message=>message.type==='auth');
+ expect(auth?.report).toHaveProperty('native_development',{origin:binding.origin,binding_id:binding.binding_id});
+ await writeFile(path,JSON.stringify({...binding,device_id:randomUUID()}));
+ const reportForOtherDevice=await waitFor(()=>f.received.find(message=>message.type==='report'));
+ expect(reportForOtherDevice).toMatchObject({type:'report',report:{report_revision:2}});
+ expect(reportForOtherDevice).not.toHaveProperty('report.native_development');
+ await writeFile(path,JSON.stringify({...binding,issuer:'https://other-engine.example.test'}));
+ await f.client.reconnect();
+ const mismatched=f.received.filter(message=>message.type==='auth').at(-1);
+ expect(mismatched?.report).not.toHaveProperty('native_development');
+ await writeFile(path,JSON.stringify(binding));
+ const latest=await waitFor(()=>f.received.find(message=>message.type==='report'&&message.report.native_development?.binding_id===binding.binding_id));
+ expect(latest).toHaveProperty('report.native_development',{origin:binding.origin,binding_id:binding.binding_id});
+ await unlink(path);
+ expect(await waitFor(()=>f.received.find(message=>message.type==='report'&&message.connection_generation===2&&!message.report.native_development))).toMatchObject({report:{report_revision:3}});
 });

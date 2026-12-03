@@ -50,7 +50,7 @@ export class DevelopmentSessions {
     if (this.occupied() >= this.maxSessions || this.activeCount() + this.occupied() >= this.maxSessions) throw new Error('Development session capacity is full');
     agentIdSchema.parse(command.agent);
     const paths={...this.paths},sandboxMode=this.sandboxMode;
-    const executable = await this.resolve(command.agent,paths);
+    const executable = await resolveDevelopmentAgent(command.agent, paths);
     if (command.mode === 'resume' && !command.engine_session_id) throw new Error('A native Agent session is required to resume');
     const args = command.mode === 'resume' ? command.agent === 'codex' ? ['resume', command.engine_session_id!] : ['--session', command.engine_session_id!] : [];
     if(command.agent==='codex'&&(this.codexPermissions||sandboxMode)){const mode=sandboxMode??await this.codexPermissions!.mode();args.push('--sandbox',mode);if(mode==='danger-full-access')args.push('-c','approval_policy="never"');}
@@ -123,6 +123,17 @@ export class DevelopmentSessions {
   private requireRunning(id: string): SessionRecord { const record = this.require(id); if (record.session.status !== 'running') throw new Error('Development session has exited'); return record; }
   private flush(record:SessionRecord):void {if(record.flushTimer)clearTimeout(record.flushTimer);record.flushTimer=undefined;const data=record.pendingOutput;record.pendingOutput='';for(const chunk of record.output.append(data))this.emit(record,chunk.sequence,chunk.data);}
   private emit(record: SessionRecord, sequence: number, data: string): void { try { this.onOutput?.({ session_id: record.session.id, sequence, data, session: { ...record.session } }); } catch { /* read buffer remains authoritative */ } }
-  private async resolve(agent: AgentId,paths:Partial<Record<AgentId,string>>): Promise<string> { const configured = paths[agent]; if (configured) { try { await access(configured, constants.X_OK); return configured; } catch { throw new Error(`${agent} executable is not available`); } } const path = process.env.PATH?.split(delimiter) ?? []; for (const dir of path) { const candidate = `${dir}/${agent}`; try { await access(candidate, constants.X_OK); return candidate; } catch { /* keep searching */ } } throw new Error(`${agent} executable is not available`); }
   private async terminate(pid: number): Promise<void> { try { process.kill(-pid, 'SIGTERM'); } catch { try { process.kill(pid, 'SIGTERM'); } catch { return; } } await new Promise(resolve => setTimeout(resolve, STOP_GRACE_MS)); try { process.kill(-pid, 'SIGKILL'); } catch { try { process.kill(pid, 'SIGKILL'); } catch { /* exited */ } } }
+}
+
+export async function resolveDevelopmentAgent(agent: AgentId, paths: Partial<Record<AgentId, string>>): Promise<string> {
+  const configured = paths[agent];
+  const candidates = configured ? [configured] : (process.env.PATH?.split(delimiter) ?? []).map(directory => `${directory}/${agent}`);
+  for (const path of candidates) {
+    try {
+      await access(path, constants.X_OK);
+      return path;
+    } catch { /* Continue when the executable is absent or inaccessible. */ }
+  }
+  throw new Error(`${agent} executable is not available`);
 }

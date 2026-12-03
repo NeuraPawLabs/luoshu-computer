@@ -3,9 +3,11 @@ import {createServer as createHttpsServer} from 'node:https';
 import {mkdir,readdir,rm} from 'node:fs/promises';
 import {validateDevelopmentRoots} from './root-policy.js';
 import {join} from 'node:path';
-import type {AgentId} from '../protocol/index.js';
+import {agentIdSchema, type AgentId} from '../protocol/index.js';
 import {OwnerAccess} from './owner-access.js';
 import {DevelopmentService} from './service.js';
+import {DevelopmentKeyUnavailable, DevelopmentTicketVerifier} from './development-ticket.js';
+import {resolveDevelopmentAgent} from './sessions.js';
 
 export interface OwnerServerOptions {
  stateDir:string; roots:string[]; host?:string; port?:number; origins?:string[];
@@ -27,6 +29,7 @@ export async function startOwnerDevelopmentServer(options:OwnerServerOptions):Pr
  for(const origin of origins){let parsed:URL;try{parsed=new URL(origin);}catch{throw Error('Invalid browser origin');}if(!['http:','https:'].includes(parsed.protocol)||parsed.origin!==origin)throw Error('Invalid browser origin');}
  const roots=validateDevelopmentRoots(options.roots);
  const access=new OwnerAccess(options.stateDir);
+ const ticketVerifier = new DevelopmentTicketVerifier();
  const services=new Map<string,Promise<DevelopmentService>>();
  let transitions:Promise<unknown>=Promise.resolve();
  let closing=false;
@@ -52,8 +55,15 @@ export async function startOwnerDevelopmentServer(options:OwnerServerOptions):Pr
   response.setHeader('Cache-Control','no-store');response.setHeader('Vary','Origin');response.setHeader('X-Content-Type-Options','nosniff');
   try{
    const origin=request.headers.origin;
-   if(origin){if(!origins.has(origin))throw new HttpFailure(403,'Forbidden origin');response.setHeader('Access-Control-Allow-Origin',origin);}
-   if(!['/native/v1/pair','/native/v1/commands'].includes(request.url??''))throw new HttpFailure(404,'Not found');
+   const accessRequest = request.url === '/native/v1/access';
+   if (!['/native/v1/pair', '/native/v1/access', '/native/v1/commands'].includes(request.url ?? '')) throw new HttpFailure(404, 'Not found');
+   const binding = access.developmentBinding();
+   const boundBrowser = origin !== undefined && origin === binding?.issuer;
+   if (origin) {
+    const allowed = accessRequest ? boundBrowser : origins.has(origin) || request.url === '/native/v1/commands' && boundBrowser;
+    if (!allowed) throw new HttpFailure(403, 'Forbidden origin');
+    response.setHeader('Access-Control-Allow-Origin', origin);
+   }
    if(request.method==='OPTIONS'){
     if(!origin||request.headers['access-control-request-method']!=='POST')throw new HttpFailure(403,'Forbidden preflight');
     const headers=String(request.headers['access-control-request-headers']??'').toLowerCase().split(',').map(h=>h.trim()).filter(Boolean);
@@ -62,6 +72,28 @@ export async function startOwnerDevelopmentServer(options:OwnerServerOptions):Pr
    }
    if(request.method!=='POST')throw new HttpFailure(405,'Method not allowed');
    if(closing)throw new HttpFailure(503,'Worker shutting down');
+   if (accessRequest) {
+    if (!binding || !boundBrowser) throw unauthorized();
+    const body: unknown = await jsonBody(request);
+    if (typeof body !== 'object' || !body || !('ticket' in body) || typeof body.ticket !== 'string' || Object.keys(body).length !== 1) {
+     throw unauthorized();
+    }
+    try {
+     const claims = await ticketVerifier.verify(body.ticket, binding);
+     const agents = await Promise.all(agentIdSchema.options.map(async id => {
+      const detected = await resolveDevelopmentAgent(id, options.agentPaths ?? {}).then(() => true, () => false);
+      return {id, version: null, detected};
+     }));
+     if (closing) throw unauthorized();
+     // The transaction rechecks the current binding and expiry after the asynchronous checks.
+     const credential = access.redeemDevelopmentTicket(claims);
+     send(response, 200, {...credential, agents});
+    } catch (error) {
+     if (error instanceof DevelopmentKeyUnavailable) throw new HttpFailure(503, error.message);
+     throw unauthorized();
+    }
+    return;
+   }
    if(request.url==='/native/v1/pair'){
     const body=await jsonBody(request);
     if(!body||typeof body.proof!=='string'||body.proof.length>512||Object.keys(body).length!==1)throw unauthorized();

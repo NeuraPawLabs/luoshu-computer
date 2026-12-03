@@ -18,12 +18,16 @@ test('inspects a repository and subdirectory for registration without starting a
   git(['add', '.']); git(['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-m', 'initial']);
   const service = new DevelopmentService({ roots: [root], maxSessions: 0 });
   const result = await service.handle({ action: 'repository', path: join(root, 'src') });
-  expect(result).toEqual({ action: 'repository', path: join(root, 'src'), repository_path: root, root_path: 'src', default_branch: 'dev' });
+  expect(result).toEqual({ action: 'repository', path: join(root, 'src'), repository_path: root, root_path: 'src', default_branch: 'dev', current_branch: 'dev' });
   expect(developmentResultSchema.safeParse(result).success).toBe(true);
   expect(service.active()).toBe(0);
   expect(git(['status', '--porcelain'])).toBe('');
+  git(['switch', '-c', 'feature/reconnect']);
+  await expect(service.handle({ action: 'repository', path: root })).resolves.toMatchObject({ default_branch: 'feature/reconnect', current_branch: 'feature/reconnect' });
   git(['checkout', '--detach']);
-  await expect(service.handle({ action: 'repository', path: root })).resolves.toMatchObject({ root_path: '.', default_branch: 'HEAD' });
+  const detached = await service.handle({ action: 'repository', path: root });
+  expect(detached).toMatchObject({ root_path: '.', default_branch: 'HEAD', current_branch: null });
+  expect(developmentResultSchema.safeParse(detached).success).toBe(true);
   await symlink(join(root, 'src'), join(root, 'linked'));
   await expect(service.handle({ action: 'repository', path: join(root, 'linked') })).rejects.toThrow(/Symbolic/);
   const confined = new DevelopmentService({ roots: [join(root, 'src')] });
@@ -36,4 +40,10 @@ test('rejects ordinary folders and repositories without a commit before registra
   await expect(service.handle({ action: 'repository', path: root })).rejects.toThrow(/Git/);
   execFileSync('git', ['init', '-b', 'main'], { cwd: root });
   await expect(service.handle({ action: 'repository', path: root })).rejects.toThrow(/提交/);
+});
+
+
+test('accepts repository details from devices that do not report their current branch', () => {
+  const legacy = { action: 'repository', path: '/work', repository_path: '/work', root_path: '.', default_branch: 'HEAD' };
+  expect(developmentResultSchema.safeParse(legacy).success).toBe(true);
 });

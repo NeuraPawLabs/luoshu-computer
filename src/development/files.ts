@@ -61,8 +61,10 @@ export class DevelopmentFiles {
     await this.directory(repository);
     try { await git(['rev-parse', '--verify', 'HEAD^{commit}']); }
     catch { throw new Error('当前 Git 仓库尚无提交，请先创建首次提交'); }
-    const branch = await git(['symbolic-ref', '--quiet', '--short', 'HEAD']).catch(() => 'HEAD');
-    return { action: 'repository', path: target, repository_path: repository, root_path: relative(repository, target) || '.', default_branch: branch };
+    const branch = await git(['symbolic-ref', '--quiet', '--short', 'HEAD']).catch((error: unknown) =>
+      (error as {code?: unknown})?.code === 1 ? null : undefined);
+    return { action: 'repository', path: target, repository_path: repository, root_path: relative(repository, target) || '.',
+      default_branch: branch ?? 'HEAD', ...(branch !== undefined ? {current_branch: branch} : {}) };
   }
 
   private async safePath(input: string): Promise<string> {

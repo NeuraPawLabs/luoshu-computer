@@ -1,4 +1,5 @@
 import {execFile,spawn} from 'node:child_process';
+import {randomUUID} from 'node:crypto';
 import {promisify} from 'node:util';
 import {mkdtemp,rm,access} from 'node:fs/promises';
 import {join} from 'node:path';
@@ -27,4 +28,18 @@ test('native-run starts a loopback owner listener with no Engine connection',asy
   expect(result.url).toMatch(/^http:\/\/127\.0\.0\.1:/);
   expect((await fetch(result.url+'/native/v1/commands',{method:'POST',headers:{'Content-Type':'application/json'},body:'{"action":"roots"}'})).status).toBe(401);
  }finally{child.kill('SIGTERM');await new Promise<void>(resolve=>child.once('exit',()=>resolve()));if(!markerExisted)await rm(marker,{force:true});await rm(root,{recursive:true,force:true});}
+});
+
+
+test('the installed Computer CLI binds the Engine device locally and emits only a public descriptor',async()=>{
+ const root=await mkdtemp(join(tmpdir(),'native-cli-bind-'));
+ const deviceId=randomUUID(),issuer='https://console.example.test',origin='https://dev.example.test';
+ const bind=(id:string)=>exec(process.execPath,['--import','tsx','src/main.ts','native-bind',
+  '--state',root,'--issuer',issuer,'--subject','device-owner','--device-id',id,'--endpoint',origin]);
+ try {
+  const descriptor=JSON.parse((await bind(deviceId)).stdout);
+  expect(descriptor).toEqual({issuer,origin,device_id:deviceId,binding_id:expect.any(String)});
+  expect(JSON.parse((await bind(deviceId)).stdout)).toEqual(descriptor);
+  await expect(bind(randomUUID())).rejects.toMatchObject({stderr:expect.stringContaining('explicitly unbind')});
+ } finally { await rm(root,{recursive:true,force:true}); }
 });
