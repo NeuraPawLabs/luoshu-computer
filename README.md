@@ -74,3 +74,14 @@ The root package owns all dependencies and the application version; there are no
 The protocol directory is an explicit boundary: it may import Zod and Node utilities but not device runtime modules. Compare protocol changes with `packages/protocol/src` in the main Luoshu repository before release. Historical import hashes describe the original split, not the current file layout. Source release archives are made directly from the verified tagged Git tree; no secondary source-export tree is generated.
 
 Owner-only native development uses an independent direct listener and a dedicated OS account. See [setup, HTTP contract, and security boundaries](docs/owner-native-development.md).
+
+## 一命令注册独立开发设备
+
+设备添加者可以在自己的 Linux 用户下使用开发模式完成设备注册。该模式与洛书任务 Worker 使用独立状态和 systemd 用户服务：
+
+```sh
+luoshu-computer setup --mode development \
+  --server https://你的洛书地址 --code '<开发注册码>' --name '家庭开发机'
+```
+
+默认允许浏览用户主目录，已有目录可以通过重复 `--development-root` 指定。开发服务只监听本机回环地址，由设备主动连接洛书的加密中继。网页中选择设备即可进入工作台，不需要填写设备地址或再次输入凭证。 [设备开发说明](docs/owner-native-development.md)

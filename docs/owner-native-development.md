@@ -88,3 +88,28 @@ Revocation invalidates the named client credential on the next request or pendin
 Unbinding revokes every credential and pairing proof, and disables the automatic ticket exchange. Remove `native-development.json` from the Worker to withdraw discovery from the Console. The next owner's first authenticated command stops old generation processes and deletes their generation-specific Harness stores before admitting a new native session. Old session IDs, history catalogs, and credentials are not inherited. Working repositories and files are device resources and are not erased; a device administrator must separately sanitize/restrict directories before handing the machine to a new owner. Native provider login/configuration must be established separately inside each generation's dedicated `CODEX_HOME`/OpenCode XDG directories.
 
 Engine `development_request` messages are denied even when an in-process development service exists. No Engine terminal output sink is attached. There is no Engine forwarding fallback, shared-device override, admin credential, or assistant preview route.
+
+## One-command development enrollment and relay
+
+The Console's Add device flow can issue a development enrollment code. Run the command as the Linux account that owns the native development files. Do not run it with `sudo` or under the task Worker account. The command takes the native account's home directory as the default development root and may repeat `--development-root` for existing subdirectories inside that home.
+
+```sh
+luoshu-computer setup --mode development \
+  --server https://console.example.com \
+  --code '<development-enrollment-code>' \
+  --name '家庭开发机'
+```
+
+This command acquires the native account lock before submitting the one-time code. It sends the Computer public identity and `mode=development` to the Engine. A successful reply is active immediately and includes the owner ID. The registration code is never persisted. The private native state is stored separately under `~/.local/share/luoshu-computer-development/development-state`; the signed Computer binary remains shared at `~/.local/bin/luoshu-computer` and the release directory remains shared. The setup installs and starts `luoshu-computer-development.service`.
+
+The managed development daemon starts the owner-native listener on a loopback-only ephemeral port and opens an outbound WebSocket to `wss://console.example.com/ws/device-development`. The browser never needs a device hostname. Engine relays encrypted request envelopes only. The Computer decrypts a request with an ephemeral P-256 browser key and its stable relay P-256 key, calls its loopback listener with the configured Engine origin, then encrypts the response. Engine restarts or network loss do not stop the native PTY. Relay reconnects keep the same P-256 key during the daemon lifetime and do not replay an uncertain browser request.
+
+The managed service lifecycle is separate from the task service:
+
+```sh
+systemctl --user status luoshu-computer-development.service
+systemctl --user restart luoshu-computer-development.service
+systemctl --user stop luoshu-computer-development.service
+```
+
+The usual `luoshu-computer status`, `start`, `stop`, `restart`, and `uninstall` commands continue to refer to the task service. The device's native service runs only on loopback. It does not bind an external socket and does not expose the development bearer to the Engine.

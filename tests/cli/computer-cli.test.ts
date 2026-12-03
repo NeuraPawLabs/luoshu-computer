@@ -67,3 +67,9 @@ test('setup rejects empty independent release configuration values',()=>{
  expect(()=>parseComputerCommand([...base,'--release-url','','--release-key','/keys/public.pem'])).toThrow(/release/i);
  expect(()=>parseComputerCommand([...base,'--release-url','https://downloads.test/computer','--release-key',''])).toThrow(/release/i);
 });
+
+test('development setup is explicit and task-only parameters remain exclusive', () => {
+  const input = ['setup', '--mode', 'development', '--server', 'https://console.example.test', '--code', 'one-time-code', '--name', 'Home PC'];
+  expect(parseComputerCommand(input)).toMatchObject({command:'setup', mode:'development'});
+  expect(() => parseComputerCommand([...input, '--capacity', '4'])).toThrow(/task|development/);
+});
