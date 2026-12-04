@@ -2,7 +2,7 @@ import type {CodexPermissions} from '../runtime/codex-permissions.js';
 import {DevelopmentEnvironmentError} from './local-environment.js';
 import { DevelopmentFiles } from './files.js';
 import { DevelopmentSessions,resolveDevelopmentAgent,type DevelopmentOutput } from './sessions.js';
-import { DevelopmentAgentSessions, SESSION_LIST_LIMIT, type DevelopmentAgentSessionOptions } from './agent-sessions.js';
+import { AgentHistory,DevelopmentAgentSessions, SESSION_LIST_LIMIT, type DevelopmentAgentSessionOptions } from './agent-sessions.js';
 import { developmentCommandSchema, type DevelopmentCommand, type DevelopmentResult } from '../protocol/index.js';
 import {agentIdSchema,type AgentId,type DeviceMutableConfiguration} from '../protocol/index.js';
 import { DevelopmentRootPolicy } from './root-policy.js';
@@ -20,7 +20,7 @@ export class DevelopmentService {
     this.codexPermissions=options.codexPermissions;
     this.rootPolicy = options.rootPolicy ?? new DevelopmentRootPolicy({ roots: options.roots });
     this.files = new DevelopmentFiles({ rootPolicy: this.rootPolicy });
-    this.sessions = new DevelopmentSessions({ codexPermissions:this.codexPermissions, rootPolicy: this.rootPolicy, gitSshCommand:options.gitSshCommand, roots: this.files.roots, agentPaths: options.agentPaths, activeCount: options.activeCount, maxSessions: options.maxSessions, leaseMs: options.leaseMs, onOutput: options.onOutput });
+    this.sessions = new DevelopmentSessions({...options, codexPermissions:this.codexPermissions, rootPolicy: this.rootPolicy, roots:this.files.roots});
   }
   setOutputSink(sink: (event: DevelopmentOutput) => void): void { this.sessions.setOutputSink(sink); }
   applyConfig(config:DeviceMutableConfiguration, revision: string): void {
@@ -63,8 +63,12 @@ export class DevelopmentService {
       case 'active_sessions': return this.sessions.activeSessions();
       case 'history': {
         const path=await this.files.directory(command.path);
+        if (command.process_id) {
+          const {store,nativeId}=await this.sessions.historySource(command.process_id,path,command.agent);
+          return nativeId?store.history(command.agent,path,nativeId,command.cursor):new AgentHistory().result(undefined,command.cursor);
+        }
         const agentSessions=await this.historyStore(path);
-        return agentSessions.history(command.agent,path,command.engine_session_id);
+        return agentSessions.history(command.agent,path,command.engine_session_id!,command.cursor);
       }
       case 'preview': return this.files.preview(command.path);
       case 'open': {
@@ -74,7 +78,9 @@ export class DevelopmentService {
           await new DevelopmentAgentSessions({...this.options,environment,cwd}).assertResumable(command.agent,cwd,command.engine_session_id);
         return this.sessions.open({...command,cwd},authorize,environment);
       }
-      case 'read': return this.sessions.read(command.session_id, command.after);
+      case 'read': return command.wait_ms
+        ? this.sessions.readWhenReady(command.session_id, command.after, command.wait_ms)
+        : this.sessions.read(command.session_id, command.after);
       case 'input': return this.sessions.input(command.session_id, command.data);
       case 'resize': return this.sessions.resize(command.session_id, command.cols, command.rows);
       case 'stop': return this.sessions.stop(command.session_id);

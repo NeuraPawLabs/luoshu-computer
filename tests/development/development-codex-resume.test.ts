@@ -60,7 +60,7 @@ test('rejects stale Codex child resume requests before starting a PTY and keeps 
   const service = new DevelopmentService({ roots: [root], codexHome, agentPaths: { codex: '/missing/codex' } });
   await expect(service.handle({ action: 'open', session_id: 'stale', agent: 'codex', cwd: root, mode: 'resume', engine_session_id: 'child-0', cols: 80, rows: 24 })).rejects.toThrow(/子代理.*主会话/);
   expect(service.active()).toBe(0);
-  await expect(service.handle({ action: 'history', agent: 'codex', path: root, engine_session_id: 'child-0' })).resolves.toMatchObject({ text: 'Codex\nSaved child reply\n\n' });
+  await expect(service.handle({ action: 'history', agent: 'codex', path: root, engine_session_id: 'child-0' })).resolves.toMatchObject({messages:[{role:'assistant',text:'Saved child reply'}]});
 });
 
 test('resumes the selected parent with its native ID', async () => {

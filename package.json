@@ -23,18 +23,19 @@
     "start": "node dist/lib/main.js"
   },
   "devDependencies": {
-    "@types/node": "26.5.1",
-    "typescript": "7.0.2",
-    "tsx": "4.23.13",
-    "vitest": "5.0.0",
     "@types/better-sqlite3": "9.6.0",
-    "@types/ws": "8.18.1"
+    "@types/node": "26.5.1",
+    "@types/ws": "8.18.1",
+    "tsx": "4.23.13",
+    "typescript": "7.0.2",
+    "vitest": "5.0.0"
   },
   "allowScripts": {
     "node-pty@1.1.0": true
   },
   "dependencies": {
     "better-sqlite3": "13.0.3",
+    "jsonc-parser": "3.3.1",
     "node-pty": "^1.1.0",
     "ws": "8.21.3",
     "zod": "4.6.5"

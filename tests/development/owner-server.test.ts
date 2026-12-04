@@ -80,7 +80,7 @@ test('the owner workbench uses the same Shell environment, Agent profiles and hi
   expect(catalog.sessions.map((item:{id:string})=>item.id)).toEqual(['local-codex','second-opencode','local-opencode']);
   const withProject=await call({action:'session_catalog',recent_paths:[join(f.root,'custom-project'),join(f.root,'linked-project'),tmpdir()]});
   expect(withProject.sessions.map((item:{id:string})=>item.id)).toEqual(['custom-codex','local-codex','second-opencode','local-opencode']);
-  expect((await call({action:'history',path:cwd,agent:'codex',engine_session_id:'local-codex'})).text).toContain('original local conversation');
+  expect((await call({action:'history',path:cwd,agent:'codex',engine_session_id:'local-codex'})).messages).toMatchObject([{role:'user',text:'original local conversation'}]);
   expect(await call({action:'agents',path:f.root})).toMatchObject({agents:[]});
   expect(await call({action:'agents',path:cwd})).toMatchObject({agents:['codex','opencode']});
   for(const [agent,mode,args] of [['codex','resume','resume local-codex'],['opencode','new','']] as const){
@@ -114,6 +114,27 @@ test('terminal survives a disconnected client, rejects revoked reads and input, 
   f.access.revoke(paired.credential_id);
   for(const action of [{action:'read',session_id:'local',after:0},{action:'input',session_id:'local',data:'forbidden'}])expect((await f.request('/native/v1/commands',action,paired.credential)).status).toBe(401);
   const next=f.authorize();const active=await f.request('/native/v1/commands',{action:'active_sessions'},next.credential);expect(await active.json()).toMatchObject({sessions:[{id:'local',status:'running'}]});
+ }finally{await f.close();}
+});
+
+test('a pending terminal read returns new PTY output without waiting for its deadline',async()=>{
+ const f=await fixture();try{
+  const {credential}=f.authorize();
+  const command=(body:unknown)=>f.request('/native/v1/commands',body,credential);
+  expect((await command({action:'open',session_id:'live',agent:'codex',cwd:f.root,mode:'new',cols:80,rows:24})).status).toBe(200);
+  let returned=false;
+  const output=command({action:'read',session_id:'live',after:0,wait_ms:2000}).then(response=>{returned=true;return response;});
+  await new Promise(resolve=>setTimeout(resolve,50));
+  expect(returned).toBe(false);
+  expect((await command({action:'input',session_id:'live',data:'render now\n'})).status).toBe(200);
+  await expect.poll(()=>returned,{timeout:1000,interval:25}).toBe(true);
+  const response=await output;
+  expect(response.status).toBe(200);
+  const result=await response.json();
+  expect(result.chunks.map((chunk:{data:string})=>chunk.data).join('')).toContain('render now');
+  const idle=await command({action:'read',session_id:'live',after:result.next_sequence-1,wait_ms:30});
+  expect(idle.status).toBe(200);
+  await idle.json();
  }finally{await f.close();}
 });
 

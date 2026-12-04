@@ -29,6 +29,14 @@ export const developmentSessionSchema = z.object({
 export type DevelopmentSession = z.infer<typeof developmentSessionSchema>;
 
 const timestamp = z.number().int().min(0);
+const historyRevision = z.string().regex(/^[a-f0-9]{64}$/);
+const historyCount = z.number().int().min(0).max(1000);
+const historyCursor = z.object({count:historyCount, revision:historyRevision, prefix:historyRevision}).strict();
+export type DevelopmentHistoryCursor = z.infer<typeof historyCursor>;
+const developmentHistoryMessage = z.object({
+  id:z.string().min(1).max(200), role:z.enum(['user','assistant']), text:z.string().max(256 * 1024), timestamp:timestamp.optional(),
+}).strict();
+export type DevelopmentHistoryMessage = z.infer<typeof developmentHistoryMessage>;
 export const developmentAgentSessionSummarySchema = z.object({
   id: sessionId,
   agent: agentIdSchema,
@@ -57,11 +65,13 @@ export const developmentCommandSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('agents'), path: pathValue }).strict(),
   z.object({ action: z.literal('sessions'), path: pathValue }).strict(),
   z.object({ action: z.literal('session_catalog'), recent_paths: z.array(pathValue).max(8) }).strict(),
-  z.object({ action: z.literal('history'), path: pathValue, agent: agentIdSchema, engine_session_id: sessionId }).strict(),
+  z.object({ action: z.literal('history'), path: pathValue, agent: agentIdSchema, engine_session_id: sessionId.optional(), process_id:sessionId.optional(), cursor:historyCursor.optional() }).strict().refine(
+    value=>Boolean(value.engine_session_id)!==Boolean(value.process_id), {message:'Select exactly one saved session or terminal process'},
+  ),
   z.object({ action: z.literal('active_sessions') }).strict(),
   z.object({ action: z.literal('preview'), path: pathValue }).strict(),
   openCommandSchema,
-  z.object({ action: z.literal('read'), session_id: sessionId, after: z.number().int().min(0) }).strict(),
+  z.object({ action: z.literal('read'), session_id: sessionId, after: z.number().int().min(0), wait_ms: z.number().int().min(1).max(2000).optional() }).strict(),
   z.object({ action: z.literal('input'), session_id: sessionId, data: z.string().max(256 * 1024) }).strict(),
   z.object({ action: z.literal('resize'), session_id: sessionId, cols: dimensions, rows: dimensions }).strict(),
   z.object({ action: z.literal('stop'), session_id: sessionId }).strict(),
@@ -82,7 +92,9 @@ export const developmentResultSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('agents'), path: pathValue, agents: z.array(agentIdSchema).max(2) }).strict(),
   z.object({ action: z.literal('sessions'), path: pathValue, sessions: z.array(developmentAgentSessionSummarySchema).max(100), truncated: z.boolean() }).strict(),
   z.object({ action: z.literal('session_catalog'), sessions: z.array(developmentAgentSessionSummarySchema).max(100), truncated: z.boolean() }).strict(),
-  z.object({ action: z.literal('history'), path: pathValue, agent: agentIdSchema, engine_session_id: sessionId, text: z.string().max(256 * 1024), truncated: z.boolean() }).strict(),
+  z.object({ action: z.literal('history'), engine_session_id:sessionId.optional(), from:historyCount,
+    revision:historyRevision, prefix:historyRevision, messages:z.array(developmentHistoryMessage).max(1000), truncated:z.boolean(),
+  }).strict(),
   z.object({ action: z.literal('active_sessions'), sessions: z.array(developmentActiveSessionSchema).max(100), truncated: z.boolean() }).strict(),
   z.object({ action: z.literal('preview'), path: pathValue, text: z.string().max(256 * 1024), truncated: z.boolean() }).strict(),
   z.object({ action: z.literal('open'), session: developmentSessionSchema }).strict(),
@@ -93,3 +105,5 @@ export const developmentResultSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('renew'), session_ids: z.array(sessionId).max(16) }).strict(),
 ]);
 export type DevelopmentResult = z.infer<typeof developmentResultSchema>;
+
+export type DevelopmentHistory = Extract<DevelopmentResult,{action:'history'}>;

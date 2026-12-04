@@ -56,16 +56,18 @@ test('validates bounded active development sessions without transcript data', ()
 
 test('owner-native HTTP history contracts remain valid without Engine envelopes', () => {
   const command = { action: 'history', path: '/tmp/project', agent: 'codex', engine_session_id: 'native-1' };
-  const result = { ...command, text: '用户\n之前的请求\n\nCodex\n之前的回复\n', truncated: false };
+  const cursor = {revision:'a'.repeat(64),prefix:'b'.repeat(64)};
+  const result = { action:'history',engine_session_id:'native-1',from:0,...cursor,messages:[{id:'m1',role:'user',text:'之前的请求'}],truncated:false };
+  expect(protocol.developmentCommandSchema.safeParse({action:'history',path:command.path,agent:command.agent,process_id:'terminal',cursor:{...cursor,count:1}}).success).toBe(true);
   expect(protocol.developmentCommandSchema.safeParse(command).success).toBe(true);
   expect(protocol.serverMessageSchema.safeParse({ type: 'development_request', request_id: 'r1', command }).success).toBe(false);
   expect(protocol.developmentResultSchema.safeParse(result).success).toBe(true);
   expect(protocol.workerMessageSchema.safeParse({ type: 'development_response', request_id: 'r1', result }).success).toBe(false);
   for (const invalid of [
     { ...command, path: '' }, { ...command, agent: 'shell' }, { ...command, engine_session_id: '../rollout.jsonl' },
-    { ...command, rollout_path: '/tmp/rollout.jsonl' },
+    { ...command, rollout_path: '/tmp/rollout.jsonl' }, { ...command, process_id:'terminal' },
   ]) expect(protocol.developmentCommandSchema.safeParse(invalid).success).toBe(false);
-  expect(protocol.developmentResultSchema.safeParse({ ...result, text: 'x'.repeat(256 * 1024 + 1) }).success).toBe(false);
+  expect(protocol.developmentResultSchema.safeParse({ ...result, messages:[{id:'m1',role:'user',text:'x'.repeat(256 * 1024 + 1)}] }).success).toBe(false);
 });
 
 test('Engine transport rejects native terminal output envelopes', () => {

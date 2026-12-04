@@ -6,6 +6,8 @@ import { access } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import {resolve} from 'node:path';
 import {DevelopmentEnvironmentError,findLocalExecutable} from './local-environment.js';
+import {DevelopmentAgentSessions,type DevelopmentAgentSessionOptions} from './agent-sessions.js';
+import {linkDevelopmentHistory} from './session-history-link.js';
 import { agentIdSchema, type AgentId, type CodexSandboxMode, type DevelopmentResult, type DevelopmentSession } from '../protocol/index.js';
 
 export interface DevelopmentOutput {session_id:string;sequence:number;data:string;session:DevelopmentSession}
@@ -15,8 +17,8 @@ const STOP_GRACE_MS = 2_000;
 const SESSION_LIST_LIMIT = 100;
 type OpenCommand = Extract<import('../protocol/index.js').DevelopmentCommand, { action: 'open' }>;
 
-interface SessionRecord { spec: OpenCommand; session: DevelopmentSession; child: pty.IPty; output:PtyOutputBuffer; pendingOutput:string; flushTimer?:ReturnType<typeof setTimeout>; timer?:ReturnType<typeof setTimeout>; termination?:Promise<void>; exited:Promise<void>; createdAt: number; updatedAt: number; release: () => void }
-export interface DevelopmentSessionOptions { codexPermissions?:CodexPermissions; roots?: string[]; rootPolicy?: DevelopmentRootPolicy; agentPaths?: Partial<Record<AgentId, string>>; maxSessions?: number; gitSshCommand?: string; leaseMs?: number | null; activeCount?: () => number; onOutput?: (event: DevelopmentOutput) => void; }
+interface SessionRecord { spec: OpenCommand; session: DevelopmentSession; child: pty.IPty; output:PtyOutputBuffer; pendingOutput:string; readers:Set<()=>void>; flushTimer?:ReturnType<typeof setTimeout>; timer?:ReturnType<typeof setTimeout>; termination?:Promise<void>; exited:Promise<void>; createdAt: number; updatedAt: number; release: () => void; history:DevelopmentAgentSessions; historyLink?:Awaited<ReturnType<typeof linkDevelopmentHistory>> }
+export interface DevelopmentSessionOptions extends DevelopmentAgentSessionOptions { codexPermissions?:CodexPermissions; roots?: string[]; rootPolicy?: DevelopmentRootPolicy; agentPaths?: Partial<Record<AgentId, string>>; maxSessions?: number; gitSshCommand?: string; leaseMs?: number | null; activeCount?: () => number; onOutput?: (event: DevelopmentOutput) => void; }
 
 export class DevelopmentSessions {
   private readonly codexPermissions?:CodexPermissions;
@@ -31,7 +33,7 @@ export class DevelopmentSessions {
   private readonly leaseMs: number | null;
   private activeCount: () => number;
   private onOutput?: (event: DevelopmentOutput) => void;
-  constructor(options: DevelopmentSessionOptions = {}) { this.codexPermissions=options.codexPermissions; this.rootPolicy=options.rootPolicy; this.gitSshCommand=options.gitSshCommand; this.paths = {...options.agentPaths}; this.maxSessions = options.maxSessions ?? 16; this.leaseMs = options.leaseMs === null ? null : options.leaseMs ?? LEASE_MS; this.activeCount = options.activeCount ?? (() => 0); this.onOutput = options.onOutput; }
+  constructor(private readonly options: DevelopmentSessionOptions = {}) { this.codexPermissions=options.codexPermissions; this.rootPolicy=options.rootPolicy; this.gitSshCommand=options.gitSshCommand; this.paths = {...options.agentPaths}; this.maxSessions = options.maxSessions ?? 16; this.leaseMs = options.leaseMs === null ? null : options.leaseMs ?? LEASE_MS; this.activeCount = options.activeCount ?? (() => 0); this.onOutput = options.onOutput; }
   setOutputSink(sink: (event: DevelopmentOutput) => void): void { this.onOutput = sink; }
   setExternalOccupancy(count:()=>number):void { this.activeCount=count; }
   updateConfig(agentPaths: Partial<Record<AgentId,string>>, maxSessions: number, sandboxMode?:CodexSandboxMode): void { this.paths = {...agentPaths}; this.maxSessions = maxSessions; this.sandboxMode=sandboxMode; }
@@ -56,24 +58,57 @@ export class DevelopmentSessions {
     if(command.agent==='codex'&&(this.codexPermissions||sandboxMode)){const mode=sandboxMode??await this.codexPermissions!.mode();args.push('--sandbox',mode);if(mode==='danger-full-access')args.push('-c','approval_policy="never"');}
     const gitEnv=this.gitSshCommand?{GIT_SSH_COMMAND:this.gitSshCommand,GIT_SSH_VARIANT:'ssh'}:{};
     if(command.agent==='codex'&&this.gitSshCommand)args.push('-c','sandbox_workspace_write.network_access=true',...Object.entries(gitEnv).flatMap(([key,value])=>['-c',`shell_environment_policy.set.${key}=${JSON.stringify(value)}`]));
-    authorize();
-    const release = this.rootPolicy?.acquire(`session:${command.session_id}`, 'session', [command.cwd], async () => { await this.stop(command.session_id, 'directory-access-removed'); }) ?? (() => {});
+    const history=new DevelopmentAgentSessions({...this.options,cwd:command.cwd,environment});
+    const historyLink=command.mode==='new'?await linkDevelopmentHistory(command.agent,environment).catch(()=>undefined):undefined;
+    let release=()=>{};
     let child: pty.IPty;
-    try { child = pty.spawn(executable, args, { name: 'xterm-256color', cols: command.cols, rows: command.rows, cwd: command.cwd, env: { ...environment, LANG: environment.LANG || 'C.UTF-8', TERM: 'xterm-256color', ...gitEnv } as Record<string, string> }); } catch (error) { release(); throw error; }
+    try {
+      authorize();
+      release=this.rootPolicy?.acquire(`session:${command.session_id}`, 'session', [command.cwd], async () => { await this.stop(command.session_id, 'directory-access-removed'); }) ?? release;
+      child=pty.spawn(executable,[...args,...(historyLink?.flags??[])],{name:'xterm-256color',cols:command.cols,rows:command.rows,cwd:command.cwd,
+        env:{...(historyLink?.environment??environment),LANG:environment.LANG||'C.UTF-8',TERM:'xterm-256color',...gitEnv} as Record<string,string>});
+    } catch (error) {release();await historyLink?.dispose?.().catch(()=>{});throw error;}
     const session: DevelopmentSession = { id: command.session_id, agent: command.agent, cwd: command.cwd, mode: command.mode, status: 'running', ...(command.engine_session_id ? { engine_session_id: command.engine_session_id } : {}) };
     const now = Date.now();
     let exited!:()=>void;
     const exit=new Promise<void>(resolve=>{exited=resolve;});
-    const record:SessionRecord = { spec: command, session, child, output:new PtyOutputBuffer(),pendingOutput:'',exited:exit,createdAt: now, updatedAt: now, release };
+    const record:SessionRecord = { spec: command, session, child, output:new PtyOutputBuffer(),pendingOutput:'',readers:new Set(),exited:exit,createdAt: now, updatedAt: now, release,history,historyLink };
     if(this.leaseMs !== null) record.timer = setTimeout(() => { void this.stop(command.session_id, 'lease-expired'); }, this.leaseMs);
     this.records.set(command.session_id, record);
     child.onData(data => {record.updatedAt=Date.now();record.pendingOutput+=data;if(record.pendingOutput.length>=4096)this.flush(record);else if(!record.flushTimer)record.flushTimer=setTimeout(()=>this.flush(record),8);});
-    child.onExit(event => { this.flush(record); record.release(); record.updatedAt = Date.now(); if (record.session.status === 'running') { record.session.status = 'exited'; record.session.exit_code = event.exitCode; record.session.reason = event.signal ? `signal:${event.signal}` : 'process-exited'; } clearTimeout(record.timer); this.emit(record, record.output.nextSequence++, ''); exited(); });
+    child.onExit(event => { this.flush(record); record.release(); record.updatedAt = Date.now(); if (record.session.status === 'running') { record.session.status = 'exited'; record.session.exit_code = event.exitCode; record.session.reason = event.signal ? `signal:${event.signal}` : 'process-exited'; } clearTimeout(record.timer); this.emit(record, record.output.nextSequence++, '');
+      if (historyLink?.dispose) void historyLink.dispose().finally(exited).catch(()=>{}); else exited();
+    });
     return { action: 'open', session };
   }
 
   read(id: string, after: number): Extract<DevelopmentResult, { action: 'read' }> {
     const record=this.require(id);this.flush(record);return{action:'read',session:record.session,...record.output.read(after)};
+  }
+
+  async historySource(id:string,cwd:string,agent:AgentId) {
+    const record=this.require(id);
+    if (cwd!==record.session.cwd||agent!==record.session.agent) throw Error('Development session does not match this project or Agent');
+    const {session,history,historyLink}=record;
+    const nativeId=session.engine_session_id??await historyLink?.resolve(history,cwd);
+    if (nativeId) session.engine_session_id=nativeId;
+    return {store:history,nativeId};
+  }
+
+  async readWhenReady(id:string,after:number,waitMs:number):Promise<Extract<DevelopmentResult,{action:'read'}>> {
+    const record=this.require(id);
+    const result=this.read(id,after);
+    if(result.truncated||result.chunks.length||result.session.status!=='running')return result;
+    await new Promise<void>(resolve=>{
+      const wake=()=>{
+        clearTimeout(timer);
+        record.readers.delete(wake);
+        resolve();
+      };
+      const timer=setTimeout(wake,waitMs);
+      record.readers.add(wake);
+    });
+    return this.read(id,after);
   }
   list(path: string): Extract<DevelopmentResult, { action: 'sessions' }> {
     const matching = [...this.records.values()].filter(record => record.session.cwd === path).sort((left, right) => right.updatedAt - left.updatedAt);
@@ -123,7 +158,10 @@ export class DevelopmentSessions {
   private require(id: string): SessionRecord { const record = this.records.get(id); if (!record) throw new Error('Unknown development session'); return record; }
   private requireRunning(id: string): SessionRecord { const record = this.require(id); if (record.session.status !== 'running') throw new Error('Development session has exited'); return record; }
   private flush(record:SessionRecord):void {if(record.flushTimer)clearTimeout(record.flushTimer);record.flushTimer=undefined;const data=record.pendingOutput;record.pendingOutput='';for(const chunk of record.output.append(data))this.emit(record,chunk.sequence,chunk.data);}
-  private emit(record: SessionRecord, sequence: number, data: string): void { try { this.onOutput?.({ session_id: record.session.id, sequence, data, session: { ...record.session } }); } catch { /* read buffer remains authoritative */ } }
+  private emit(record: SessionRecord, sequence: number, data: string): void {
+    for (const wake of record.readers) wake();
+    try { this.onOutput?.({ session_id: record.session.id, sequence, data, session: { ...record.session } }); } catch { /* read buffer remains authoritative */ }
+  }
   private async terminate(pid: number): Promise<void> { try { process.kill(-pid, 'SIGTERM'); } catch { try { process.kill(pid, 'SIGTERM'); } catch { return; } } await new Promise(resolve => setTimeout(resolve, STOP_GRACE_MS)); try { process.kill(-pid, 'SIGKILL'); } catch { try { process.kill(pid, 'SIGKILL'); } catch { /* exited */ } } }
 }
 
