@@ -58,7 +58,7 @@ async function fixture() {
     pauseKey: () => new Promise<() => void>(resolve => {releaseKey = response => resolve(() => sendKey(response));})};
 }
 
-test('exchanges a valid owner ticket once and preserves the local Harness generation', async () => {
+test('exchanges a valid owner ticket once for the current local binding', async () => {
   const f = await fixture();
   const binding = f.configure();
   expect(binding).toEqual({issuer: f.issuer, device_id: f.deviceId, origin: f.issuer, binding_id: expect.any(String)});
@@ -68,9 +68,9 @@ test('exchanges a valid owner ticket once and preserves the local Harness genera
   expect(responses.map(response => response.status).sort()).toEqual([200, 401]);
   const accepted = responses.find(response => response.ok)!;
   const body = await accepted.json() as {credential: string; credential_id: string; expires_at: number};
-  expect(body).toMatchObject({owner: f.owner, generation: f.access.binding()?.generation, device_id: f.deviceId,
-    agents: [{id:'codex', version:null, detected:true}, {id:'opencode', version:null, detected:false}]});
+  expect(body).toMatchObject({owner: f.owner, generation: f.access.binding()?.generation, device_id: f.deviceId});
   expect(await (await f.nativePost('commands', {action: 'roots'}, body.credential)).json()).toEqual({action: 'roots', roots: [f.root]});
+  expect(await (await f.nativePost('commands', {action: 'agents', path: f.root}, body.credential)).json()).toEqual({action: 'agents', path: f.root, agents: ['codex']});
   expect(() => f.access.authenticate(body.credential, body.expires_at)).toThrow(/Unauthorized/);
   f.access.revoke(body.credential_id);
   expect((await f.nativePost('commands', {action:'roots'}, body.credential)).status).toBe(401);

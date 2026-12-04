@@ -9,7 +9,9 @@ luoshu-computer setup \
   --name 'Home development machine'
 ```
 
-Setup registers and binds the device to the account that generated the code. It installs and starts `luoshu-computer-development.service`. Once the device is online, select it in Console to open its workbench. Private device state lives in `~/.local/share/luoshu-computer/development-state`. The Linux account's home directory is the default development root. Repeat `--development-root` to choose specific directories. These roots govern browsing and session working directories. Codex and OpenCode use the account's OS permissions and their own configuration in the device's development state.
+Setup registers and binds the device to the account that generated the code. It installs and starts `luoshu-computer-development.service`. Once the device is online, select it in Console and open the development workbench from its details. Enrollment and authorization state lives in `~/.local/share/luoshu-computer/development-state`. The Linux account's home directory is the default development root. Repeat `--development-root` to choose specific directories. These roots govern which projects and session working directories Console can access.
+
+The workbench groups running and recently saved sessions by directory. The plus button beside a directory starts a session there. The main new-session button lets you select a recent directory or enter an absolute path. Computer loads the account's exported Shell environment in that directory and applies the project's `mise` and `direnv` environment when those tools are available. The workbench uses the resulting `PATH` to find Codex and OpenCode. The Agents run as the same Linux user and use their existing login, configuration and session history, including profiles selected by `CODEX_HOME` or XDG variables. They also inherit the Git configuration and credentials available to that Shell environment. A desktop keyring or SSH agent needs to be reachable from the user service for session processes to use it.
 
 ## Task service on the same device
 

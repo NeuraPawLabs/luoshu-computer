@@ -4,7 +4,9 @@ import {basename,join} from 'node:path';
 import {existsSync} from 'node:fs';
 import {promisify} from 'node:util';
 import Database from 'better-sqlite3';
-import {agentEnvironmentPath, loadIdentity, resolveAgentPaths} from '../runtime/environment.js';
+import {loadIdentity,resolveAgentPaths} from '../runtime/environment.js';
+import {agentIdSchema} from '../protocol/index.js';
+import {findLocalExecutable,readDevelopmentEnvironment} from '../development/local-environment.js';
 import {startOwnerDevelopmentServer} from '../development/owner-server.js';
 import {OwnerAccess} from '../development/owner-access.js';
 import {startDevelopmentRelay} from '../development/development-relay.js';
@@ -40,9 +42,7 @@ export async function runDevelopmentDaemon(options:{paths:ComputerPaths;signal?:
       }
     } finally { binding.close(); }
     const {privateKey} = await loadIdentity(paths.state);
-    const agentPaths=await resolveAgentPaths();
-    process.env.PATH=agentEnvironmentPath(agentPaths);
-    native=await startOwnerDevelopmentServer({stateDir:paths.state,roots:config.roots,agentPaths});
+    native=await startOwnerDevelopmentServer({stateDir:paths.state,roots:config.roots});
     if (signal.aborted) return;
     relay=startDevelopmentRelay({issuer:config.issuer,deviceId:config.device_id,bindingId:config.binding_id,
       devicePrivateKey:createPrivateKey(privateKey),listenerUrl:native.url});
@@ -85,7 +85,9 @@ export async function runDevelopmentLifecycle(command:LifecycleCommand, paths:Co
     console.log(JSON.stringify(await applyComputerUpdate({paths,manifest,download,dev:command.dev,activeAttemptIds})));
     return 0;
   }
-  const [active, agents] = await Promise.all([serviceRunning(unit),resolveAgentPaths()]);
+  const directory=config.roots[0];
+  const [active, environment]=await Promise.all([serviceRunning(unit),readDevelopmentEnvironment(directory).catch(()=>undefined)]);
+  const agents=environment?Object.fromEntries((await Promise.all(agentIdSchema.options.map(async agent=>[agent,await findLocalExecutable(agent,directory,environment)] as const))).filter(([,path])=>path)):{};
   if (action === 'status') {
     const development={mode:'development',version:COMPUTER_VERSION,service:unit,server:config.issuer,
       worker_id:config.device_id,roots:config.roots,service_status:active?'active':'inactive',agents};
@@ -98,9 +100,10 @@ export async function runDevelopmentLifecycle(command:LifecycleCommand, paths:Co
   const checks = [
     {id:'service',status:active?'ok':'error',message:active?'开发服务正在运行':'开发服务未运行'},
     {id:'engine',status:engineReachable?'ok':'error',message:engineReachable?'洛书开发入口可访问':'无法访问洛书开发入口'},
+    {id:'environment',status:environment?'ok':'error',message:environment?'已加载本机 Shell 环境':'无法加载本机 Shell 环境'},
     {id:'agents',status:Object.keys(agents).length?'ok':'warn',message:Object.keys(agents).length?'至少检测到一个 Agent':'尚未检测到 Codex 或 OpenCode'},
   ];
-  const taskChecks=tasks&&taskUnit?await computerDoctor({paths:tasks,serviceState:await serviceRunning(taskUnit)?'running':'missing',probe:async()=>Object.keys(agents).length?'detected':undefined}):undefined;
+  const taskChecks=tasks&&taskUnit?await computerDoctor({paths:tasks,serviceState:await serviceRunning(taskUnit)?'running':'missing',probe:async()=>Object.values(await resolveAgentPaths())[0]}):undefined;
   console.log(JSON.stringify(taskChecks?{development:checks,tasks:taskChecks}:checks));
   return [...checks,...(taskChecks??[])].some(check => check.status === 'error') ? 1 : 0;
 }

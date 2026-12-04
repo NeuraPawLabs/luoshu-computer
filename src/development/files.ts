@@ -52,9 +52,9 @@ export class DevelopmentFiles {
 
   async directory(path: string): Promise<string> { const target = await this.safePath(path); if (!(await lstat(target)).isDirectory()) throw new Error('Development working directory is not a directory'); return target; }
 
-  async repository(path: string): Promise<Extract<DevelopmentResult, { action: 'repository' }>> {
+  async repository(path: string,env=process.env): Promise<Extract<DevelopmentResult, { action: 'repository' }>> {
     const target = await this.directory(path);
-    const git = async (args: string[]) => (await execute('git', ['-C', target, ...args], { encoding: 'utf8', timeout: 5000, maxBuffer: 64 * 1024 })).stdout.trim();
+    const git = async (args: string[]) => (await execute('git', args, { cwd: target, encoding: 'utf8', env, timeout: 5000, maxBuffer: 64 * 1024 })).stdout.trim();
     let repository: string;
     try { repository = await git(['rev-parse', '--show-toplevel']); }
     catch { throw new Error('当前目录不在 Git 仓库中，请先使用已有 Git 代码目录'); }

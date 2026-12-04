@@ -1,11 +1,11 @@
 import Database from 'better-sqlite3';
 import { homedir } from 'node:os';
 import { open, readdir, stat } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
-import type { AgentId, DevelopmentResult } from '../protocol/index.js';
+import {developmentAgentSessionSummarySchema, type AgentId, type DevelopmentResult} from '../protocol/index.js';
 
-const SESSION_LIST_LIMIT = 100;
+export const SESSION_LIST_LIMIT = 100;
 const NATIVE_QUERY_LIMIT = SESSION_LIST_LIMIT + 1;
 const HISTORY_TEXT_LIMIT = 256 * 1024;
 const HISTORY_FILE_LIMIT = 8 * 1024 * 1024;
@@ -34,11 +34,26 @@ class HistoryText {
 }
 
 export interface DevelopmentAgentSessionOptions {
+  environment?: NodeJS.ProcessEnv;
+  cwd?: string;
   codexHome?: string;
   opencodeDataDir?: string;
 }
 
 type AgentSessionSummary = Extract<DevelopmentResult, { action: 'sessions' }>['sessions'][number];
+type SessionList = Pick<Extract<DevelopmentResult, { action: 'sessions' }>, 'sessions' | 'truncated'>;
+type SessionScope = {cwd: string} | {roots: string[]};
+
+function directoryFilter(column: 'cwd' | 'directory', scope: SessionScope) {
+  if ('cwd' in scope) return {sql: `${column} = ?`, bindings: [scope.cwd]};
+  if (!scope.roots.length) return {sql: '0', bindings: []};
+  const bindings = scope.roots.flatMap(root => {
+    const prefix = root === '/' ? root : `${root}/`;
+    return [root, prefix, prefix];
+  });
+  const conditions = scope.roots.map(() => `(${column} = ? OR substr(${column},1,length(?)) = ?)`);
+  return {sql: `(${conditions.join(' OR ')})`, bindings};
+}
 
 const timestamp = (value: unknown): number => {
   const numeric = typeof value === 'number' ? value : Number(value);
@@ -61,18 +76,31 @@ export class DevelopmentAgentSessions {
   private readonly opencodeDataDir: string;
 
   constructor(options: DevelopmentAgentSessionOptions = {}) {
-    this.codexHome = options.codexHome ?? process.env.CODEX_HOME ?? join(homedir(), '.codex');
-    this.opencodeDataDir = options.opencodeDataDir ?? process.env.OPENCODE_DATA_DIR ?? join(process.env.XDG_DATA_HOME ?? join(homedir(), '.local', 'share'), 'opencode');
+    const env=options.environment??process.env;
+    const home=env.HOME||homedir();
+    const cwd=options.cwd??process.cwd();
+    this.codexHome=resolve(cwd,options.codexHome??(env.CODEX_HOME||join(home,'.codex')));
+    this.opencodeDataDir=resolve(cwd,options.opencodeDataDir??(env.OPENCODE_DATA_DIR||join(env.XDG_DATA_HOME||join(home,'.local','share'),'opencode')));
   }
 
   async list(agent: AgentId, cwd: string): Promise<Extract<DevelopmentResult, { action: 'sessions' }>> {
-    return agent === 'codex' ? this.listCodex(cwd) : this.listOpenCode(cwd);
+    const scope = {cwd};
+    const result = await (agent === 'codex' ? this.listCodex(scope) : this.listOpenCode(scope));
+    return {action: 'sessions', path: cwd, ...result};
   }
 
   async listAll(cwd: string): Promise<Extract<DevelopmentResult, { action: 'sessions' }>> {
-    const [codex, opencode] = await Promise.all([this.list('codex', cwd), this.list('opencode', cwd)]);
+    return {action: 'sessions', path: cwd, ...await this.listAgents({cwd})};
+  }
+
+  catalog(roots: string[]): Promise<SessionList> {
+    return this.listAgents({roots});
+  }
+
+  private async listAgents(scope: SessionScope): Promise<SessionList> {
+    const [codex, opencode] = await Promise.all([this.listCodex(scope), this.listOpenCode(scope)]);
     const sessions = [...codex.sessions, ...opencode.sessions].sort((left, right) => right.updated_at - left.updated_at);
-    return { action: 'sessions', path: cwd, sessions: sessions.slice(0, SESSION_LIST_LIMIT), truncated: sessions.length > SESSION_LIST_LIMIT || codex.truncated || opencode.truncated };
+    return {sessions: sessions.slice(0, SESSION_LIST_LIMIT), truncated: sessions.length > SESSION_LIST_LIMIT || codex.truncated || opencode.truncated};
   }
 
   async history(agent: AgentId, cwd: string, id: string): Promise<Extract<DevelopmentResult, { action: 'history' }>> {
@@ -154,49 +182,53 @@ export class DevelopmentAgentSessions {
     } finally { db.close(); }
   }
 
-  private async listCodex(cwd: string): Promise<Extract<DevelopmentResult, { action: 'sessions' }>> {
+  private async listCodex(scope: SessionScope): Promise<SessionList> {
     const files = await this.codexStateFiles();
+    const {sql, bindings} = directoryFilter('cwd', scope);
     const sessions: AgentSessionSummary[] = [];
     const seen = new Set<string>();
+    let truncated = false;
     for (const file of files) {
       let db: Database.Database | undefined;
       try {
-        db = new Database(file, { readonly: true, fileMustExist: true });
+        db = new Database(file, { readonly: true, fileMustExist: true, timeout: 200 });
         const columns = db.pragma('table_info(threads)') as { name: string }[];
         // Filter before LIMIT: recent child tasks must not hide the resumable parent.
         // Older stores lack source; plain CLI source strings are not JSON.
         const resumable = columns.some(column => column.name === 'source')
           ? "AND CASE WHEN json_valid(source) THEN json_type(source, '$.subagent') IS NULL ELSE 1 END"
           : '';
-        const rows = db.prepare(`SELECT id, cwd, title, first_user_message, created_at, updated_at FROM threads WHERE cwd = ? AND archived = 0 ${resumable} ORDER BY updated_at DESC LIMIT ${NATIVE_QUERY_LIMIT}`).all(cwd) as Array<Record<string, unknown>>;
+        const firstMessage = columns.some(column => column.name === 'first_user_message') ? 'first_user_message' : 'NULL AS first_user_message';
+        const rows = db.prepare(`SELECT id, cwd, title, ${firstMessage}, created_at, updated_at FROM threads WHERE ${sql} AND archived = 0 ${resumable} ORDER BY updated_at DESC LIMIT ${NATIVE_QUERY_LIMIT}`).all(...bindings) as Array<Record<string, unknown>>;
+        truncated ||= rows.length > SESSION_LIST_LIMIT;
         for (const row of rows) {
-          const id = typeof row.id === 'string' ? row.id : '';
-          if (!id || seen.has(id)) continue;
-          seen.add(id);
-          sessions.push({ id, agent: 'codex', cwd, title: title(row.title ?? row.first_user_message, 'Codex Session'), created_at: timestamp(row.created_at), updated_at: timestamp(row.updated_at) });
+          const parsed = developmentAgentSessionSummarySchema.safeParse({ id:row.id, agent: 'codex', cwd:row.cwd, title: title(row.title ?? row.first_user_message, 'Codex Session'), created_at: timestamp(row.created_at), updated_at: timestamp(row.updated_at) });
+          if (!parsed.success || seen.has(parsed.data.id)) continue;
+          seen.add(parsed.data.id);
+          sessions.push(parsed.data);
         }
       } catch {
         // A missing, locked, or older native database should not make the workspace unusable.
       } finally { db?.close(); }
-      if (sessions.length >= SESSION_LIST_LIMIT) break;
     }
     sessions.sort((left, right) => right.updated_at - left.updated_at);
-    return { action: 'sessions', path: cwd, sessions: sessions.slice(0, SESSION_LIST_LIMIT), truncated: sessions.length > SESSION_LIST_LIMIT };
+    return { sessions: sessions.slice(0, SESSION_LIST_LIMIT), truncated: truncated || sessions.length > SESSION_LIST_LIMIT };
   }
 
-  private async listOpenCode(cwd: string): Promise<Extract<DevelopmentResult, { action: 'sessions' }>> {
+  private async listOpenCode(scope: SessionScope): Promise<SessionList> {
     const file = join(this.opencodeDataDir, 'opencode.db');
     let db: Database.Database | undefined;
     try {
-      db = new Database(file, { readonly: true, fileMustExist: true });
-      const rows = db.prepare(`SELECT id, title, time_created, time_updated, directory FROM session WHERE directory = ? AND (time_archived IS NULL OR time_archived = 0) ORDER BY time_updated DESC LIMIT ${NATIVE_QUERY_LIMIT}`).all(cwd) as Array<Record<string, unknown>>;
+      db = new Database(file, { readonly: true, fileMustExist: true, timeout: 200 });
+      const {sql, bindings} = directoryFilter('directory', scope);
+      const rows = db.prepare(`SELECT id, title, time_created, time_updated, directory FROM session WHERE ${sql} AND (time_archived IS NULL OR time_archived = 0) ORDER BY time_updated DESC LIMIT ${NATIVE_QUERY_LIMIT}`).all(...bindings) as Array<Record<string, unknown>>;
       const sessions = rows.flatMap(row => {
-        const id = typeof row.id === 'string' ? row.id : '';
-        return id ? [{ id, agent: 'opencode' as const, cwd, title: title(row.title, 'OpenCode Session'), created_at: milliseconds(row.time_created), updated_at: milliseconds(row.time_updated) }] : [];
+        const parsed = developmentAgentSessionSummarySchema.safeParse({ id:row.id, agent: 'opencode', cwd:row.directory, title: title(row.title, 'OpenCode Session'), created_at: milliseconds(row.time_created), updated_at: milliseconds(row.time_updated) });
+        return parsed.success ? [parsed.data] : [];
       });
-      return { action: 'sessions', path: cwd, sessions: sessions.slice(0, SESSION_LIST_LIMIT), truncated: sessions.length > SESSION_LIST_LIMIT };
+      return {sessions: sessions.slice(0, SESSION_LIST_LIMIT), truncated: rows.length > SESSION_LIST_LIMIT};
     } catch {
-      return { action: 'sessions', path: cwd, sessions: [], truncated: false };
+      return {sessions: [], truncated: false};
     } finally { db?.close(); }
   }
 

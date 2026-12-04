@@ -38,7 +38,7 @@ export const developmentAgentSessionSummarySchema = z.object({
   updated_at: timestamp,
 }).strict();
 export type DevelopmentAgentSessionSummary = z.infer<typeof developmentAgentSessionSummarySchema>;
-export const developmentActiveSessionSchema = developmentAgentSessionSummarySchema.extend({ status: z.literal('running') }).strict();
+export const developmentActiveSessionSchema = developmentAgentSessionSummarySchema.extend({ status: z.literal('running'), engine_session_id: sessionId.optional() }).strict();
 export type DevelopmentActiveSession = z.infer<typeof developmentActiveSessionSchema>;
 
 const openCommandSchema = z.object({
@@ -54,7 +54,9 @@ export const developmentCommandSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('roots_state') }).strict(),
   z.object({ action: z.literal('list'), path: pathValue }).strict(),
   z.object({ action: z.literal('repository'), path: pathValue }).strict(),
+  z.object({ action: z.literal('agents'), path: pathValue }).strict(),
   z.object({ action: z.literal('sessions'), path: pathValue }).strict(),
+  z.object({ action: z.literal('session_catalog'), recent_paths: z.array(pathValue).max(8) }).strict(),
   z.object({ action: z.literal('history'), path: pathValue, agent: agentIdSchema, engine_session_id: sessionId }).strict(),
   z.object({ action: z.literal('active_sessions') }).strict(),
   z.object({ action: z.literal('preview'), path: pathValue }).strict(),
@@ -77,7 +79,9 @@ export const developmentResultSchema = z.discriminatedUnion('action', [
     current_branch: z.string().min(1).max(200).nullable().optional(),
   }).strict(),
   z.object({ action: z.literal('list'), path: pathValue, entries: z.array(z.object({ path: pathValue, name: z.string().min(1).max(255), kind: z.enum(['directory', 'file']) }).strict()).max(500), truncated: z.boolean() }).strict(),
+  z.object({ action: z.literal('agents'), path: pathValue, agents: z.array(agentIdSchema).max(2) }).strict(),
   z.object({ action: z.literal('sessions'), path: pathValue, sessions: z.array(developmentAgentSessionSummarySchema).max(100), truncated: z.boolean() }).strict(),
+  z.object({ action: z.literal('session_catalog'), sessions: z.array(developmentAgentSessionSummarySchema).max(100), truncated: z.boolean() }).strict(),
   z.object({ action: z.literal('history'), path: pathValue, agent: agentIdSchema, engine_session_id: sessionId, text: z.string().max(256 * 1024), truncated: z.boolean() }).strict(),
   z.object({ action: z.literal('active_sessions'), sessions: z.array(developmentActiveSessionSchema).max(100), truncated: z.boolean() }).strict(),
   z.object({ action: z.literal('preview'), path: pathValue, text: z.string().max(256 * 1024), truncated: z.boolean() }).strict(),

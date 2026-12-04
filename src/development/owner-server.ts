@@ -1,16 +1,15 @@
 import {createServer as createHttpServer, type IncomingMessage, type ServerResponse} from 'node:http';
-import {mkdir,readdir,rm} from 'node:fs/promises';
 import {validateDevelopmentRoots} from './root-policy.js';
-import {join} from 'node:path';
-import {agentIdSchema, type AgentId} from '../protocol/index.js';
+import type {AgentId} from '../protocol/index.js';
 import {OwnerAccess} from './owner-access.js';
 import {DevelopmentService} from './service.js';
 import {DevelopmentKeyUnavailable, DevelopmentTicketVerifier} from './development-ticket.js';
-import {resolveDevelopmentAgent} from './sessions.js';
+import {DevelopmentEnvironmentError,readDevelopmentEnvironment} from './local-environment.js';
 
 export interface OwnerServerOptions {
  stateDir:string; roots:string[];
  agentPaths?:Partial<Record<AgentId,string>>; maxSessions?:number;
+ shell?:string; environment?:NodeJS.ProcessEnv;
 }
 class HttpFailure extends Error {constructor(readonly status:number,message:string){super(message);}}
 const unauthorized=()=>new HttpFailure(401,'Unauthorized');
@@ -31,16 +30,15 @@ export async function startOwnerDevelopmentServer(options:OwnerServerOptions):Pr
   let service=services.get(generation);
   if(!service){const previousServices=[...services];service=transitions.catch(()=>{}).then(async()=>{
    if(access.binding()?.generation!==generation)throw unauthorized();
-   // A local rebind revokes the old process catalog and discards its Harness store.
-   // Finish termination before the new owner can launch a shell under this account.
-   for(const [previous,pending] of previousServices)if(previous!==generation){const prior=await pending.catch(()=>undefined);if(prior)await prior.stopAll();}
-   const generations=join(options.stateDir,'native-development','generations');
-   await mkdir(generations,{recursive:true,mode:0o700});
-   for(const previous of await readdir(generations))if(previous!==generation)await rm(join(generations,previous),{recursive:true,force:true});
-   const home=join(generations,generation);
-   const codexHome=join(home,'codex'),dataHome=join(home,'data'),opencodeDataDir=join(dataHome,'opencode');
-   await Promise.all([codexHome,opencodeDataDir].map(path=>mkdir(path,{recursive:true,mode:0o700})));
-   return new DevelopmentService({roots,agentPaths:options.agentPaths,maxSessions:options.maxSessions,leaseMs:null,codexHome,opencodeDataDir,harnessEnv:{CODEX_HOME:codexHome,XDG_DATA_HOME:dataHome,OPENCODE_DATA_DIR:opencodeDataDir,XDG_CONFIG_HOME:join(home,'config'),XDG_STATE_HOME:join(home,'state'),XDG_CACHE_HOME:join(home,'cache')}});
+   // Retire the previous binding's PTYs before opening sessions for the current owner.
+   for(const [previous,pending] of previousServices){
+    const prior=await pending.catch(()=>undefined);
+    await prior?.stopAll();
+    services.delete(previous);
+   }
+   if(access.binding()?.generation!==generation)throw unauthorized();
+   return new DevelopmentService({roots,agentPaths:options.agentPaths,maxSessions:options.maxSessions,leaseMs:null,
+    loadEnvironment:cwd=>readDevelopmentEnvironment(cwd,options)});
   });transitions=service;services.set(generation,service);}
   return service;
  };
@@ -63,14 +61,11 @@ export async function startOwnerDevelopmentServer(options:OwnerServerOptions):Pr
     }
     try {
      const claims = await ticketVerifier.verify(body.ticket, binding);
-     const agents = await Promise.all(agentIdSchema.options.map(async id => {
-      const detected = await resolveDevelopmentAgent(id, options.agentPaths ?? {}).then(() => true, () => false);
-      return {id, version: null, detected};
-     }));
+     await getService(binding.generation);
      if (closing) throw unauthorized();
      // The transaction rechecks the current binding and expiry after the asynchronous checks.
      const credential = access.redeemDevelopmentTicket(claims);
-     send(response, 200, {...credential, agents});
+     send(response, 200, credential);
     } catch (error) {
      if (error instanceof DevelopmentKeyUnavailable) throw new HttpFailure(503, error.message);
      throw unauthorized();
@@ -86,7 +81,7 @@ export async function startOwnerDevelopmentServer(options:OwnerServerOptions):Pr
    // Re-check after body reads and async setup: local revocation wins before dispatch.
    try{access.authenticate(match[1]);}catch{throw unauthorized();}
    let result;
-   try{result=await service.handle(body,()=>{try{access.authenticate(match[1]);}catch{throw unauthorized();}});}catch(error){if(error instanceof HttpFailure)throw error;throw new HttpFailure(400,'Native development command failed');}
+   try{result=await service.handle(body,()=>{try{access.authenticate(match[1]);}catch{throw unauthorized();}});}catch(error){if(error instanceof HttpFailure)throw error;if(error instanceof DevelopmentEnvironmentError)throw new HttpFailure(422,error.message);throw new HttpFailure(400,'Native development command failed');}
    // Do not release asynchronous directory/history/output results after revocation.
    try{access.authenticate(match[1]);}catch{throw unauthorized();}
    send(response,200,result);

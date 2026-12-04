@@ -55,7 +55,8 @@ test('relays encrypted owner operations and resumes the same running PTY after t
   access.close();
   const program = join(root,'agent');
   await writeFile(program, '#!/bin/sh\nprintf "prepared\\n"\nwhile IFS= read -r line; do printf "received %s\\n" "$line"; done\n', {mode:0o700});
-  const native = await startOwnerDevelopmentServer({stateDir:root,roots:[root],agentPaths:{codex:program,opencode:'/missing'}});
+  const native = await startOwnerDevelopmentServer({stateDir:root,roots:[root],agentPaths:{codex:program,opencode:'/missing'},
+    shell:'/bin/bash',environment:{HOME:root,PATH:'/usr/bin:/bin'}});
   const authenticated: { socket: WebSocket; public_key: string; signature: string; nonce: string; device_id: string; binding_id: string }[] = [];
   const received = new Map<string,Reply>();
   ws.on('connection', socket => {
@@ -93,6 +94,8 @@ test('relays encrypted owner operations and resumes the same running PTY after t
     expect(exchange.status).toBe(200);
     const bearer = `Bearer ${exchange.body.credential}`;
     expect(JSON.stringify(authReply)).not.toContain(exchange.body.credential);
+    const catalog = await browser('commands',{action:'session_catalog',recent_paths:[]},bearer);
+    expect(await catalog.open(await send(authenticated[0],catalog))).toMatchObject({status:200,body:{sessions:[],truncated:false}});
     const open = await browser('commands',{action:'open',agent:'codex',session_id:'native-demo',mode:'new',cwd:root,cols:80,rows:24},bearer);
     expect(await open.open(await send(authenticated[0],open))).toMatchObject({status:200,body:{session:{status:'running'}}});
     const input = await browser('commands',{action:'input',session_id:'native-demo',data:'hello relay\n'},bearer);

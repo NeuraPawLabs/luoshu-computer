@@ -164,18 +164,18 @@ test.each([['codex','new'],['codex','resume'],['opencode','new']] as const)('dev
  }finally{await service.stopAll();await rm(root,{recursive:true,force:true});}
 });
 
-test('owner-managed sessions have no Engine lease and use generation-local Harness environment',async()=>{
+test('owner-managed sessions have no Engine lease and keep the supplied local profile',async()=>{
  const data=await fixture();
  await writeFile(data.executable,'#!/usr/bin/env node\nprocess.stdout.write("HOME:"+process.env.CODEX_HOME+"\\n");process.stdin.resume();\n',{mode:0o700});
  vi.useFakeTimers();
- const sessions=new DevelopmentSessions({agentPaths:{codex:data.executable},leaseMs:null,harnessEnv:{CODEX_HOME:'/private/generation/codex'}});
+ const sessions=new DevelopmentSessions({agentPaths:{codex:data.executable},leaseMs:null});
  try{
-  await sessions.open({action:'open',session_id:'direct',agent:'codex',cwd:data.root,mode:'new',cols:80,rows:24});
+  await sessions.open({action:'open',session_id:'direct',agent:'codex',cwd:data.root,mode:'new',cols:80,rows:24},undefined,{...process.env,CODEX_HOME:'/home/owner/.codex'});
   await vi.advanceTimersByTimeAsync(120001);
   expect(sessions.read('direct',0).session.status).toBe('running');
   vi.useRealTimers();
-  await expect.poll(()=>sessions.read('direct',0).chunks.map(c=>c.data).join('')).toContain('HOME:/private/generation/codex');
-  expect(sessions.read('direct',0).chunks.map(c=>c.data).join('')).toContain('HOME:/private/generation/codex');
+  await expect.poll(()=>sessions.read('direct',0).chunks.map(c=>c.data).join('')).toContain('HOME:/home/owner/.codex');
+  expect(sessions.read('direct',0).chunks.map(c=>c.data).join('')).toContain('HOME:/home/owner/.codex');
  }finally{vi.useRealTimers();await sessions.shutdown();}
 });
 

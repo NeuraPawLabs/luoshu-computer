@@ -14,7 +14,8 @@ export function renderSystemdUnit(paths: ComputerPaths): string {
   const description = development ? 'Luoshu Computer owner development relay' : 'Luoshu Computer';
   const command = development ? 'development-daemon' : 'daemon';
   const executable = development ? `"${paths.executable.replaceAll('\\','\\\\').replaceAll('"','\\"').replaceAll('%','%%')}"` : paths.executable;
-  return `[Unit]\nDescription=${description}\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nExecStart=${executable} ${command}\nEnvironment=PATH=%h/.local/bin:%h/.bun/bin:%h/n/bin:%h/.opencode/bin:/usr/local/bin:/usr/bin:/bin\nRestart=always\nRestartSec=5\nKillMode=control-group\nTimeoutStopSec=10s\n\n[Install]\nWantedBy=default.target\n`;
+  const taskPath = development ? '' : 'Environment=PATH=%h/.local/bin:%h/.bun/bin:%h/n/bin:%h/.opencode/bin:/usr/local/bin:/usr/bin:/bin\n';
+  return `[Unit]\nDescription=${description}\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nExecStart=${executable} ${command}\n${taskPath}Restart=always\nRestartSec=5\nKillMode=control-group\nTimeoutStopSec=10s\n\n[Install]\nWantedBy=default.target\n`;
 }
 
 export async function installUserService(paths: ComputerPaths, run: (command: string, args: string[]) => Promise<void> | void = async (command, args) => {

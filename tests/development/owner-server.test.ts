@@ -1,17 +1,19 @@
 import {expect,test} from 'vitest';
 import {randomUUID} from 'node:crypto';
-import {mkdtemp,writeFile,rm} from 'node:fs/promises';
+import {mkdir,mkdtemp,writeFile,rm,symlink} from 'node:fs/promises';
+import Database from 'better-sqlite3';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {OwnerAccess} from '../../src/development/owner-access.js';
 import {startOwnerDevelopmentServer} from '../../src/development/owner-server.js';
+import type {OwnerServerOptions} from '../../src/development/owner-server.js';
 
 const owner={issuer:'https://accounts.example.test',subject:'owner-id'};
 const origin=owner.issuer;
-async function fixture(){
+async function fixture(options?:(root:string)=>Promise<Partial<OwnerServerOptions>>){
  const root=await mkdtemp(join(tmpdir(),'native-server-'));const access=new OwnerAccess(root);
  const agent=join(root,'agent');await writeFile(agent,'#!/usr/bin/env node\nprocess.stdin.setEncoding("utf8");process.stdin.on("data",d=>process.stdout.write("echo:"+d));\n',{mode:0o700});
- const server=await startOwnerDevelopmentServer({stateDir:root,roots:[root],agentPaths:{codex:agent}});
+ const server=await startOwnerDevelopmentServer({stateDir:root,roots:[root],agentPaths:{codex:agent},...await options?.(root)});
  const request=(path:string,body:unknown,credential?:string,requestOrigin=origin)=>fetch(server.url+path,{method:'POST',headers:{'Content-Type':'application/json',Origin:requestOrigin,...(credential?{Authorization:`Bearer ${credential}`}:{})},body:JSON.stringify(body)});
  const device=randomUUID();
  const authorize=(subject=owner.subject)=>{
@@ -22,9 +24,76 @@ async function fixture(){
  return {root,access,server,request,authorize,close:async()=>{await server.close();access.close();await rm(root,{recursive:true,force:true});}};
 }
 
+test('the owner workbench uses the same Shell environment, Agent profiles and history as the local project',async()=>{
+ const f=await fixture(async home=>{
+  const cwd=join(home,'project');
+  const second=join(home,'other-project');
+  const custom=join(home,'custom-project');
+  const bin=join(home,'tools');
+  const projectBin=join(cwd,'bin');
+  const codexHome=join(home,'codex-profile');
+  const customCodexHome=join(custom,'local-profile');
+  const openCodeHome=join(home,'custom-data','opencode');
+  await Promise.all([projectBin,second,bin,codexHome,openCodeHome,customCodexHome].map(path=>mkdir(path,{recursive:true})));
+  const linked=join(home,'linked-project');
+  await symlink(tmpdir(),linked);
+  const rollout=join(codexHome,'history.jsonl');
+  await writeFile(rollout,JSON.stringify({type:'response_item',payload:{type:'message',role:'user',content:[{type:'input_text',text:'original local conversation'}]}})+'\n');
+  const codex=new Database(join(codexHome,'state_99.sqlite'));
+  try {
+   codex.exec('CREATE TABLE threads (id TEXT, cwd TEXT, title TEXT, rollout_path TEXT, created_at INTEGER, updated_at INTEGER, archived INTEGER, source TEXT, first_user_message TEXT)');
+   codex.prepare('INSERT INTO threads VALUES (?,?,?,?,1,2,0,?,NULL)').run('local-codex',cwd,'Local Codex',rollout,'cli');
+  } finally {codex.close();}
+  const customCodex=new Database(join(customCodexHome,'state_99.sqlite'));
+  try {
+   customCodex.exec('CREATE TABLE threads (id TEXT, cwd TEXT, title TEXT, created_at INTEGER, updated_at INTEGER, archived INTEGER)');
+   customCodex.prepare('INSERT INTO threads VALUES (?,?,?,1,6,0)').run('custom-codex',custom,'Project profile');
+  } finally {customCodex.close();}
+  const opencode=new Database(join(openCodeHome,'opencode.db'));
+  try {
+   opencode.exec('CREATE TABLE session (id TEXT, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER, time_archived INTEGER)');
+   opencode.prepare('INSERT INTO session VALUES (?,?,?,1,2,NULL)').run('local-opencode',cwd,'Local OpenCode');
+   opencode.prepare('INSERT INTO session VALUES (?,?,?,1,5,NULL)').run('second-opencode',second,'Other project');
+   opencode.prepare('INSERT INTO session VALUES (?,?,?,1,8,NULL)').run('outside-opencode',tmpdir(),'Outside allowed directory');
+   opencode.prepare('INSERT INTO session VALUES (?,?,?,1,9,NULL)').run('linked-opencode',linked,'Disallowed symbolic link');
+  } finally {opencode.close();}
+  await writeFile(join(home,'.bashrc'),`echo 'interactive banner'\nexport PATH="${bin}:$PATH"\nexport CODEX_HOME="${codexHome}"\nexport XDG_DATA_HOME="${join(home,'custom-data')}"\nexport XDG_CONFIG_HOME="${join(home,'custom-config')}"\nexport GIT_SSH_COMMAND='ssh -F local-config'\n`);
+  const agent=`#!/bin/sh\nprintf '%s|%s|%s|%s|%s|%s|%s\\n' "$PWD" "$CODEX_HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$GIT_SSH_COMMAND" "$PROJECT_ENV" "$*"\n`;
+  await Promise.all([
+   ...['codex','opencode'].map(name=>writeFile(join(projectBin,name),agent,{mode:0o700})),
+   writeFile(join(bin,'mise'),`#!/bin/sh\n[ "$1" = exec ] && [ "$2" = -- ] || exit 1\nshift 2\nif [ "$PWD" = '${cwd}' ]; then export PATH="./bin:$PATH" MISE_TEST=loaded; fi\nexec "$@"\n`,{mode:0o700}),
+   writeFile(join(bin,'direnv'),`#!/bin/sh\n[ "$1" = exec ] && [ "$2" = "$PWD" ] || exit 1\nshift 2\nif [ "$MISE_TEST" = loaded ]; then export PROJECT_ENV=loaded; fi\nif [ "$PWD" = '${custom}' ]; then export CODEX_HOME='${customCodexHome}'; fi\nexec "$@"\n`,{mode:0o700}),
+  ]);
+  return {agentPaths:{},shell:'/bin/bash',environment:{HOME:home,PATH:'/usr/bin:/bin',TERM:'xterm-256color'}};
+ });
+ try {
+  const {credential}=f.authorize(),cwd=join(f.root,'project');
+  const call=async(body:unknown)=>{
+   const response=await f.request('/native/v1/commands',body,credential);
+   const result=await response.json();
+   expect(response.status,JSON.stringify(result)).toBe(200);
+   return result;
+  };
+  const listed=await call({action:'sessions',path:cwd});
+  expect(listed.sessions.map((item:{id:string})=>item.id)).toEqual(['local-codex','local-opencode']);
+  const catalog=await call({action:'session_catalog',recent_paths:[]});
+  expect(catalog.sessions.map((item:{id:string})=>item.id)).toEqual(['local-codex','second-opencode','local-opencode']);
+  const withProject=await call({action:'session_catalog',recent_paths:[join(f.root,'custom-project'),join(f.root,'linked-project'),tmpdir()]});
+  expect(withProject.sessions.map((item:{id:string})=>item.id)).toEqual(['custom-codex','local-codex','second-opencode','local-opencode']);
+  expect((await call({action:'history',path:cwd,agent:'codex',engine_session_id:'local-codex'})).text).toContain('original local conversation');
+  expect(await call({action:'agents',path:f.root})).toMatchObject({agents:[]});
+  expect(await call({action:'agents',path:cwd})).toMatchObject({agents:['codex','opencode']});
+  for(const [agent,mode,args] of [['codex','resume','resume local-codex'],['opencode','new','']] as const){
+   await call({action:'open',session_id:agent,agent,cwd,mode,cols:80,rows:24,...(mode==='resume'?{engine_session_id:'local-codex'}:{})});
+   await expect.poll(async()=>JSON.stringify(await call({action:'read',session_id:agent,after:0}))).toContain(
+    [cwd,join(f.root,'codex-profile'),join(f.root,'custom-config'),join(f.root,'custom-data'),'ssh -F local-config','loaded',args].join('|'));
+  }
+ }finally{await f.close();}
+});
+
 test('all native reads and writes require the dedicated owner credential and the bound relay origin',async()=>{
  const f=await fixture();try{
-  for(const body of [{action:'roots'},{action:'list',path:f.root},{action:'active_sessions'},{action:'read',session_id:'leaked',after:0},{action:'input',session_id:'leaked',data:'secret'},{action:'stop',session_id:'leaked'}]){
+  for(const body of [{action:'roots'},{action:'list',path:f.root},{action:'session_catalog',recent_paths:[]},{action:'active_sessions'},{action:'read',session_id:'leaked',after:0},{action:'input',session_id:'leaked',data:'secret'},{action:'stop',session_id:'leaked'}]){
    const denied=await f.request('/native/v1/commands',body,'engine-token');expect(denied.status).toBe(401);expect(await denied.json()).toEqual({error:'Unauthorized'});
   }
   const paired=f.authorize();const result=await f.request('/native/v1/commands',{action:'roots'},paired.credential);

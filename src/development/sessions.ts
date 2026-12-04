@@ -4,7 +4,8 @@ import * as pty from 'node-pty';
 import type {DevelopmentRootPolicy} from './root-policy.js';
 import { access } from 'node:fs/promises';
 import { constants } from 'node:fs';
-import { delimiter } from 'node:path';
+import {resolve} from 'node:path';
+import {DevelopmentEnvironmentError,findLocalExecutable} from './local-environment.js';
 import { agentIdSchema, type AgentId, type CodexSandboxMode, type DevelopmentResult, type DevelopmentSession } from '../protocol/index.js';
 
 export interface DevelopmentOutput {session_id:string;sequence:number;data:string;session:DevelopmentSession}
@@ -15,7 +16,7 @@ const SESSION_LIST_LIMIT = 100;
 type OpenCommand = Extract<import('../protocol/index.js').DevelopmentCommand, { action: 'open' }>;
 
 interface SessionRecord { spec: OpenCommand; session: DevelopmentSession; child: pty.IPty; output:PtyOutputBuffer; pendingOutput:string; flushTimer?:ReturnType<typeof setTimeout>; timer?:ReturnType<typeof setTimeout>; termination?:Promise<void>; exited:Promise<void>; createdAt: number; updatedAt: number; release: () => void }
-export interface DevelopmentSessionOptions { codexPermissions?:CodexPermissions; roots?: string[]; rootPolicy?: DevelopmentRootPolicy; agentPaths?: Partial<Record<AgentId, string>>; maxSessions?: number; gitSshCommand?: string; leaseMs?: number | null; harnessEnv?: Record<string,string>; activeCount?: () => number; onOutput?: (event: DevelopmentOutput) => void; }
+export interface DevelopmentSessionOptions { codexPermissions?:CodexPermissions; roots?: string[]; rootPolicy?: DevelopmentRootPolicy; agentPaths?: Partial<Record<AgentId, string>>; maxSessions?: number; gitSshCommand?: string; leaseMs?: number | null; activeCount?: () => number; onOutput?: (event: DevelopmentOutput) => void; }
 
 export class DevelopmentSessions {
   private readonly codexPermissions?:CodexPermissions;
@@ -28,29 +29,28 @@ export class DevelopmentSessions {
   private maxSessions: number;
   private sandboxMode?:CodexSandboxMode;
   private readonly leaseMs: number | null;
-  private readonly harnessEnv: Record<string,string>;
   private activeCount: () => number;
   private onOutput?: (event: DevelopmentOutput) => void;
-  constructor(options: DevelopmentSessionOptions = {}) { this.codexPermissions=options.codexPermissions; this.rootPolicy=options.rootPolicy; this.gitSshCommand=options.gitSshCommand; this.paths = {...options.agentPaths}; this.maxSessions = options.maxSessions ?? 16; this.leaseMs = options.leaseMs === null ? null : options.leaseMs ?? LEASE_MS; this.harnessEnv = {...options.harnessEnv}; this.activeCount = options.activeCount ?? (() => 0); this.onOutput = options.onOutput; }
+  constructor(options: DevelopmentSessionOptions = {}) { this.codexPermissions=options.codexPermissions; this.rootPolicy=options.rootPolicy; this.gitSshCommand=options.gitSshCommand; this.paths = {...options.agentPaths}; this.maxSessions = options.maxSessions ?? 16; this.leaseMs = options.leaseMs === null ? null : options.leaseMs ?? LEASE_MS; this.activeCount = options.activeCount ?? (() => 0); this.onOutput = options.onOutput; }
   setOutputSink(sink: (event: DevelopmentOutput) => void): void { this.onOutput = sink; }
   setExternalOccupancy(count:()=>number):void { this.activeCount=count; }
   updateConfig(agentPaths: Partial<Record<AgentId,string>>, maxSessions: number, sandboxMode?:CodexSandboxMode): void { this.paths = {...agentPaths}; this.maxSessions = maxSessions; this.sandboxMode=sandboxMode; }
 
-  open(command:OpenCommand, authorize:()=>void=()=>{}):Promise<Extract<DevelopmentResult,{action:'open'}>> {
+  open(command:OpenCommand, authorize:()=>void=()=>{}, environment:NodeJS.ProcessEnv=process.env):Promise<Extract<DevelopmentResult,{action:'open'}>> {
     const pending=this.opening.get(command.session_id);
     if(pending)return JSON.stringify(pending.spec)===JSON.stringify(command)?pending.promise:Promise.reject(Error('Session ID is already opening with a different specification'));
     if(this.closing)return Promise.reject(Error('Development service is shutting down'));
-    const promise=this.openProcess(command,authorize);this.opening.set(command.session_id,{spec:command,promise});
+    const promise=this.openProcess(command,authorize,environment);this.opening.set(command.session_id,{spec:command,promise});
     void promise.finally(()=>{if(this.opening.get(command.session_id)?.promise===promise)this.opening.delete(command.session_id);}).catch(()=>{});
     return promise;
   }
-  private async openProcess(command: OpenCommand, authorize:()=>void): Promise<Extract<DevelopmentResult, { action: 'open' }>> {
+  private async openProcess(command: OpenCommand, authorize:()=>void, environment:NodeJS.ProcessEnv): Promise<Extract<DevelopmentResult, { action: 'open' }>> {
     const existing = this.records.get(command.session_id);
     if (existing) { if (JSON.stringify(existing.spec) !== JSON.stringify(command)) throw new Error('Session ID is already open with a different specification'); return { action: 'open', session: existing.session }; }
     if (this.occupied() >= this.maxSessions || this.activeCount() + this.occupied() >= this.maxSessions) throw new Error('Development session capacity is full');
     agentIdSchema.parse(command.agent);
     const paths={...this.paths},sandboxMode=this.sandboxMode;
-    const executable = await resolveDevelopmentAgent(command.agent, paths);
+    const executable = await resolveDevelopmentAgent(command.agent, paths, command.cwd, environment);
     if (command.mode === 'resume' && !command.engine_session_id) throw new Error('A native Agent session is required to resume');
     const args = command.mode === 'resume' ? command.agent === 'codex' ? ['resume', command.engine_session_id!] : ['--session', command.engine_session_id!] : [];
     if(command.agent==='codex'&&(this.codexPermissions||sandboxMode)){const mode=sandboxMode??await this.codexPermissions!.mode();args.push('--sandbox',mode);if(mode==='danger-full-access')args.push('-c','approval_policy="never"');}
@@ -59,7 +59,7 @@ export class DevelopmentSessions {
     authorize();
     const release = this.rootPolicy?.acquire(`session:${command.session_id}`, 'session', [command.cwd], async () => { await this.stop(command.session_id, 'directory-access-removed'); }) ?? (() => {});
     let child: pty.IPty;
-    try { child = pty.spawn(executable, args, { name: 'xterm-256color', cols: command.cols, rows: command.rows, cwd: command.cwd, env: { ...process.env, LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8', TERM: 'xterm-256color', ...gitEnv, ...this.harnessEnv } as Record<string, string> }); } catch (error) { release(); throw error; }
+    try { child = pty.spawn(executable, args, { name: 'xterm-256color', cols: command.cols, rows: command.rows, cwd: command.cwd, env: { ...environment, LANG: environment.LANG || 'C.UTF-8', TERM: 'xterm-256color', ...gitEnv } as Record<string, string> }); } catch (error) { release(); throw error; }
     const session: DevelopmentSession = { id: command.session_id, agent: command.agent, cwd: command.cwd, mode: command.mode, status: 'running', ...(command.engine_session_id ? { engine_session_id: command.engine_session_id } : {}) };
     const now = Date.now();
     let exited!:()=>void;
@@ -93,6 +93,7 @@ export class DevelopmentSessions {
         created_at: record.createdAt,
         updated_at: record.updatedAt,
         status: 'running' as const,
+        ...(record.session.engine_session_id ? {engine_session_id:record.session.engine_session_id} : {}),
       })),
       truncated: matching.length > SESSION_LIST_LIMIT,
     };
@@ -126,14 +127,12 @@ export class DevelopmentSessions {
   private async terminate(pid: number): Promise<void> { try { process.kill(-pid, 'SIGTERM'); } catch { try { process.kill(pid, 'SIGTERM'); } catch { return; } } await new Promise(resolve => setTimeout(resolve, STOP_GRACE_MS)); try { process.kill(-pid, 'SIGKILL'); } catch { try { process.kill(pid, 'SIGKILL'); } catch { /* exited */ } } }
 }
 
-export async function resolveDevelopmentAgent(agent: AgentId, paths: Partial<Record<AgentId, string>>): Promise<string> {
-  const configured = paths[agent];
-  const candidates = configured ? [configured] : (process.env.PATH?.split(delimiter) ?? []).map(directory => `${directory}/${agent}`);
-  for (const path of candidates) {
-    try {
-      await access(path, constants.X_OK);
-      return path;
-    } catch { /* Continue when the executable is absent or inaccessible. */ }
+export async function resolveDevelopmentAgent(agent: AgentId, paths: Partial<Record<AgentId, string>>, cwd:string, environment:NodeJS.ProcessEnv):Promise<string> {
+  const configured=paths[agent];
+  const executable=configured?resolve(cwd,configured):await findLocalExecutable(agent,cwd,environment);
+  if(executable){
+    try {await access(executable,constants.X_OK);return executable;}
+    catch { /* The configured path may be unavailable. */ }
   }
-  throw new Error(`${agent} executable is not available`);
+  throw new DevelopmentEnvironmentError(`${agent} executable is not available in this project's Shell environment.`);
 }

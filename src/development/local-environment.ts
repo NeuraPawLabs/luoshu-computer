@@ -1,0 +1,55 @@
+import {execFile} from 'node:child_process';
+import {access,stat} from 'node:fs/promises';
+import {constants} from 'node:fs';
+import {userInfo} from 'node:os';
+import {basename,delimiter,resolve} from 'node:path';
+import {promisify} from 'node:util';
+
+const exec=promisify(execFile);
+const envProgram='/usr/bin/env';
+const marker='\0luoshu-environment\0';
+
+export class DevelopmentEnvironmentError extends Error {}
+
+export async function findLocalExecutable(name:string,cwd:string,environment:NodeJS.ProcessEnv):Promise<string|undefined> {
+  if(environment.PATH===undefined)return undefined;
+  for(const directory of environment.PATH.split(delimiter)){
+    const candidate=resolve(cwd,directory,name);
+    try {
+      await access(candidate,constants.X_OK);
+      if((await stat(candidate)).isFile())return candidate;
+    } catch { /* The next PATH entry may contain the executable. */ }
+  }
+}
+
+function parseEnvironment(output:string):NodeJS.ProcessEnv {
+  return Object.fromEntries(output.split('\0').flatMap(entry=>{
+    const split=entry.indexOf('=');
+    return split>0?[[entry.slice(0,split),entry.slice(split+1)]]:[];
+  }));
+}
+
+/** Resolve the owner's exported Shell environment inside the actual project. */
+export async function readDevelopmentEnvironment(cwd:string,options:{shell?:string;environment?:NodeJS.ProcessEnv}={}):Promise<NodeJS.ProcessEnv> {
+  const account=userInfo(),shell=options.shell??account.shell;
+  const base={HOME:account.homedir,TERM:'xterm-256color',...options.environment??process.env,SHELL:shell??undefined,PWD:cwd};
+  const capture=async(executable:string,args:string[],env:NodeJS.ProcessEnv,label:string)=>{
+    try {return (await exec(executable,args,{cwd,env,timeout:3_500,maxBuffer:1024*1024,killSignal:'SIGKILL'})).stdout;}
+    catch {throw new DevelopmentEnvironmentError(`无法加载${label}。请在设备上检查该目录的环境配置。`);}
+  };
+  if(!shell)throw new DevelopmentEnvironmentError('设备账号没有配置 Shell。');
+  // Bash reads the user's bashrc in an interactive terminal. zsh and fish also
+  // load their login configuration. Ignore banners printed by shell startup.
+  const flags=basename(shell)==='bash'?'-ic':'-lic';
+  const output=await capture(shell,[flags,`/usr/bin/printf '\\0luoshu-environment\\0'; exec ${envProgram} -0`],base,'本机 Shell 环境');
+  const start=output.lastIndexOf(marker);
+  if(start<0)throw new DevelopmentEnvironmentError('本机 Shell 初始化提前退出，无法读取开发环境。');
+  let environment=parseEnvironment(output.slice(start+marker.length));
+  for(const tool of ['mise','direnv']){
+    const executable=await findLocalExecutable(tool,cwd,environment);
+    if(!executable)continue;
+    const args=tool==='mise'?['exec','--',envProgram,'-0']:['exec',cwd,envProgram,'-0'];
+    environment=parseEnvironment(await capture(executable,args,environment,`${tool} 项目环境`));
+  }
+  return {...environment,PWD:cwd};
+}
