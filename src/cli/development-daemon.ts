@@ -1,23 +1,25 @@
 import {createPrivateKey} from 'node:crypto';
 import {execFile} from 'node:child_process';
-import {basename} from 'node:path';
+import {basename,join} from 'node:path';
+import {existsSync} from 'node:fs';
 import {promisify} from 'node:util';
+import Database from 'better-sqlite3';
 import {agentEnvironmentPath, loadIdentity, resolveAgentPaths} from '../runtime/environment.js';
 import {startOwnerDevelopmentServer} from '../development/owner-server.js';
 import {OwnerAccess} from '../development/owner-access.js';
 import {startDevelopmentRelay} from '../development/development-relay.js';
 import {loadDevelopmentConfig, type DevelopmentConfig} from './development-config.js';
 import type {ComputerPaths} from './paths.js';
-import {lockAccountExecution} from '../runtime/account-execution-lock.js';
 import {applyComputerUpdate, confirmComputerUpdate} from './update.js';
 import {fetchComputerRelease} from './releases.js';
 import {COMPUTER_VERSION} from './version.js';
+import {computerDoctor,computerStatus} from './diagnostics.js';
+import {computerUpdateBlockers} from './update-activity.js';
 
 const exec = promisify(execFile);
 const systemctl = async (args:string[]) => (await exec('systemctl',['--user',...args])).stdout;
 
-export async function runDevelopmentDaemon(options:{paths:ComputerPaths;signal?:AbortSignal;lockAccount?:()=>Promise<()=>Promise<void>>}):Promise<void> {
-  const release = await (options.lockAccount ?? (() => lockAccountExecution('native')))();
+export async function runDevelopmentDaemon(options:{paths:ComputerPaths;signal?:AbortSignal}):Promise<void> {
   const stop = new AbortController();
   const halt = () => stop.abort();
   process.once('SIGINT',halt);
@@ -50,39 +52,45 @@ export async function runDevelopmentDaemon(options:{paths:ComputerPaths;signal?:
     process.off('SIGINT',halt);
     process.off('SIGTERM',halt);
     relay?.close();
-    try { await native?.close(); } finally { await release(); }
+    await native?.close();
   }
 }
 
 type LifecycleCommand = {command:'start'|'stop'|'restart'|'status'|'doctor'} | {command:'update';dev?:boolean};
 
 export async function runDevelopmentLifecycle(command:LifecycleCommand, paths:ComputerPaths, config:DevelopmentConfig,
-  control:(args:string[])=>Promise<string> = systemctl):Promise<number> {
+  control:(args:string[])=>Promise<string> = systemctl, tasks?:ComputerPaths):Promise<number> {
   const unit = basename(paths.service);
+  const taskUnit = tasks && basename(tasks.service);
   const {command:action} = command;
   if (action === 'start' || action === 'stop' || action === 'restart') {
-    await control([action,unit]);
+    await control(taskUnit?[action,unit,taskUnit]:[action,unit]);
     return 0;
   }
-  const serviceRunning = async () => (await control(['is-active',unit]).catch(() => '')).trim() === 'active';
+  const serviceRunning = async (name:string) => (await control(['is-active',name]).catch(() => '')).trim() === 'active';
   if (action === 'update') {
     // The executable is shared, but native sessions have no task journal. Ask
     // operators to stop their dedicated service before swapping releases.
-    if (await serviceRunning()) {
+    if (await serviceRunning(unit)) {
       console.log(JSON.stringify({status:'deferred',reason:'development_service_running'}));
       return 0;
     }
-    const release = await lockAccountExecution('native');
-    try {
-      const {manifest,download}=await fetchComputerRelease({...config,url:config.issuer,worker_id:config.device_id,capacity:1});
-      console.log(JSON.stringify(await applyComputerUpdate({paths,manifest,download,dev:command.dev,activeAttemptIds:()=>[]})));
-    } finally { await release(); }
+    const {manifest,download}=await fetchComputerRelease({...config,url:config.issuer,worker_id:config.device_id,capacity:1});
+    const journal=tasks&&join(tasks.state,'worker.db');
+    const activeAttemptIds=()=>{
+      if(!journal||!existsSync(journal))return [];
+      const db=new Database(journal,{readonly:true,fileMustExist:true});
+      try{return computerUpdateBlockers(db);}finally{db.close();}
+    };
+    console.log(JSON.stringify(await applyComputerUpdate({paths,manifest,download,dev:command.dev,activeAttemptIds})));
     return 0;
   }
-  const [active, agents] = await Promise.all([serviceRunning(),resolveAgentPaths()]);
+  const [active, agents] = await Promise.all([serviceRunning(unit),resolveAgentPaths()]);
   if (action === 'status') {
-    console.log(JSON.stringify({mode:'development',version:COMPUTER_VERSION,service:unit,server:config.issuer,
-      worker_id:config.device_id,roots:config.roots,service_status:active?'active':'inactive',agents}));
+    const development={mode:'development',version:COMPUTER_VERSION,service:unit,server:config.issuer,
+      worker_id:config.device_id,roots:config.roots,service_status:active?'active':'inactive',agents};
+    const summary=tasks&&taskUnit?{development,tasks:{...await computerStatus({paths:tasks}),service_status:await serviceRunning(taskUnit)?'active':'inactive'}}:development;
+    console.log(JSON.stringify(summary));
     return 0;
   }
   const engineReachable = await fetch(`${config.issuer}/api/device-development/key`,{redirect:'error',signal:AbortSignal.timeout(3_000)})
@@ -92,6 +100,7 @@ export async function runDevelopmentLifecycle(command:LifecycleCommand, paths:Co
     {id:'engine',status:engineReachable?'ok':'error',message:engineReachable?'洛书开发入口可访问':'无法访问洛书开发入口'},
     {id:'agents',status:Object.keys(agents).length?'ok':'warn',message:Object.keys(agents).length?'至少检测到一个 Agent':'尚未检测到 Codex 或 OpenCode'},
   ];
-  console.log(JSON.stringify(checks));
-  return checks.some(check => check.status === 'error') ? 1 : 0;
+  const taskChecks=tasks&&taskUnit?await computerDoctor({paths:tasks,serviceState:await serviceRunning(taskUnit)?'running':'missing',probe:async()=>Object.keys(agents).length?'detected':undefined}):undefined;
+  console.log(JSON.stringify(taskChecks?{development:checks,tasks:taskChecks}:checks));
+  return [...checks,...(taskChecks??[])].some(check => check.status === 'error') ? 1 : 0;
 }

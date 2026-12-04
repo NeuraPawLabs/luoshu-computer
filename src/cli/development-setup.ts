@@ -6,14 +6,14 @@ import {createIdentity} from '../runtime/environment.js';
 import {nativeDevelopmentOriginSchema} from '../protocol/native-development.js';
 import {OwnerAccess} from '../development/owner-access.js';
 import {validateDevelopmentRoots} from '../development/root-policy.js';
-import {lockAccountExecution} from '../runtime/account-execution-lock.js';
+import {lockWorkerConfig} from '../runtime/config-lock.js';
 import {findDevelopmentConfig, saveDevelopmentConfig, type DevelopmentConfig} from './development-config.js';
 import {installUserService} from './service.js';
 import {computerReleaseSetup} from './setup.js';
 
 export interface DevelopmentSetupOptions {
   paths:ComputerPaths; home?:string; server:string; code:string; name:string; developmentRoots?:string[];
-  releaseUrl?:string; releaseKey?:string; lockAccount?:()=>Promise<()=>Promise<void>>;
+  releaseUrl?:string; releaseKey?:string;
   run?:(program:string,args:string[])=>Promise<void>|void;
 }
 
@@ -28,11 +28,6 @@ function enrollmentOrigin(server:string):string {
 async function enroll(options:DevelopmentSetupOptions, issuer:string, name:string, roots:string[]):Promise<DevelopmentConfig> {
   const releaseSource = await computerReleaseSetup(options);
   const {state} = options.paths;
-  await mkdir(state,{recursive:true,mode:0o700});
-  const stateInfo = await lstat(state);
-  if (!stateInfo.isDirectory() || stateInfo.uid !== process.getuid?.() || (stateInfo.mode & 0o077)) {
-    throw Error('Unsafe native development state directory');
-  }
   const access = new OwnerAccess(state);
   try {
     if (access.binding()?.issuer && access.binding()?.issuer !== issuer) throw Error('Development already bound to another server');
@@ -62,7 +57,13 @@ export async function setupDevelopmentComputer(options:DevelopmentSetupOptions):
   if (!name || name.length > 100) throw Error('Device name must contain 1 to 100 characters');
   const roots=validateDevelopmentRoots(options.developmentRoots ?? [options.home ?? userInfo().homedir]);
   if (!roots.length) throw Error('Select at least one development directory');
-  const release = await (options.lockAccount ?? (() => lockAccountExecution('native')))();
+  const {state} = options.paths;
+  await mkdir(state,{recursive:true,mode:0o700});
+  const stateInfo = await lstat(state);
+  if (!stateInfo.isDirectory() || stateInfo.uid !== process.getuid?.() || (stateInfo.mode & 0o077)) {
+    throw Error('Unsafe native development state directory');
+  }
+  const release = await lockWorkerConfig(state);
   let config:DevelopmentConfig;
   try {
     const previous = await findDevelopmentConfig(options.paths);

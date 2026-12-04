@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import {lockAccountExecution} from './account-execution-lock.js';
 import {CodexPermissions} from './codex-permissions.js';
 import { WorkerClient } from './client.js';
 import { loadWorkerConfig, buildEnvironmentReport, updateWorkerConfig } from './environment.js';
@@ -27,18 +26,18 @@ async function main():Promise<void>{
   console.log(JSON.stringify(await buildEnvironmentReport({name:config.name,capacity:config.capacity,agentPaths:paths})));return;
  }
  if(command==='run'){
-  const a=args(rest,['state']);if(!a.state)throw new Error('run requires --state');const releaseAccount=await lockAccountExecution('engine');try{const config=await loadWorkerConfig(a.state),ssh=gitSshCommand(a.state);const codexPermissions=new CodexPermissions(a.state),configController=new WorkerConfigController(a.state);const rootPolicy=runtimeDevelopmentRoots(a.state,config);let client!: WorkerClient;let codexEngine!:ReturnType<typeof attachAssistantEngine>;let executor!:Executor;const maintenance=runtimeMaintenance(a.state,configController);const codebasePreparation=createCodebasePreparation(a.state,rootPolicy,ssh);client=new WorkerClient({stateDir:a.state,configController,codebasePreparation,nativeAudit:()=>codexEngine.audit(),serviceReports:()=>[codexEngine?.describe(),executor?.describe()].filter((value):value is import('../protocol/index.js').DeviceServiceReport=>Boolean(value)),...(maintenance?{maintenance}:{})});const checkpoints=new CheckpointStore(client.state.db),delivery=new WorkerDeliveryService({state:client.state,checkpoints,stateDir:a.state,isExecutionActive:id=>client.state.activeAttemptIds().includes(id)}),interrupted=client.state.recoverInterrupted();
+  const a=args(rest,['state']);if(!a.state)throw new Error('run requires --state');const config=await loadWorkerConfig(a.state),ssh=gitSshCommand(a.state);const codexPermissions=new CodexPermissions(a.state),configController=new WorkerConfigController(a.state);const rootPolicy=runtimeDevelopmentRoots(a.state,config);let client!: WorkerClient;let codexEngine!:ReturnType<typeof attachAssistantEngine>;let executor!:Executor;const maintenance=runtimeMaintenance(a.state,configController);const codebasePreparation=createCodebasePreparation(a.state,rootPolicy,ssh);client=new WorkerClient({stateDir:a.state,configController,codebasePreparation,nativeAudit:()=>codexEngine.audit(),serviceReports:()=>[codexEngine?.describe(),executor?.describe()].filter((value):value is import('../protocol/index.js').DeviceServiceReport=>Boolean(value)),...(maintenance?{maintenance}:{})});const checkpoints=new CheckpointStore(client.state.db),delivery=new WorkerDeliveryService({state:client.state,checkpoints,stateDir:a.state,isExecutionActive:id=>client.state.activeAttemptIds().includes(id)}),interrupted=client.state.recoverInterrupted();
   const helper=await startGitCredentialServer(a.state);
   executor=new Executor({codexPermissions,gitSshCommand:ssh,rootPolicy,state:client.state,stateDir:a.state,agentPaths:config.agent_paths,checkpoints,delivery,emitLive:(id,epoch,text)=>client.sendLiveProgress(id,epoch,text),emit:async event=>{client.state.appendEvent(event);try{await client.send(event);}catch{}}});
   configController.onApplied((config,revision)=>{applyRuntimeDevelopmentRoots(rootPolicy,config,revision);executor.updateConfig(config.agent_paths,config.codex_sandbox);});
   codexEngine=attachAssistantEngine({client,stateDir:a.state,workerId:config.worker_id,executable:config.agent_paths?.codex,rootPolicy,gitSshCommand:ssh,sandboxMode:()=>codexPermissions.mode()});
   configController.onApplied((next,revision)=>codexEngine.applyConfig(next));
-  let shuttingDown=false;const shutdown=async()=>{if(shuttingDown)return;shuttingDown=true;await executor.stopAll('worker-shutdown');await delivery.close();await codexEngine.close();await helper.close();client.stop();await releaseAccount();};process.once('SIGTERM',()=>{void shutdown();});process.once('SIGINT',()=>{void shutdown();});
+  let shuttingDown=false;const shutdown=async()=>{if(shuttingDown)return;shuttingDown=true;await executor.stopAll('worker-shutdown');await delivery.close();await codexEngine.close();await helper.close();client.stop();};process.once('SIGTERM',()=>{void shutdown();});process.once('SIGINT',()=>{void shutdown();});
   client.onRecovery=command=>delivery.handle(command);
   client.onImported=ack=>delivery.markImported(ack.execution_id,ack.delivery_id,ack.package_sha256);
   client.onOffer=()=>!shuttingDown;client.onStart=async(assignment,leaseMs)=>{await executor.runAttempt(assignment,leaseMs);};client.onLease=(id,epoch,leaseMs)=>{executor.renewLease(id,epoch,leaseMs);};client.onCancel=async(id,reason)=>{await executor.stop(id,reason);};
   for(const item of interrupted)client.state.appendEvent({type:'event',attempt_id:item.attemptId,lease_epoch:item.leaseEpoch,sequence:client.state.nextSequence(item.attemptId),event:{type:'unknown',reason:'Worker restarted without a verifiable supervised process'}});
-  try{await client.connect();}catch(error){await shutdown();throw error;}return;}catch(error){await releaseAccount();throw error;}
+  try{await client.connect();}catch(error){await shutdown();throw error;}return;
  }
  throw new Error('Usage: worker agents|run');
 }

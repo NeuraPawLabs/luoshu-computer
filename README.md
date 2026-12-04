@@ -75,12 +75,12 @@ The protocol directory is an explicit boundary: it may import Zod and Node utili
 
 ## Connect task execution to the same device
 
-Open the registered device's **Device settings → Worker configuration** in Console and generate a task connection code. Install Computer under a separate Linux task account on the same machine and run the command from Console:
+Open the registered device's **Device settings → Worker configuration** in Console and generate a task connection code. Run the command from Console under your current Linux account:
 
 ```sh
 luoshu-computer connect-tasks --server https://console.example --code '<task-connection-code>'
 ```
 
-The task service and development service use the same device ID and their own credentials, connections and state. Configure Agent permissions and capacity from the registered device's settings. See [device development](docs/owner-native-development.md) for development roots and service commands.
+The task service and development service use the same device ID and their own credentials, connections and state. Tasks run with the service account’s filesystem permissions. A shared machine uses the same enrollment flow. The device owner grants task execution to the team in Console. Configure Agent permissions and capacity from the registered device's settings. See [device development](docs/owner-native-development.md) for development roots and service commands.
 
 `luoshu-computer uninstall` removes the installed user services and launcher for the current Linux account. Add `--purge true` to remove its local Computer state.

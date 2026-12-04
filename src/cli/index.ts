@@ -24,6 +24,7 @@ import {fetchComputerRelease} from './releases.js';
 import { applyComputerUpdate } from './update.js';
 import {computerUpdateBlockers} from './update-activity.js';
 import { execFile } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { CodexAppServerPool } from '../engines/codex-pool.js';
 
 const systemd = (action: 'start' | 'stop' | 'restart'): Promise<void> => new Promise((resolve, reject) => {
@@ -130,7 +131,7 @@ export async function runComputerCli(argv: string[]): Promise<number> {
     return 0;
   }
   const config=await findDevelopmentConfig(developmentPaths);
-  if(config)return runDevelopmentLifecycle(command,developmentPaths,config);
+  if(config)return runDevelopmentLifecycle(command,developmentPaths,config,undefined,existsSync(paths.service)?paths:undefined);
   if (command.command === 'start' || command.command === 'stop' || command.command === 'restart') {
     await systemd(command.command);
     return 0;

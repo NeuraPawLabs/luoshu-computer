@@ -1,4 +1,3 @@
-import {lockAccountExecution} from '../runtime/account-execution-lock.js';
 import {CodexPermissions} from '../runtime/codex-permissions.js';
 import {gitSshCommand,startGitCredentialServer} from '../runtime/git-helper.js';
 import { WorkerClient } from '../runtime/client.js';
@@ -19,8 +18,6 @@ import {WorkerConfigController} from '../runtime/config-controller.js';
 import {attachAssistantEngine} from '../engines/runtime.js';
 
 export async function runComputerDaemon(options: { paths: ComputerPaths }): Promise<void> {
-  const releaseAccount=await lockAccountExecution('engine');
-  try {
   const config = await loadWorkerConfig(options.paths.state);
   const agentPaths = await resolveAgentPaths({ agentPaths: config.agent_paths, refreshMissing: true });
   if (JSON.stringify(agentPaths) !== JSON.stringify(config.agent_paths ?? {})) {
@@ -83,5 +80,4 @@ export async function runComputerDaemon(options: { paths: ComputerPaths }): Prom
   const updateTimer = setInterval(() => void checkUpdate(), 24 * 60 * 60 * 1000);
   await shutdown;
   clearInterval(updateTimer);
-  } finally {await releaseAccount();}
 }

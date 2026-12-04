@@ -1,6 +1,6 @@
 # Device development
 
-In Console, open **Devices → Add device** and copy the generated command. Run it on the target device with the Linux account that owns the development files. A task Worker and the development service use separate Linux accounts.
+In Console, open **Devices → Add device** and copy the generated command. Run it on the target device with the Linux account that owns the development files. The same Linux account can run the development service and a personal task Worker.
 
 ```sh
 luoshu-computer setup \
@@ -13,7 +13,7 @@ Setup registers and binds the device to the account that generated the code. It 
 
 ## Task service on the same device
 
-In the registered device's settings, open **Worker configuration** and generate a task connection code. Run `luoshu-computer connect-tasks --server URL --code CODE` under the machine's separate task account. The task service uses its own key and connects to the same device ID. Grant task Agents access in Console after it reports its environment.
+In the registered device's settings, open **Worker configuration** and generate a task connection code. Run `luoshu-computer connect-tasks --server URL --code CODE` under the current Linux account. The task service uses its own key and connects to the same device ID. Grant task Agents access in Console after it reports its environment. Tasks use the service account’s filesystem permissions. To share a common machine with a team, the device owner grants task execution to that team. Development access stays with the device owner.
 
 ## Connection and authorization
 

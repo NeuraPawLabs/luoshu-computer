@@ -8,9 +8,10 @@ import {runDevelopmentLifecycle} from '../../src/cli/development-daemon.js';
 import {parseComputerCommand} from '../../src/cli/index.js';
 import {resolveComputerPaths} from '../../src/cli/paths.js';
 import {setupDevelopmentComputer} from '../../src/cli/development-setup.js';
+import {connectTaskService} from '../../src/cli/setup.js';
+import {loadWorkerConfig} from '../../src/runtime/environment.js';
 import {loadDevelopmentConfig} from '../../src/cli/development-config.js';
 import {OwnerAccess} from '../../src/development/owner-access.js';
-import {lockAccountExecution} from '../../src/runtime/account-execution-lock.js';
 
 const args = ['setup', '--server', 'https://console.example.test', '--code', 'one-time-code', '--name', 'Home PC'];
 
@@ -25,7 +26,7 @@ test('setup and task attachment use different commands', () => {
 async function fixture() {
   const home = await mkdtemp(join(tmpdir(), 'computer-development-profile-'));
   const paths = resolveComputerPaths(home, 'development');
-  const lockDir = join(home, 'account-lock');
+  const lockDir = join(home,'.local','state','luoshu-account-execution');
   const deviceId = randomUUID(), ownerId = randomUUID();
   const requests: {url?: string; payload: Record<string, string>}[] = [];
   let dropReply = false;
@@ -36,20 +37,15 @@ async function fixture() {
     requests.push({url: request.url, payload});
     if(dropReply){dropReply=false;response.destroy();return;}
     response.setHeader('content-type', 'application/json');
-    response.end(JSON.stringify({device_id: deviceId, status: 'active', owner_id: ownerId}));
+    response.end(JSON.stringify(request.url==='/api/devices/task-join'
+      ? {device_id:deviceId,name:'Home PC'}
+      : {device_id:deviceId,status:'active',owner_id:ownerId}));
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const issuer = `http://127.0.0.1:${(server.address() as {port: number}).port}`;
   const controls: string[][] = [];
   const options = {paths, home, server: issuer, code: 'local-once', name: ' Home PC ',
-    lockAccount: () => lockAccountExecution('native', lockDir),
-    run: async (_program: string, args: string[]) => {
-      controls.push(args);
-      if (args.includes('enable')) {
-        const unlock = await lockAccountExecution('native', lockDir);
-        await unlock();
-      }
-    }};
+    run: async (_program: string, args: string[]) => {controls.push(args);}};
   return {paths, home, issuer, deviceId, ownerId, requests, controls, options, lockDir, dropNextReply:()=>{dropReply=true;},
     close: async () => {
       await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
@@ -57,7 +53,7 @@ async function fixture() {
     }};
 }
 
-test('enrolls and starts a dedicated development account service with no stored registration code', async () => {
+test('enrolls and starts the development service with no stored registration code', async () => {
   const f = await fixture();
   try {
     const result = await setupDevelopmentComputer(f.options);
@@ -79,14 +75,35 @@ test('enrolls and starts a dedicated development account service with no stored 
   } finally { await f.close(); }
 });
 
-test('does not consume an enrollment code for the account used for Engine tasks', async () => {
+test('old task account markers do not block development registration', async () => {
   const f = await fixture();
   try {
-    const release = await lockAccountExecution('engine', f.lockDir);
-    await release();
-    await expect(setupDevelopmentComputer(f.options)).rejects.toThrow(/separate OS account/);
-    expect(f.requests).toHaveLength(0);
+    await mkdir(f.lockDir,{recursive:true,mode:0o700});
+    await writeFile(join(f.lockDir,'engine-execution'),'old task account');
+    await writeFile(join(f.lockDir,'isolated-tasks'),'old team task account');
+    await expect(setupDevelopmentComputer(f.options)).resolves.toMatchObject({workerId:f.deviceId});
+    expect(f.requests).toHaveLength(1);
   } finally { await f.close(); }
+});
+
+test('the same account can configure both services with separate identities',async()=>{
+  const f=await fixture();
+  try {
+    const tasks=resolveComputerPaths(f.home);
+    await setupDevelopmentComputer(f.options);
+    const task=await connectTaskService({paths:tasks,server:f.issuer,code:'task-once',run:f.options.run});
+    expect(task.workerId).toBe(f.deviceId);
+    expect((await loadWorkerConfig(tasks.state)).worker_id).toBe(f.deviceId);
+    const [developmentRequest,taskRequest]=f.requests;
+    expect(taskRequest).toMatchObject({url:'/api/devices/task-join',payload:{code:'task-once'}});
+    expect(taskRequest.payload).not.toHaveProperty('isolated');
+    expect(taskRequest.payload.public_key).not.toBe(developmentRequest.payload.public_key);
+    expect(f.requests).toHaveLength(2);
+    const calls:string[][]=[];
+    const config=await loadDevelopmentConfig(f.paths.state);
+    await runDevelopmentLifecycle({command:'restart'},f.paths,config,async args=>{calls.push(args);return '';},tasks);
+    expect(calls).toEqual([['restart','luoshu-computer-development.service','luoshu-computer.service']]);
+  } finally {await f.close();}
 });
 
 test('after service startup failure, setup retries without consuming a second code', async () => {
