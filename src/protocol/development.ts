@@ -48,6 +48,11 @@ export const developmentAgentSessionSummarySchema = z.object({
 export type DevelopmentAgentSessionSummary = z.infer<typeof developmentAgentSessionSummarySchema>;
 export const developmentActiveSessionSchema = developmentAgentSessionSummarySchema.extend({ status: z.literal('running'), engine_session_id: sessionId.optional() }).strict();
 export type DevelopmentActiveSession = z.infer<typeof developmentActiveSessionSchema>;
+export const developmentNoticeSchema = z.object({
+  id:z.uuid(), agent:agentIdSchema, process_id:sessionId, engine_session_id:sessionId,
+  kind:z.enum(['completed','waiting']), at:timestamp,
+}).strict();
+export type DevelopmentNotice = z.infer<typeof developmentNoticeSchema>;
 
 const openCommandSchema = z.object({
   action: z.literal('open'), session_id: sessionId, agent: agentIdSchema,
@@ -69,6 +74,7 @@ export const developmentCommandSchema = z.discriminatedUnion('action', [
     value=>Boolean(value.engine_session_id)!==Boolean(value.process_id), {message:'Select exactly one saved session or terminal process'},
   ),
   z.object({ action: z.literal('active_sessions') }).strict(),
+  z.object({ action: z.literal('notices') }).strict(),
   z.object({ action: z.literal('preview'), path: pathValue }).strict(),
   openCommandSchema,
   z.object({ action: z.literal('read'), session_id: sessionId, after: z.number().int().min(0), wait_ms: z.number().int().min(1).max(2000).optional() }).strict(),
@@ -96,6 +102,7 @@ export const developmentResultSchema = z.discriminatedUnion('action', [
     revision:historyRevision, prefix:historyRevision, messages:z.array(developmentHistoryMessage).max(1000), truncated:z.boolean(),
   }).strict(),
   z.object({ action: z.literal('active_sessions'), sessions: z.array(developmentActiveSessionSchema).max(100), truncated: z.boolean() }).strict(),
+  z.object({ action: z.literal('notices'), notices: z.array(developmentNoticeSchema).max(100) }).strict(),
   z.object({ action: z.literal('preview'), path: pathValue, text: z.string().max(256 * 1024), truncated: z.boolean() }).strict(),
   z.object({ action: z.literal('open'), session: developmentSessionSchema }).strict(),
   z.object({ action: z.literal('read'), session: developmentSessionSchema, chunks: z.array(z.object({ sequence: z.number().int().positive(), data: z.string() }).strict()).max(2048), next_sequence: z.number().int().positive(), truncated: z.boolean() }).strict(),

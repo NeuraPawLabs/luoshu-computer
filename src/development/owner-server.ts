@@ -10,6 +10,7 @@ export interface OwnerServerOptions {
  stateDir:string; roots:string[];
  agentPaths?:Partial<Record<AgentId,string>>; maxSessions?:number;
  shell?:string; environment?:NodeJS.ProcessEnv;
+ onNoticesChanged?:()=>void;
 }
 class HttpFailure extends Error {constructor(readonly status:number,message:string){super(message);}}
 const unauthorized=()=>new HttpFailure(401,'Unauthorized');
@@ -37,7 +38,7 @@ export async function startOwnerDevelopmentServer(options:OwnerServerOptions):Pr
     services.delete(previous);
    }
    if(access.binding()?.generation!==generation)throw unauthorized();
-   return new DevelopmentService({roots,agentPaths:options.agentPaths,maxSessions:options.maxSessions,leaseMs:null,
+   return new DevelopmentService({roots,agentPaths:options.agentPaths,maxSessions:options.maxSessions,leaseMs:null,onNoticesChanged:options.onNoticesChanged,
     loadEnvironment:cwd=>readDevelopmentEnvironment(cwd,options)});
   });transitions=service;services.set(generation,service);}
   return service;

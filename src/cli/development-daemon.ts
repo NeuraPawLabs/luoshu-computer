@@ -10,6 +10,8 @@ import {findLocalExecutable,readDevelopmentEnvironment} from '../development/loc
 import {startOwnerDevelopmentServer} from '../development/owner-server.js';
 import {OwnerAccess} from '../development/owner-access.js';
 import {startDevelopmentRelay} from '../development/development-relay.js';
+import {DevelopmentChat} from '../development/development-chat.js';
+import {DevelopmentRootPolicy} from '../development/root-policy.js';
 import {loadDevelopmentConfig, type DevelopmentConfig} from './development-config.js';
 import type {ComputerPaths} from './paths.js';
 import {applyComputerUpdate, confirmComputerUpdate} from './update.js';
@@ -29,30 +31,39 @@ export async function runDevelopmentDaemon(options:{paths:ComputerPaths;signal?:
   const signal = options.signal ? AbortSignal.any([stop.signal,options.signal]) : stop.signal;
   let native:Awaited<ReturnType<typeof startOwnerDevelopmentServer>>|undefined;
   let relay:ReturnType<typeof startDevelopmentRelay>|undefined;
+  let binding:OwnerAccess|undefined;
+  let chat:DevelopmentChat|undefined;
   try {
     if (signal.aborted) return;
     const {paths} = options;
     const config = await loadDevelopmentConfig(paths.state);
-    const binding = new OwnerAccess(paths.state);
-    try {
-      const current=binding.developmentBinding();
+    binding=new OwnerAccess(paths.state);
+    const assertBinding=()=>{
+      const current=binding?.developmentBinding();
       if (!current || current.issuer!==config.issuer || current.subject!==config.owner_id ||
           current.device_id!==config.device_id || current.binding_id!==config.binding_id || current.origin!==config.issuer) {
         throw Error('Native development no longer matches this enrollment');
       }
-    } finally { binding.close(); }
+    };
+    assertBinding();
     const {privateKey} = await loadIdentity(paths.state);
-    native=await startOwnerDevelopmentServer({stateDir:paths.state,roots:config.roots});
+    native=await startOwnerDevelopmentServer({stateDir:paths.state,roots:config.roots,onNoticesChanged:()=>relay?.noticesChanged()});
+    chat=new DevelopmentChat({stateDir:paths.state,binding:config.binding_id,policy:new DevelopmentRootPolicy({roots:config.roots}),
+      loadEnvironment:readDevelopmentEnvironment,assertAuthorized:assertBinding,
+      publishOutput:batch=>relay?relay.publishOutput(batch):Promise.reject(Error('Development relay is not connected'))});
     if (signal.aborted) return;
+    const workspaceChat=chat;
     relay=startDevelopmentRelay({issuer:config.issuer,deviceId:config.device_id,bindingId:config.binding_id,
-      devicePrivateKey:createPrivateKey(privateKey),listenerUrl:native.url});
+      devicePrivateKey:createPrivateKey(privateKey),listenerUrl:native.url,chat:command=>workspaceChat.handle(command),
+      onChatRevoked:()=>{void workspaceChat.revoke();}});
     await confirmComputerUpdate(paths);
     await new Promise<void>(resolve => signal.aborted ? resolve() : signal.addEventListener('abort',() => resolve(),{once:true}));
   } finally {
     process.off('SIGINT',halt);
     process.off('SIGTERM',halt);
     relay?.close();
-    await native?.close();
+    try { await Promise.all([chat?.close(),native?.close()]); }
+    finally {binding?.close();}
   }
 }
 

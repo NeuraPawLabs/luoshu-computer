@@ -16,7 +16,7 @@ const read=(part:Buffer)=>{
  const remaining=header.subarray(end+1);header=Buffer.alloc(0);
  // Inherit output descriptors directly: exiting the launcher must not drop
  // buffered native output or wait for descendants holding those descriptors.
- const child=spawn(spec.executable,spec.args,{cwd:spec.cwd,env:nativeTargetEnvironment(spec.env),stdio:['pipe','inherit','inherit']});
+ const child=spawn(spec.executable,spec.args,{cwd:spec.cwd,env:nativeTargetEnvironment(spec.env,spec.agent),stdio:['pipe','inherit','inherit']});
  child.once('error',fail);child.stdin.on('error',()=>process.exit(1));
  // The main unit process must exit when the Agent does, even when detached
  // descendants hold pipes open; systemd then reaps the complete control group.

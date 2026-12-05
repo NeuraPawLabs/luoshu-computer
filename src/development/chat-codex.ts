@@ -1,0 +1,199 @@
+import {realpath} from 'node:fs/promises';
+import {isAbsolute} from 'node:path';
+import {z} from 'zod';
+import {CodexAppServerClient} from '../engines/codex-rpc.js';
+import {CodexInteractions} from '../engines/codex-interactions.js';
+import {CodexTurnProjection} from '../engines/codex-events.js';
+import type {EngineEventPayload} from '../protocol/index.js';
+import {chatLatch,chatText,UnknownChatOutcome,type ChatAgentContext,type ChatNativeAgent} from './chat-native.js';
+
+const nativeScope=z.object({threadId:z.string(),threadName:z.string().optional(),turnId:z.string().optional(),requestId:z.union([z.string(),z.number()]).optional(),
+  item:z.unknown().optional(),itemId:z.string().optional(),delta:z.string().optional(),turn:z.unknown().optional()});
+const agentMessage=z.object({type:z.literal('agentMessage'),id:z.string(),phase:z.string().nullish(),text:z.string().optional()});
+const changedFiles=z.object({type:z.literal('fileChange'),status:z.literal('completed'),changes:z.array(z.object({path:z.string(),
+  kind:z.object({type:z.enum(['add','delete','update']),move_path:z.string().nullish()})}))});
+const completion=z.object({id:z.string(),items:z.array(z.unknown()).optional()});
+const nativeId=z.string().uuid();
+const clientInfo={name:'luoshu-development',version:'0.3.0'};
+
+export function runCodexChat(context:ChatAgentContext):ChatNativeAgent {
+  const done=chatLatch();
+  const acknowledged=chatLatch();
+  let threadId:string|undefined,turnId:string|undefined;
+  let projection:CodexTurnProjection|undefined,interactions:CodexInteractions|undefined;
+  let submitted=false,finished=false;
+  const early:Array<{method:string;raw:unknown}>=[];
+  const commentary=new Map<string,string>();
+  let reply='',replyItem:string|undefined,unclassified:string|undefined;
+  const stop=async()=>{
+    const thread=threadId,turn=turnId;
+    if (submitted&&!finished&&thread&&turn&&!client.isClosed) {
+      let timer:ReturnType<typeof setTimeout>|undefined;
+      try {
+        await Promise.race([client.interruptTurn({threadId:thread,turnId:turn}).catch(()=>undefined),
+          new Promise<void>(resolve=>{timer=setTimeout(resolve,2000);})]);
+      } finally {clearTimeout(timer);}
+    }
+    await client.close();
+  };
+  const authorized=()=>{
+    try {context.assertCurrent();return !finished;}
+    catch {return false;}
+  };
+  const project=(event:EngineEventPayload)=>{
+    switch (event.kind) {
+      case 'reply.delta':
+        if (replyItem!==event.item_id) {replyItem=event.item_id;reply='';}
+        reply=chatText(reply+event.text,128*1024);
+        context.publish({reply});
+        break;
+      case 'reply.final':
+        replyItem=event.item_id;reply=chatText(event.text,128*1024);
+        context.publish({reply});
+        break;
+      case 'progress.delta':
+        context.output('progress',event.text,true);
+        commentary.set(event.item_id,chatText((commentary.get(event.item_id)??'')+event.text,16*1024));
+        if (commentary.size>32) commentary.delete(commentary.keys().next().value!);
+        context.publish({progress:chatText([...commentary.values()].join('\n\n'),16*1024)});
+        break;
+      case 'progress.final':
+        {
+          const prior=commentary.get(event.item_id)??'';
+          if(!prior)context.output('progress',event.text);
+          else if(event.text.startsWith(prior))context.output('progress',event.text.slice(prior.length),true);
+        }
+        commentary.set(event.item_id,chatText(event.text,16*1024));
+        if (commentary.size>32) commentary.delete(commentary.keys().next().value!);
+        context.publish({progress:chatText([...commentary.values()].join('\n\n'),16*1024)});
+        break;
+      case 'tool.started':
+        if(event.command)context.output('command',event.command+'\n');
+        context.publish({progress:event.name==='commandExecution'?'Codex is running a command.':
+          event.name==='fileChange'?'Codex is editing project files.':`Codex is running ${chatText(event.name,120)}.`});
+        break;
+      case 'tool.output': context.output('stdout',event.text,true);break;
+      case 'waiting_approval':
+        context.interaction({id:event.request_id,kind:'approval',prompt:chatText(event.summary,4000),decisions:event.decisions});
+        break;
+      case 'waiting_input':
+        context.interaction({id:event.request_id,kind:'input',prompt:'Codex has a question.',questions:event.questions.map(question=>({
+          id:question.id,prompt:chatText(question.text,4000),options:question.options,multiple:false,
+        }))});
+        break;
+      case 'interaction.resolved': context.resolved(event.request_id);break;
+      case 'turn.status':
+        if (event.state==='completed'||event.state==='failed'||event.state==='cancelled') {
+          finished=true;
+          context.publish({status:event.state,reply:projection?.finalReply()?.text??reply,...(event.reason?{error:event.reason}:{})});
+          done.resolve();
+        }
+        break;
+    }
+  };
+  const recordFiles=(raw:unknown)=>{
+    const item=changedFiles.safeParse(raw);
+    if (!item.success) return;
+    for (const change of item.data.changes) if (change.kind.type!=='delete') context.artifact(change.kind.move_path??change.path);
+  };
+  const notification=(method:string,raw:unknown)=>{
+    const parsed=nativeScope.safeParse(raw);
+    if (!parsed.success||!threadId||parsed.data.threadId!==threadId) return;
+    const params=parsed.data;
+    if(method==='thread/name/updated'&&params.threadName?.trim()) {
+      context.publish({title:chatText(params.threadName,1000)});
+      return;
+    }
+    if(finished)return;
+    if (!projection&&submitted) {
+      if (early.length===2048) throw Error('Too many Codex events before the turn acknowledgement');
+      early.push({method,raw});
+      return;
+    }
+    if (!projection) return;
+    if (method==='serverRequest/resolved'&&params.requestId!==undefined) interactions?.resolved(params.requestId);
+    if (params.turnId===turnId) {
+      if (method==='item/started') {
+        const item=agentMessage.safeParse(params.item);
+        if (item.success&&item.data.phase==null) unclassified=item.data.id;
+      } else if (method==='item/agentMessage/delta'&&params.itemId&&params.itemId===unclassified&&params.delta) {
+        project({kind:'reply.delta',item_id:params.itemId,text:params.delta});
+      } else if (method==='item/completed') {
+        interactions?.observeMessageQuestions(params.item);
+        recordFiles(params.item);
+        const item=agentMessage.safeParse(params.item);
+        if (item.success&&item.data.id===unclassified&&item.data.text!==undefined) {
+          project({kind:'reply.delta',item_id:item.data.id,text:''});
+          reply=chatText(item.data.text,128*1024);context.publish({reply});
+        }
+      }
+    } else if (method==='turn/completed') {
+      const turn=completion.safeParse(params.turn);
+      if (turn.success&&turn.data.id===turnId) for (const item of turn.data.items??[]) recordFiles(item);
+    }
+    for (const event of projection.consume(method,raw)) project(event);
+  };
+  const client=new CodexAppServerClient({cwd:context.cwd,env:context.environment,executable:context.executable,nativeLease:context.nativeLease,
+    onNotification:notification,onClosed:()=>done.resolve(),onServerRequest:async request=>{
+      await acknowledged.promise;
+      context.assertCurrent();
+      if (request.method==='item/commandExecution/requestApproval') {
+        const {environmentId,cwd,...params}=z.object({environmentId:z.unknown(),cwd:z.unknown()}).passthrough().parse(request.params);
+        if (environmentId!=null&&environmentId!=='local'||typeof cwd!=='string'||!isAbsolute(cwd)||await realpath(cwd)!==cwd) {
+          throw Error('Codex approval is outside the authorized local filesystem');
+        }
+        return interactions?.handle({...request,params});
+      }
+      return interactions?.handle(request);
+    }});
+  return {
+    run:async()=>{
+      try {
+        await client.runtimeExecutable();
+        context.assertCurrent();
+        await client.initialize({clientInfo,capabilities:{experimentalApi:true}});
+        context.assertCurrent();
+        if(context.inputKind==='native_command')throw Error('Codex App Server does not expose this TUI slash command.');
+        const thread=context.nativeSessionId?
+          await client.resumeNativeThread({cwd:context.cwd,threadId:context.nativeSessionId}):
+          await client.startNativeThread({cwd:context.cwd,serviceName:'luoshu-development'});
+        threadId=nativeId.parse(thread.id);
+        if (context.nativeSessionId&&context.nativeSessionId!==threadId) throw Error('Codex resumed another native thread');
+        context.publish({native_session_id:threadId});
+        if(thread.name?.trim())context.publish({title:chatText(thread.name,1000)});
+        context.assertCurrent();
+        submitted=true;
+        const turn=await client.startTurn({threadId,input:[{type:'text',text:context.prompt}]});
+        turnId=turn.id;
+        context.assertCurrent();
+        projection=new CodexTurnProjection(threadId,turnId);
+        interactions=new CodexInteractions(threadId,turnId,project,authorized,params=>client.steerTurn(params));
+        acknowledged.resolve();
+        for (const event of early) notification(event.method,event.raw);
+        await done.promise;
+        try {
+          const saved=await client.readThread({threadId});
+          const parsed=z.object({thread:z.object({id:z.string(),name:z.string().nullable().optional()})}).passthrough().safeParse(saved);
+          if(parsed.success&&parsed.data.thread.id===threadId&&parsed.data.thread.name?.trim())
+            context.publish({title:chatText(parsed.data.thread.name,1000)});
+        } catch { /* Native naming must not change a confirmed turn outcome. */ }
+        if (!finished&&!context.signal.aborted) throw new UnknownChatOutcome('The Codex App Server disconnected before the turn finished.');
+      } catch (error) {
+        const code=(error as {code?:unknown}).code;
+        if (submitted&&typeof code!=='number'&&!context.signal.aborted) {
+          throw new UnknownChatOutcome('Codex did not confirm the submitted turn outcome.');
+        }
+        throw error;
+      } finally {
+        acknowledged.resolve();
+        interactions?.close();
+        await client.close().catch(()=>{throw new UnknownChatOutcome('The Codex process exit could not be confirmed.');});
+      }
+    },
+    respond:async(id,response)=>{
+      if (!interactions) throw Error('No current Codex interaction');
+      await interactions.respond(id,response);
+    },
+    stop,
+  };
+}

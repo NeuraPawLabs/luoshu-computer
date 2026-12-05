@@ -1,0 +1,60 @@
+import {realpath,stat} from 'node:fs/promises';
+import {delimiter,dirname,isAbsolute,relative} from 'node:path';
+import type {NativeUnitLease} from '../engines/native-unit-registry.js';
+import type {ChatAgent,ChatInteraction,ChatOutputBatch,ChatResponse,ChatTurn} from '../protocol/development-chat.js';
+import {redact} from '../shared/security.js';
+
+export class UnknownChatOutcome extends Error {}
+
+export interface ChatAgentContext {
+  id:string;
+  chatId:string;
+  cwd:string;
+  agent:ChatAgent;
+  prompt:string;
+  executable:string;
+  environment:NodeJS.ProcessEnv;
+  stateDir:string;
+  nativeSessionId?:string;
+  inputKind?:'native_command';
+  signal:AbortSignal;
+  assertCurrent:()=>void;
+  nativeLease:()=>Promise<NativeUnitLease>;
+  publish:(update:Partial<Omit<ChatTurn,'id'|'interaction'|'files'>>)=>void;
+  output:(channel:ChatOutputBatch['chunks'][number]['channel'],text:string,continuation?:boolean)=>void;
+  flushOutput:()=>Promise<void>;
+  interaction:(value:ChatInteraction)=>void;
+  resolved:(id:string)=>void;
+  artifact:(path:string)=>void;
+}
+
+export interface ChatNativeAgent {
+  run:()=>Promise<void>;
+  respond:(id:string,response:ChatResponse)=>Promise<void>;
+  stop:()=>Promise<void>;
+}
+
+export const chatText=(value:string,max:number)=>redact(value).slice(0,max);
+
+export function chatLatch() {
+  let resolve!:()=>void,reject!:(reason:unknown)=>void;
+  const promise=new Promise<void>((ready,failed)=>{resolve=ready;reject=failed;});
+  return {promise,resolve,reject};
+}
+
+export async function chatToolchain(environment:NodeJS.ProcessEnv):Promise<{path:string;readOnly:string[]}> {
+  const system=['/usr/local/bin','/usr/bin','/bin'];
+  const available:string[]=[],readOnly=new Set<string>();
+  const home=environment.HOME;
+  if (home&&isAbsolute(home)) for (const directory of (environment.PATH??'').split(delimiter).filter(isAbsolute)) {
+    const location=relative(home,directory);
+    const node=/^\.nvm\/versions\/node\/v\d+\.\d+\.\d+\/bin$/u.test(location);
+    if (!node&&!['.local/bin','.bun/bin'].includes(location)) continue;
+    const root=node?dirname(directory):directory;
+    try {
+      if (await realpath(directory)!==directory||!(await stat(directory)).isDirectory()) continue;
+      readOnly.add(root);available.push(directory);
+    } catch { /* Missing toolchain paths are optional. */ }
+  }
+  return {path:[...new Set([...available,...system])].join(delimiter),readOnly:[...readOnly]};
+}

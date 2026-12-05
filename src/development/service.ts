@@ -6,8 +6,9 @@ import { AgentHistory,DevelopmentAgentSessions, SESSION_LIST_LIMIT, type Develop
 import { developmentCommandSchema, type DevelopmentCommand, type DevelopmentResult } from '../protocol/index.js';
 import {agentIdSchema,type AgentId,type DeviceMutableConfiguration} from '../protocol/index.js';
 import { DevelopmentRootPolicy } from './root-policy.js';
+import {DevelopmentNotices} from './session-notices.js';
 
-export interface DevelopmentServiceOptions extends DevelopmentAgentSessionOptions { managedConfig?:boolean; codexPermissions?:CodexPermissions; roots?: string[]; rootPolicy?: DevelopmentRootPolicy; agentPaths?: Partial<Record<AgentId, string>>; activeCount?: () => number; maxSessions?: number; leaseMs?: number | null; loadEnvironment?: (cwd:string)=>Promise<NodeJS.ProcessEnv>; gitSshCommand?: string; onOutput?: (event: DevelopmentOutput) => void; }
+export interface DevelopmentServiceOptions extends DevelopmentAgentSessionOptions { managedConfig?:boolean; codexPermissions?:CodexPermissions; roots?: string[]; rootPolicy?: DevelopmentRootPolicy; agentPaths?: Partial<Record<AgentId, string>>; activeCount?: () => number; maxSessions?: number; leaseMs?: number | null; loadEnvironment?: (cwd:string)=>Promise<NodeJS.ProcessEnv>; gitSshCommand?: string; onOutput?: (event: DevelopmentOutput) => void; onNoticesChanged?:()=>void; }
 
 export class DevelopmentService {
   private readonly managedConfig:boolean;
@@ -15,12 +16,14 @@ export class DevelopmentService {
   readonly files: DevelopmentFiles;
   readonly sessions: DevelopmentSessions;
   readonly rootPolicy: DevelopmentRootPolicy;
+  private readonly notices?:DevelopmentNotices;
   constructor(private readonly options: DevelopmentServiceOptions = {}) {
     this.managedConfig=options.managedConfig??false;
     this.codexPermissions=options.codexPermissions;
     this.rootPolicy = options.rootPolicy ?? new DevelopmentRootPolicy({ roots: options.roots });
     this.files = new DevelopmentFiles({ rootPolicy: this.rootPolicy });
-    this.sessions = new DevelopmentSessions({...options, codexPermissions:this.codexPermissions, rootPolicy: this.rootPolicy, roots:this.files.roots});
+    this.notices=options.onNoticesChanged&&new DevelopmentNotices(options.onNoticesChanged);
+    this.sessions = new DevelopmentSessions({...options, codexPermissions:this.codexPermissions, rootPolicy: this.rootPolicy, roots:this.files.roots,notices:this.notices});
   }
   setOutputSink(sink: (event: DevelopmentOutput) => void): void { this.sessions.setOutputSink(sink); }
   applyConfig(config:DeviceMutableConfiguration, revision: string): void {
@@ -61,6 +64,7 @@ export class DevelopmentService {
       }
       case 'session_catalog': return this.sessionCatalog(command.recent_paths);
       case 'active_sessions': return this.sessions.activeSessions();
+      case 'notices': return {action:'notices',notices:this.notices?.snapshot()??[]};
       case 'history': {
         const path=await this.files.directory(command.path);
         if (command.process_id) {

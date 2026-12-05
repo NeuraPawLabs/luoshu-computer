@@ -8,6 +8,8 @@ import {resolve} from 'node:path';
 import {DevelopmentEnvironmentError,findLocalExecutable} from './local-environment.js';
 import {DevelopmentAgentSessions,type DevelopmentAgentSessionOptions} from './agent-sessions.js';
 import {linkDevelopmentHistory} from './session-history-link.js';
+import {openCodexNoticeBridge} from './codex-notice-bridge.js';
+import {CodexNoticeEvents,DevelopmentNotices,OpenCodeNoticeEvents} from './session-notices.js';
 import { agentIdSchema, type AgentId, type CodexSandboxMode, type DevelopmentResult, type DevelopmentSession } from '../protocol/index.js';
 
 export interface DevelopmentOutput {session_id:string;sequence:number;data:string;session:DevelopmentSession}
@@ -18,7 +20,7 @@ const SESSION_LIST_LIMIT = 100;
 type OpenCommand = Extract<import('../protocol/index.js').DevelopmentCommand, { action: 'open' }>;
 
 interface SessionRecord { spec: OpenCommand; session: DevelopmentSession; child: pty.IPty; output:PtyOutputBuffer; pendingOutput:string; readers:Set<()=>void>; flushTimer?:ReturnType<typeof setTimeout>; timer?:ReturnType<typeof setTimeout>; termination?:Promise<void>; exited:Promise<void>; createdAt: number; updatedAt: number; release: () => void; history:DevelopmentAgentSessions; historyLink?:Awaited<ReturnType<typeof linkDevelopmentHistory>> }
-export interface DevelopmentSessionOptions extends DevelopmentAgentSessionOptions { codexPermissions?:CodexPermissions; roots?: string[]; rootPolicy?: DevelopmentRootPolicy; agentPaths?: Partial<Record<AgentId, string>>; maxSessions?: number; gitSshCommand?: string; leaseMs?: number | null; activeCount?: () => number; onOutput?: (event: DevelopmentOutput) => void; }
+export interface DevelopmentSessionOptions extends DevelopmentAgentSessionOptions { codexPermissions?:CodexPermissions; roots?: string[]; rootPolicy?: DevelopmentRootPolicy; agentPaths?: Partial<Record<AgentId, string>>; maxSessions?: number; gitSshCommand?: string; leaseMs?: number | null; activeCount?: () => number; onOutput?: (event: DevelopmentOutput) => void; notices?:DevelopmentNotices; }
 
 export class DevelopmentSessions {
   private readonly codexPermissions?:CodexPermissions;
@@ -59,16 +61,30 @@ export class DevelopmentSessions {
     const gitEnv=this.gitSshCommand?{GIT_SSH_COMMAND:this.gitSshCommand,GIT_SSH_VARIANT:'ssh'}:{};
     if(command.agent==='codex'&&this.gitSshCommand)args.push('-c','sandbox_workspace_write.network_access=true',...Object.entries(gitEnv).flatMap(([key,value])=>['-c',`shell_environment_policy.set.${key}=${JSON.stringify(value)}`]));
     const history=new DevelopmentAgentSessions({...this.options,cwd:command.cwd,environment});
-    const historyLink=command.mode==='new'?await linkDevelopmentHistory(command.agent,environment).catch(()=>undefined):undefined;
+    const session: DevelopmentSession = { id: command.session_id, agent: command.agent, cwd: command.cwd, mode: command.mode, status: 'running', ...(command.engine_session_id ? { engine_session_id: command.engine_session_id } : {}) };
+    const tracking=this.options.notices?.track(command.session_id,command.agent,command.engine_session_id,id=>{session.engine_session_id=id;});
+    const openCode=tracking&&command.agent==='opencode'?new OpenCodeNoticeEvents(tracking):undefined;
+    const historyLink=command.mode==='new'||openCode?await linkDevelopmentHistory(command.agent,environment,openCode&&{
+      initial:command.engine_session_id,receive:event=>openCode.receive(event),
+    }).catch(()=>undefined):undefined;
+    let bridge:Awaited<ReturnType<typeof openCodexNoticeBridge>>;
+    const dispose=async()=>{
+      await Promise.allSettled([historyLink?.dispose?.(),bridge?.dispose()]);
+      tracking?.close();
+    };
     let release=()=>{};
     let child: pty.IPty;
     try {
       authorize();
+      const env={...(historyLink?.environment??environment),LANG:environment.LANG||'C.UTF-8',TERM:'xterm-256color',...gitEnv};
+      if(tracking&&command.agent==='codex'){
+        const config=args.flatMap((argument,index)=>argument==='-c'?['-c',args[index+1]!]:[]);
+        bridge=await openCodexNoticeBridge(executable,command.cwd,env,config,new CodexNoticeEvents(tracking)).catch(()=>undefined);
+      }
+      authorize();
       release=this.rootPolicy?.acquire(`session:${command.session_id}`, 'session', [command.cwd], async () => { await this.stop(command.session_id, 'directory-access-removed'); }) ?? release;
-      child=pty.spawn(executable,[...args,...(historyLink?.flags??[])],{name:'xterm-256color',cols:command.cols,rows:command.rows,cwd:command.cwd,
-        env:{...(historyLink?.environment??environment),LANG:environment.LANG||'C.UTF-8',TERM:'xterm-256color',...gitEnv} as Record<string,string>});
-    } catch (error) {release();await historyLink?.dispose?.().catch(()=>{});throw error;}
-    const session: DevelopmentSession = { id: command.session_id, agent: command.agent, cwd: command.cwd, mode: command.mode, status: 'running', ...(command.engine_session_id ? { engine_session_id: command.engine_session_id } : {}) };
+      child=pty.spawn(executable,[...args,...(bridge?.flags??historyLink?.flags??[])],{name:'xterm-256color',cols:command.cols,rows:command.rows,cwd:command.cwd,env:env as Record<string,string>});
+    } catch (error) {release();await dispose();throw error;}
     const now = Date.now();
     let exited!:()=>void;
     const exit=new Promise<void>(resolve=>{exited=resolve;});
@@ -77,7 +93,7 @@ export class DevelopmentSessions {
     this.records.set(command.session_id, record);
     child.onData(data => {record.updatedAt=Date.now();record.pendingOutput+=data;if(record.pendingOutput.length>=4096)this.flush(record);else if(!record.flushTimer)record.flushTimer=setTimeout(()=>this.flush(record),8);});
     child.onExit(event => { this.flush(record); record.release(); record.updatedAt = Date.now(); if (record.session.status === 'running') { record.session.status = 'exited'; record.session.exit_code = event.exitCode; record.session.reason = event.signal ? `signal:${event.signal}` : 'process-exited'; } clearTimeout(record.timer); this.emit(record, record.output.nextSequence++, '');
-      if (historyLink?.dispose) void historyLink.dispose().finally(exited).catch(()=>{}); else exited();
+      void dispose().finally(exited).catch(()=>{});
     });
     return { action: 'open', session };
   }

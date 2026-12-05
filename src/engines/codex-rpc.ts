@@ -2,7 +2,7 @@ import {spawn as spawnProcess,type ChildProcessWithoutNullStreams} from 'node:ch
 import {fileURLToPath} from 'node:url';
 import {delimiter,dirname,join} from 'node:path';
 import {z} from 'zod';
-import {validateNativePolicy,nativeApprovalPolicy,nativeApprovalPolicySchema} from './codex-policy.js';
+import {validateNativePolicy,nativeApprovalPolicy,expectedNativeApprovalPolicy,type NativeApprovalPolicy} from './codex-policy.js';
 import type {NativePermissions} from './native-permissions.js';
 import {snapshotNativeExecutable,type NativeExecutableSnapshot} from './native-executable.js';
 import {assertSystemdUserAvailable,spawnSystemdSupervisor} from './native-systemd-supervisor.js';
@@ -25,7 +25,7 @@ interface RpcRequest {id?:RpcId;method:string;params?:unknown}
 export interface CodexRpcServerRequest {id:RpcId;method:string;params:unknown}
 export interface CodexRpcOptions {spawn?:()=>CodexRpcProcess;executable?:string;cwd?:string;env?:NodeJS.ProcessEnv;nativeLease?:()=>Promise<NativeUnitLease>;requestTimeoutMs?:number;onClosed?:()=>void;onServerRequest?:(request:CodexRpcServerRequest)=>Promise<unknown>;onNotification?:(method:string,params:unknown)=>void}
 const unknownError=()=>Object.assign(new Error('Codex request was accepted or may have executed, but its response was lost; reconciliation is required'),{code:'CODEX_RPC_UNKNOWN'});
-interface ThreadOptions {cwd:string;permissionScope:NativePermissions;model?:string;modelProvider?:string;config?:Record<string,unknown>;approvalPolicy?:typeof nativeApprovalPolicy;approvalsReviewer?:'user';developerInstructions?:string}
+interface ThreadOptions {cwd:string;permissionScope:NativePermissions;model?:string;modelProvider?:string;config?:Record<string,unknown>;approvalPolicy?:NativeApprovalPolicy;approvalsReviewer?:'user';developerInstructions?:string}
 export type NativeAccountRead={requiresOpenaiAuth:boolean;accountPresent:boolean};
 // Verified Codex 0.160.x GetAccountResponse. Only this small projection is returned;
 // account fields never enter Worker reports or the execution journal.
@@ -158,10 +158,25 @@ export class CodexAppServerClient {
   if(!permissionScope||permissionScope.cwd!==params.cwd||'sandbox'in params)throw Error('Native thread requires an exact named permission scope');
   if(Object.keys(rest.config??{}).some(key=>key==='sandbox_mode'||key.startsWith('sandbox_workspace_write')||key==='permissions'||key.startsWith('permissions.')||key==='default_permissions'))throw Error('Native thread config cannot override host permissions');
   if(Object.keys(rest.config??{}).some(key=>['approval_policy','approvals_reviewer'].some(name=>key===name||key.startsWith(name+'.'))))throw Error('Native thread config cannot override host approval policy');
-  return{...rest,approvalPolicy:nativeApprovalPolicySchema.parse(rest.approvalPolicy??nativeApprovalPolicy),approvalsReviewer:'user',permissions:permissionScope.id,runtimeWorkspaceRoots:permissionScope.runtimeWorkspaceRoots,config:{...rest.config,['permissions.'+permissionScope.id]:permissionScope.config}};
+  const approval=rest.approvalPolicy??nativeApprovalPolicy;
+  return{...rest,approvalPolicy:expectedNativeApprovalPolicy(approval).parse(approval),approvalsReviewer:'user',permissions:permissionScope.id,runtimeWorkspaceRoots:permissionScope.runtimeWorkspaceRoots,config:{...rest.config,['permissions.'+permissionScope.id]:permissionScope.config}};
  }
- startThread(params:ThreadOptions&{serviceName?:string;dynamicTools?:Array<{type:'function';name:string;description:string;inputSchema:unknown}>}){return this.request<unknown>('thread/start',this.threadParams(params)).then(value=>this.threadObject(value,params.cwd,params.permissionScope));}
- resumeThread(params:ThreadOptions&{threadId:string}){return this.request<unknown>('thread/resume',this.threadParams(params)).then(value=>this.threadObject(value,params.cwd,params.permissionScope));}
+ startThread(params:ThreadOptions&{serviceName?:string;dynamicTools?:Array<{type:'function';name:string;description:string;inputSchema:unknown}>}){return this.request<unknown>('thread/start',this.threadParams(params)).then(value=>this.threadObject(value,params));}
+ resumeThread(params:ThreadOptions&{threadId:string}){return this.request<unknown>('thread/resume',this.threadParams(params)).then(value=>this.threadObject(value,params));}
+ /** Start a user-facing development session with the same effective Codex configuration as the native CLI.
+  * In particular, do not attach a transient named permission profile: the CLI must be able to resume the
+  * resulting rollout after the App Server process exits. */
+ startNativeThread(params:{cwd:string;serviceName?:string;dynamicTools?:Array<{type:'function';name:string;description:string;inputSchema:unknown}>}){
+  return this.request<unknown>('thread/start',params).then(value=>this.nativeThreadIdentity(value,params.cwd));
+ }
+ resumeNativeThread(params:{cwd:string;threadId:string}){
+  return this.request<unknown>('thread/resume',params).then(value=>this.nativeThreadIdentity(value,params.cwd));
+ }
+ private nativeThreadIdentity(value:unknown,cwd:string){
+  const parsed=z.object({thread:z.object({id:z.string().min(1),sessionId:z.string().optional(),name:z.string().nullable().optional()}).passthrough(),cwd:z.string()}).passthrough().safeParse(value);
+  if(!parsed.success||parsed.data.cwd!==cwd)throw Object.assign(Error('Invalid Codex native thread response'),{code:'CODEX_RPC_PROTOCOL_ERROR'});
+  return{id:parsed.data.thread.id,...(parsed.data.thread.sessionId?{sessionId:parsed.data.thread.sessionId}:{}),...(parsed.data.thread.name?{name:parsed.data.thread.name}:{})};
+ }
  readThread(params:{threadId:string;includeTurns?:boolean}){return this.request<unknown>('thread/read',params);}
  unsubscribeThread(params:{threadId:string}){return this.request<unknown>('thread/unsubscribe',params).then(value=>z.object({status:z.enum(['notLoaded','notSubscribed','unsubscribed'])}).parse(value));}
  async assertPermissionProfileAvailable(cwd:string,id:string):Promise<void>{
@@ -203,7 +218,7 @@ export class CodexAppServerClient {
   if(!record||typeof record!=='object'||typeof (record as {id?:unknown}).id!=='string'||!(record as {id:string}).id)throw Object.assign(Error('Invalid Codex native '+key+' response'),{code:'CODEX_RPC_PROTOCOL_ERROR'});
   return record as {id:string;sessionId?:string;status?:string};
  }
- private threadObject(value:unknown,cwd:string,expected:NativePermissions){const native=this.nativeObject(value,'thread'),policy=validateNativePolicy(value,cwd,expected);return{id:native.id,...(native.sessionId?{sessionId:native.sessionId}:{}),policy,activePermissionProfile:{id:expected.id,extends:null},runtimeWorkspaceRoots:expected.runtimeWorkspaceRoots};}
+ private threadObject(value:unknown,{cwd,permissionScope:expected,approvalPolicy}:ThreadOptions){const native=this.nativeObject(value,'thread'),policy=validateNativePolicy(value,cwd,expected,approvalPolicy);return{id:native.id,...(native.sessionId?{sessionId:native.sessionId}:{}),policy,activePermissionProfile:{id:expected.id,extends:null},runtimeWorkspaceRoots:expected.runtimeWorkspaceRoots};}
  close():Promise<void>{
   this.closed=true;this.failPending(new Error('Codex RPC client closed'));this.notifyClosed();
   const child=this.process;if(!child)return this.preparingProcess?this.preparingProcess.catch(()=>undefined).then(()=>this.exited):this.exited;

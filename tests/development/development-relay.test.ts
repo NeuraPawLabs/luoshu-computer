@@ -8,6 +8,7 @@ import {expect, test} from 'vitest';
 import {OwnerAccess} from '../../src/development/owner-access.js';
 import {startOwnerDevelopmentServer} from '../../src/development/owner-server.js';
 import {startDevelopmentRelay} from '../../src/development/development-relay.js';
+import {ChatRequestError} from '../../src/development/chat-journal.js';
 
 const encoder = new TextEncoder(), decoder = new TextDecoder(), {subtle} = webcrypto;
 const encode = (input: ArrayBuffer | Uint8Array) => Buffer.from(new Uint8Array(input)).toString('base64url');
@@ -59,6 +60,7 @@ test('relays encrypted owner operations and resumes the same running PTY after t
     shell:'/bin/bash',environment:{HOME:root,PATH:'/usr/bin:/bin'}});
   const authenticated: { socket: WebSocket; public_key: string; signature: string; nonce: string; device_id: string; binding_id: string }[] = [];
   const received = new Map<string,Reply>();
+  const noticeFrames: Array<{type:string;revision:string}> = [];
   ws.on('connection', socket => {
     const nonce = randomBytes(32).toString('base64url');
     socket.on('message', data => {
@@ -66,7 +68,9 @@ test('relays encrypted owner operations and resumes the same running PTY after t
       if (message.type === 'auth') {
         authenticated.push({socket,...message,nonce});
         socket.send(JSON.stringify({type:'ready'}));
-      } else received.set(message.id,message);
+        socket.send(JSON.stringify({type:'notice_ready'}));
+      } else if (message.type==='notice_revision') noticeFrames.push(message);
+      else received.set(message.id,message);
     });
     socket.send(JSON.stringify({type:'challenge',nonce}));
   });
@@ -77,6 +81,9 @@ test('relays encrypted owner operations and resumes the same running PTY after t
     expect({device_id,binding_id}).toEqual({device_id:deviceId,binding_id:bindingId});
     const signed = `luoshu:development-relay:v1:${nonce}:${deviceId}:${bindingId}:${remoteKey}`;
     expect(verify(null,Buffer.from(signed),device.publicKey,Buffer.from(signature,'base64url'))).toBe(true);
+    relay.noticesChanged();
+    await expect.poll(()=>noticeFrames.length).toBe(1);
+    expect(noticeFrames[0]).toEqual({type:'notice_revision',revision:expect.stringMatching(/^[a-f0-9-]{36}$/)});
     const browser = await browserClient(deviceId,remoteKey);
     async function send(client: typeof authenticated[number], request: Awaited<ReturnType<typeof browser>>) {
       received.delete(request.wire.id);
@@ -102,6 +109,7 @@ test('relays encrypted owner operations and resumes the same running PTY after t
     expect(await input.open(await send(authenticated[0],input))).toMatchObject({status:200});
     authenticated[0].socket.terminate();
     await expect.poll(() => authenticated.length).toBe(2);
+    await expect.poll(()=>noticeFrames).toEqual([noticeFrames[0],noticeFrames[0]]);
     expect(authenticated[1].public_key).toBe(remoteKey);
     expect(await send(authenticated[1],input)).toMatchObject({type:'error'});
     const malformed = await browser('commands',{action:'roots'},bearer);
@@ -118,5 +126,48 @@ test('relays encrypted owner operations and resumes the same running PTY after t
     await new Promise<void>(resolve => ws.close(() => resolve()));
     await new Promise<void>(resolve => engine.close(() => resolve()));
     await rm(root,{recursive:true,force:true});
+  }
+});
+
+test('advertises structured chat on authenticated reconnect and cancels on explicit revocation', async () => {
+  const ws=new WebSocketServer({host:'127.0.0.1',port:0});
+  await new Promise<void>(resolve=>ws.once('listening',resolve));
+  const issuer=`http://127.0.0.1:${(ws.address() as {port:number}).port}`;
+  const device=generateKeyPairSync('ed25519'),connections:WebSocket[]=[],ready:WebSocket[]=[],results=new Map<string,unknown>();
+  let revoked=0;
+  ws.on('connection',socket=>{
+    connections.push(socket);
+    socket.on('message',raw=>{
+      const message=JSON.parse(raw.toString());
+      if (message.type==='auth') socket.send(JSON.stringify({type:'ready'}));
+      else if (message.type==='chat_ready') ready.push(socket);
+      else if (message.type==='chat_result') results.set(message.id,message);
+    });
+    socket.send(JSON.stringify({type:'challenge',nonce:randomBytes(32).toString('base64url')}));
+  });
+  const relay=startDevelopmentRelay({issuer,deviceId:randomUUID(),bindingId:randomUUID(),devicePrivateKey:device.privateKey,
+    listenerUrl:'http://127.0.0.1:1234',reconnectMinMs:20,onChatRevoked:()=>{revoked++;},chat:async command=>{
+      if ((command as {action?:string}).action==='chat_project_check') return {path:'/project',agents:['codex']};
+      throw new ChatRequestError('Unknown chat command.');
+    }});
+  try {
+    await expect.poll(()=>ready.length).toBe(1);
+    const request=async (socket:WebSocket,action:string)=>{
+      const id=randomUUID();
+      socket.send(JSON.stringify({type:'chat_request',id,command:{action,path:'/project'}}));
+      await expect.poll(()=>results.has(id)).toBe(true);
+      return results.get(id);
+    };
+    expect(await request(ready[0],'chat_project_check')).toMatchObject({type:'chat_result',result:{path:'/project',agents:['codex']}});
+    ready[0].terminate();
+    await expect.poll(()=>ready.length).toBe(2);
+    expect(revoked).toBe(0);
+    expect(await request(ready[1],'untyped')).toMatchObject({type:'chat_result',error:'Unknown chat command.'});
+    ready[1].close(4003,'Device access revoked');
+    await expect.poll(()=>revoked).toBe(1);
+  } finally {
+    relay.close();
+    for (const socket of connections) socket.terminate();
+    await new Promise<void>(resolve=>ws.close(()=>resolve()));
   }
 });

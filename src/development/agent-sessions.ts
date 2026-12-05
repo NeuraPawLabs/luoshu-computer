@@ -8,7 +8,6 @@ import { stripVTControlCharacters } from 'node:util';
 import {developmentAgentSessionSummarySchema, type AgentId, type DevelopmentHistory, type DevelopmentHistoryCursor, type DevelopmentHistoryMessage, type DevelopmentResult} from '../protocol/index.js';
 
 export const SESSION_LIST_LIMIT = 100;
-const NATIVE_QUERY_LIMIT = SESSION_LIST_LIMIT + 1;
 const HISTORY_TEXT_LIMIT = 256 * 1024;
 const HISTORY_FILE_LIMIT = 8 * 1024 * 1024;
 const HISTORY_MESSAGE_LIMIT = 1000;
@@ -64,6 +63,7 @@ export interface DevelopmentAgentSessionOptions {
 type AgentSessionSummary = Extract<DevelopmentResult, { action: 'sessions' }>['sessions'][number];
 type SessionList = Pick<Extract<DevelopmentResult, { action: 'sessions' }>, 'sessions' | 'truncated'>;
 type SessionScope = {cwd: string} | {roots: string[]};
+const unavailableSession=()=>new Error('Native Agent session history is unavailable for this directory');
 
 function directoryFilter(column: 'cwd' | 'directory', scope: SessionScope) {
   if ('cwd' in scope) return {sql: `${column} = ?`, bindings: [scope.cwd]};
@@ -74,6 +74,19 @@ function directoryFilter(column: 'cwd' | 'directory', scope: SessionScope) {
   });
   const conditions = scope.roots.map(() => `(${column} = ? OR substr(${column},1,length(?)) = ?)`);
   return {sql: `(${conditions.join(' OR ')})`, bindings};
+}
+
+function codexResumableCondition(columns:{name:string}[]):string {
+  // Older stores lack source. Plain CLI source strings are not JSON.
+  return columns.some(column=>column.name==='source')
+    ? "CASE WHEN json_valid(source) THEN json_type(source, '$.subagent') IS NULL ELSE 1 END"
+    : '1';
+}
+
+function excludeManagedSessions(db:Database.Database,managed?:ReadonlySet<string>):string {
+  if (!managed?.size) return '';
+  db.function('is_managed_chat',(id:unknown)=>typeof id==='string'&&managed.has(id)?1:0);
+  return 'AND NOT is_managed_chat(id)';
 }
 
 const timestamp = (value: unknown): number => {
@@ -94,14 +107,15 @@ const title = (value: unknown, fallback: string): string => {
 
 export class DevelopmentAgentSessions {
   private readonly codexHome: string;
-  private readonly opencodeDataDir: string;
+  private readonly openCodeDb: string;
 
   constructor(options: DevelopmentAgentSessionOptions = {}) {
     const env=options.environment??process.env;
     const home=env.HOME||homedir();
     const cwd=options.cwd??process.cwd();
     this.codexHome=resolve(cwd,options.codexHome??(env.CODEX_HOME||join(home,'.codex')));
-    this.opencodeDataDir=resolve(cwd,options.opencodeDataDir??(env.OPENCODE_DATA_DIR||join(env.XDG_DATA_HOME||join(home,'.local','share'),'opencode')));
+    const openCodeData=options.opencodeDataDir??(env.OPENCODE_DATA_DIR||join(env.XDG_DATA_HOME||join(home,'.local','share'),'opencode'));
+    this.openCodeDb=resolve(cwd,options.opencodeDataDir?join(openCodeData,'opencode.db'):env.OPENCODE_DB||join(openCodeData,'opencode.db'));
   }
 
   async list(agent: AgentId, cwd: string): Promise<Extract<DevelopmentResult, { action: 'sessions' }>> {
@@ -114,19 +128,82 @@ export class DevelopmentAgentSessions {
     return {action: 'sessions', path: cwd, ...await this.listAgents({cwd})};
   }
 
-  catalog(roots: string[]): Promise<SessionList> {
-    return this.listAgents({roots});
+  catalog(roots:string[],managed?:ReadonlySet<string>,limit=SESSION_LIST_LIMIT):Promise<SessionList> {
+    return this.listAgents({roots},managed,limit);
   }
 
-  private async listAgents(scope: SessionScope): Promise<SessionList> {
-    const [codex, opencode] = await Promise.all([this.listCodex(scope), this.listOpenCode(scope)]);
+  private async listAgents(scope:SessionScope,managed?:ReadonlySet<string>,limit=SESSION_LIST_LIMIT):Promise<SessionList> {
+    const [codex, opencode] = await Promise.all([this.listCodex(scope,managed,limit), this.listOpenCode(scope,managed,limit)]);
     const sessions = [...codex.sessions, ...opencode.sessions].sort((left, right) => right.updated_at - left.updated_at);
-    return {sessions: sessions.slice(0, SESSION_LIST_LIMIT), truncated: sessions.length > SESSION_LIST_LIMIT || codex.truncated || opencode.truncated};
+    return {sessions: sessions.slice(0,limit), truncated:sessions.length>limit||codex.truncated||opencode.truncated};
   }
 
   async history(agent: AgentId, cwd: string, id: string, cursor?:DevelopmentHistoryCursor):Promise<DevelopmentHistory> {
     const history = agent === 'codex' ? await this.codexHistory(cwd, id) : this.openCodeHistory(cwd, id);
     return history.result(id,cursor);
+  }
+
+  async hasSavedSession(agent:AgentId,cwd:string,id:string):Promise<boolean> {
+    if (agent==='codex') return Boolean(await this.savedCodexSession(cwd,id));
+    let db:Database.Database|undefined;
+    try {
+      db=new Database(this.openCodeDb,{readonly:true,fileMustExist:true,timeout:200});
+      return this.hasOpenCodeSession(db,cwd,id);
+    } catch {return false;}
+    finally {db?.close();}
+  }
+
+  async savedHistory(agent:AgentId,cwd:string,id:string):Promise<DevelopmentHistory> {
+    if (agent==='opencode') return this.openCodeHistory(cwd,id).result(id);
+    const session=await this.savedCodexSession(cwd,id);
+    if (!session) throw unavailableSession();
+    return (await this.readCodexHistory(id,session.rollout_path)).result(id);
+  }
+
+  restoreOpenCodeSession(cwd:string,id:string,target:string,projectId:string,permission:string):void {
+    const source=new Database(this.openCodeDb,{readonly:true,fileMustExist:true,timeout:200});
+    let destination:Database.Database|undefined;
+    try {
+      const db=destination=new Database(target,{fileMustExist:true,timeout:200});
+      db.transaction(()=>{
+        if (db.prepare('SELECT 1 FROM session WHERE id=?').get(id)) return;
+        source.transaction(()=>{
+          const session=source.prepare(`SELECT title,slug,version,time_created,time_updated FROM session
+            WHERE id=? AND directory=? AND (time_archived IS NULL OR time_archived=0)`).get(id,cwd) as Record<string,unknown>|undefined;
+          if (!session) throw unavailableSession();
+          // Keep the original thread and its messages. Use the sandbox's project and approval rules.
+          db.prepare(`INSERT INTO session (id,project_id,directory,title,slug,version,permission,time_created,time_updated)
+            VALUES (@id,@projectId,@cwd,@title,@slug,@version,@permission,@time_created,@time_updated)`)
+            .run({...session,id,projectId,cwd,permission});
+          const message=db.prepare(`INSERT INTO message (id,session_id,time_created,time_updated,data)
+            VALUES (@id,@session_id,@time_created,@time_updated,@data)`);
+          for (const row of source.prepare('SELECT id,session_id,time_created,time_updated,data FROM message WHERE session_id=?').iterate(id)) {
+            message.run(row);
+          }
+          const part=db.prepare(`INSERT INTO part (id,message_id,session_id,time_created,time_updated,data)
+            VALUES (@id,@message_id,@session_id,@time_created,@time_updated,@data)`);
+          for (const row of source.prepare(`SELECT p.id,p.message_id,p.session_id,p.time_created,p.time_updated,p.data FROM part p
+            JOIN message m ON p.message_id=m.id AND p.session_id=m.session_id WHERE p.session_id=?`).iterate(id)) {
+            part.run(row);
+          }
+        })();
+      }).immediate();
+    } finally {destination?.close();source.close();}
+  }
+
+  private async savedCodexSession(cwd:string,id:string):Promise<{rollout_path?:string}|undefined> {
+    for (const file of await this.codexStateFiles()) {
+      let db:Database.Database|undefined;
+      try {
+        db=new Database(file,{readonly:true,fileMustExist:true,timeout:200});
+        const columns=db.pragma('table_info(threads)') as {name:string}[];
+        const row=db.prepare(`SELECT cwd,archived,rollout_path,${codexResumableCondition(columns)} AS resumable FROM threads WHERE id=?`)
+          .get(id) as {cwd:string;archived:number;resumable:number;rollout_path?:string}|undefined;
+        // A newer index entry can record a move or archival of the same thread.
+        if (row) return row.cwd===cwd&&row.archived===0&&row.resumable===1?row:undefined;
+      } catch { /* Older state files may lack the threads table. */ }
+      finally {db?.close();}
+    }
   }
 
   async codexSessionForOrigin(cwd:string,originator:string):Promise<string|undefined> {
@@ -173,7 +250,11 @@ export class DevelopmentAgentSessions {
         // Older state databases may not contain this thread or the rollout column.
       } finally { db?.close(); }
     }
-    if (!known) throw new Error('Native Agent session history is unavailable for this directory');
+    if (!known) throw unavailableSession();
+    return this.readCodexHistory(id,rollout);
+  }
+
+  private async readCodexHistory(id:string,rollout?:string):Promise<AgentHistory> {
     const paginated=this.codexPaginatedHistory(id);
     if (paginated) return paginated;
     if (!rollout) return new AgentHistory();
@@ -230,10 +311,9 @@ export class DevelopmentAgentSessions {
   }
 
   private openCodeHistory(cwd: string, id: string): AgentHistory {
-    const db = new Database(join(this.opencodeDataDir, 'opencode.db'), { readonly: true, fileMustExist: true, timeout:200 });
+    const db = new Database(this.openCodeDb, { readonly: true, fileMustExist: true, timeout:200 });
     try {
-      if (!db.prepare('SELECT id FROM session WHERE id = ? AND directory = ? AND (time_archived IS NULL OR time_archived = 0)').get(id, cwd))
-        throw new Error('Native Agent session history is unavailable for this directory');
+      if (!this.hasOpenCodeSession(db,cwd,id)) throw unavailableSession();
       const history = new AgentHistory();
       const messages = db.prepare('SELECT id, time_created, data FROM message WHERE session_id = ? ORDER BY time_created DESC, id DESC LIMIT ?').all(id, HISTORY_MESSAGE_LIMIT + 1) as { id: string; time_created:number; data: string }[];
       history.truncated = messages.length > HISTORY_MESSAGE_LIMIT;
@@ -252,7 +332,11 @@ export class DevelopmentAgentSessions {
     } finally { db.close(); }
   }
 
-  private async listCodex(scope: SessionScope): Promise<SessionList> {
+  private hasOpenCodeSession(db:Database.Database,cwd:string,id:string):boolean {
+    return Boolean(db.prepare('SELECT 1 FROM session WHERE id = ? AND directory = ? AND (time_archived IS NULL OR time_archived = 0)').get(id,cwd));
+  }
+
+  private async listCodex(scope:SessionScope,managed?:ReadonlySet<string>,limit=SESSION_LIST_LIMIT):Promise<SessionList> {
     const files = await this.codexStateFiles();
     const {sql, bindings} = directoryFilter('cwd', scope);
     const sessions: AgentSessionSummary[] = [];
@@ -263,16 +347,14 @@ export class DevelopmentAgentSessions {
       try {
         db = new Database(file, { readonly: true, fileMustExist: true, timeout: 200 });
         const columns = db.pragma('table_info(threads)') as { name: string }[];
-        // Filter before LIMIT: recent child tasks must not hide the resumable parent.
-        // Older stores lack source; plain CLI source strings are not JSON.
-        const resumable = columns.some(column => column.name === 'source')
-          ? "AND CASE WHEN json_valid(source) THEN json_type(source, '$.subagent') IS NULL ELSE 1 END"
-          : '';
+        const resumable=codexResumableCondition(columns);
+        const unowned=excludeManagedSessions(db,managed);
         const firstMessage = columns.some(column => column.name === 'first_user_message') ? 'first_user_message' : 'NULL AS first_user_message';
-        const rows = db.prepare(`SELECT id, cwd, title, ${firstMessage}, created_at, updated_at FROM threads WHERE ${sql} AND archived = 0 ${resumable} ORDER BY updated_at DESC LIMIT ${NATIVE_QUERY_LIMIT}`).all(...bindings) as Array<Record<string, unknown>>;
-        truncated ||= rows.length > SESSION_LIST_LIMIT;
+        const nativeName = columns.some(column => column.name === 'name') ? 'name' : 'NULL AS name';
+        const rows = db.prepare(`SELECT id, cwd, title, ${nativeName}, ${firstMessage}, created_at, updated_at FROM threads WHERE ${sql} AND archived = 0 AND ${resumable} ${unowned} ORDER BY updated_at DESC LIMIT ?`).all(...bindings,limit+1) as Array<Record<string, unknown>>;
+        truncated ||= rows.length>limit;
         for (const row of rows) {
-          const parsed = developmentAgentSessionSummarySchema.safeParse({ id:row.id, agent: 'codex', cwd:row.cwd, title: title(row.title ?? row.first_user_message, 'Codex Session'), created_at: timestamp(row.created_at), updated_at: timestamp(row.updated_at) });
+          const parsed = developmentAgentSessionSummarySchema.safeParse({ id:row.id, agent: 'codex', cwd:row.cwd, title: title(row.name ?? row.title ?? row.first_user_message, 'Codex Session'), created_at: timestamp(row.created_at), updated_at: timestamp(row.updated_at) });
           if (!parsed.success || seen.has(parsed.data.id)) continue;
           seen.add(parsed.data.id);
           sessions.push(parsed.data);
@@ -282,21 +364,21 @@ export class DevelopmentAgentSessions {
       } finally { db?.close(); }
     }
     sessions.sort((left, right) => right.updated_at - left.updated_at);
-    return { sessions: sessions.slice(0, SESSION_LIST_LIMIT), truncated: truncated || sessions.length > SESSION_LIST_LIMIT };
+    return {sessions:sessions.slice(0,limit),truncated:truncated||sessions.length>limit};
   }
 
-  private async listOpenCode(scope: SessionScope): Promise<SessionList> {
-    const file = join(this.opencodeDataDir, 'opencode.db');
+  private async listOpenCode(scope:SessionScope,managed?:ReadonlySet<string>,limit=SESSION_LIST_LIMIT):Promise<SessionList> {
     let db: Database.Database | undefined;
     try {
-      db = new Database(file, { readonly: true, fileMustExist: true, timeout: 200 });
+      db = new Database(this.openCodeDb, { readonly: true, fileMustExist: true, timeout: 200 });
       const {sql, bindings} = directoryFilter('directory', scope);
-      const rows = db.prepare(`SELECT id, title, time_created, time_updated, directory FROM session WHERE ${sql} AND (time_archived IS NULL OR time_archived = 0) ORDER BY time_updated DESC LIMIT ${NATIVE_QUERY_LIMIT}`).all(...bindings) as Array<Record<string, unknown>>;
+      const unowned=excludeManagedSessions(db,managed);
+      const rows = db.prepare(`SELECT id, title, time_created, time_updated, directory FROM session WHERE ${sql} AND (time_archived IS NULL OR time_archived = 0) ${unowned} ORDER BY time_updated DESC LIMIT ?`).all(...bindings,limit+1) as Array<Record<string, unknown>>;
       const sessions = rows.flatMap(row => {
         const parsed = developmentAgentSessionSummarySchema.safeParse({ id:row.id, agent: 'opencode', cwd:row.directory, title: title(row.title, 'OpenCode Session'), created_at: milliseconds(row.time_created), updated_at: milliseconds(row.time_updated) });
         return parsed.success ? [parsed.data] : [];
       });
-      return {sessions: sessions.slice(0, SESSION_LIST_LIMIT), truncated: rows.length > SESSION_LIST_LIMIT};
+      return {sessions:sessions.slice(0,limit),truncated:rows.length>limit};
     } catch {
       return {sessions: [], truncated: false};
     } finally { db?.close(); }

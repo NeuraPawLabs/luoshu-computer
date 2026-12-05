@@ -7,7 +7,7 @@ import type {NativeUnitLease} from './native-unit-registry.js';
 
 const execFile=promisify(execFileCallback);
 const unitNameSchema=/^luoshu-codex-[a-z0-9-]{1,90}$/u;
-export interface NativeSystemdSpec {executable:string;args:string[];cwd?:string;env?:NodeJS.ProcessEnv;unitName?:string;ownerToken?:string;lease?:NativeUnitLease}
+export interface NativeSystemdSpec {executable:string;args:string[];cwd?:string;env?:NodeJS.ProcessEnv;unitName?:string;ownerToken?:string;lease?:NativeUnitLease;agent?:NativeLaunch['agent']}
 export type NativeSystemdProcess=ChildProcessWithoutNullStreams&{confirmNativeExit:()=>Promise<void>};
 const unknownExit=()=>Object.assign(Error('Native systemd exit remains unconfirmed'),{code:'CODEX_RPC_UNKNOWN'});
 const delay=()=>new Promise<void>(resolve=>setTimeout(resolve,50));
@@ -29,7 +29,7 @@ export function spawnSystemdSupervisor(spec:NativeSystemdSpec):NativeSystemdProc
  if(!unitNameSchema.test(unitName))throw Error('Invalid transient native systemd unit name');
  const ownerToken=spec.lease?.ownerToken??spec.ownerToken??randomUUID(),authority=new NativeSystemdUnit({unitName,ownerToken});
  const {lease,...parameters}=spec;
- const launch=nativeLaunchSchema.safeParse({...parameters,unitName,ownerToken,cwd:spec.cwd??process.cwd(),env:nativeTargetEnvironment(spec.env)});
+ const launch=nativeLaunchSchema.safeParse({...parameters,unitName,ownerToken,cwd:spec.cwd??process.cwd(),env:nativeTargetEnvironment(spec.env,spec.agent)});
  if(!launch.success)throw Error('Invalid native launch specification');
  const child=spawnProcess(process.execPath,[...nativeModuleArguments('native-systemd-supervisor'),'--run'],{env:nativeControlEnvironment(process.env),detached:false,stdio:['pipe','pipe','pipe','ipc']});
  let committed=false,confirmation:Promise<void>|undefined,exited=false,released=false;
