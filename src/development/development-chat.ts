@@ -315,12 +315,21 @@ export class DevelopmentChat {
     return value;
   }
   private async cancel(id:string):Promise<ChatTurn> {
-    const turn=this.journal.cancelBeforeStart(id);
-    if (!activeTurn(turn.status)) return turn;
     const active=this.active.get(id);
-    if (!active) throw new ChatRequestError('The active turn belongs to another Worker process.');
-    await this.stop(active);
-    return this.require(id);
+    let turn=this.journal.cancelBeforeStart(id);
+    if (activeTurn(turn.status)) {
+      if (!active) throw new ChatRequestError('The active turn belongs to another Worker process.');
+      await this.stop(active);
+      turn=this.require(id);
+    } else if (turn.status==='unknown'&&active) {
+      await active.done;
+      turn=this.require(id);
+    }
+    if (turn.status!=='unknown') return turn;
+    const chat=this.journal.latestUnknownChat(id);
+    if (!chat) return this.require(id);
+    await this.journal.units.quiesce(chat);
+    return this.journal.confirmUnknownStopped(id);
   }
   private async stop(active:Active):Promise<void> {
     if (!active.stop) {

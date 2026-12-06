@@ -104,6 +104,25 @@ export class ChatJournal {
       return cancelled(id);
     }).immediate();
   }
+  latestUnknownChat(id:string):string|undefined {
+    const row=this.db.prepare(`SELECT target.chat_id FROM chat_turns target
+      WHERE target.id=? AND target.status='unknown' AND NOT EXISTS (
+        SELECT 1 FROM chat_turns newer WHERE newer.chat_id=target.chat_id AND newer.rowid>target.rowid
+      )`).get(id) as {chat_id:string}|undefined;
+    return row?.chat_id;
+  }
+  confirmUnknownStopped(id:string):ChatTurn {
+    return this.db.transaction(()=>{
+      const turn=this.read(id);
+      if (!turn) throw new ChatRequestError('Unknown development chat turn.');
+      if (turn.status!=='unknown') return turn;
+      const {interaction:_interaction,...previous}=turn;
+      const stopped:ChatTurn={...previous,status:'cancelled',error:'The native execution has stopped. Its original outcome could not be confirmed.'};
+      this.db.prepare("UPDATE chat_turns SET status='cancelled',snapshot=? WHERE id=? AND status='unknown'")
+        .run(JSON.stringify(stopped),id);
+      return stopped;
+    }).immediate();
+  }
   admit(command:ChatStart,verifiedSessionId?:string):{turn:ChatTurn;created:boolean} {
     return this.db.transaction(()=>{
       const existing=this.replay(command);
