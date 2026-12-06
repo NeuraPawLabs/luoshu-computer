@@ -1,6 +1,6 @@
 {
   "name": "luoshu-computer",
-  "version": "0.4.0",
+  "version": "0.7.0",
   "private": true,
   "license": "MIT",
   "type": "module",
@@ -11,7 +11,6 @@
     "build": "tsc -b",
     "lint": "tsc -b --pretty false",
     "test": "vitest run",
-    "worker": "tsx src/runtime/worker-main.ts",
     "computer": "tsx src/main.ts",
     "package": "node scripts/package-computer.mjs",
     "sign": "node scripts/sign-computer-release.mjs",
@@ -41,7 +40,6 @@
     "zod": "4.6.5"
   },
   "bin": {
-    "luoshu-computer": "dist/lib/main.js",
-    "luoshu-worker": "dist/lib/runtime/worker-main.js"
+    "luoshu-computer": "dist/lib/main.js"
   }
 }

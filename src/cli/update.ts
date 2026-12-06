@@ -1,33 +1,17 @@
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, readlink, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
-import { execFile, spawn } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import type { ComputerPaths } from './paths.js';
 import {updateComputerLauncher} from './launcher.js';
 
 const exec = promisify(execFile);
 type Release = { path: string; sha256: string; size: number };
-export interface UpdateResult { status: 'updated' | 'deferred' | 'current'; from?: string; to?: string; version?: string }
+export interface UpdateResult { status: 'updated' | 'current'; from?: string; to?: string; version?: string }
 
-type UpdateOptions = { paths: ComputerPaths; manifest: { version: string; releases: Record<string, Release> }; dev?: boolean; download: () => Promise<Uint8Array>; activeAttemptIds: () => string[] };
+type UpdateOptions = { paths: ComputerPaths; manifest: { version: string; releases: Record<string, Release> }; dev?: boolean; download: () => Promise<Uint8Array> };
 const receiptName = '.luoshu-release.json';
-
-// Serialize CLI and daemon updates. A crash releases flock; no stale PID lock.
-export async function applyComputerUpdate(options: UpdateOptions): Promise<UpdateResult> {
-  await mkdir(options.paths.root, {recursive:true,mode:0o700});
-  const lock = spawn('flock', ['--exclusive', '--timeout', '5', join(options.paths.root,'update.lock'), process.execPath, '-e', "process.stdout.write('locked');process.stdin.resume();"], {stdio:['pipe','pipe','ignore']});
-  const closed = new Promise<void>(done=>lock.once('close',()=>done()));
-  lock.stdin.on('error',()=>{});
-  try {
-    await new Promise<void>((accept,reject)=>{
-      lock.once('error',reject);
-      lock.stdout.once('data',()=>accept());
-      lock.once('close',()=>reject(Error('Another Computer update is in progress')));
-    });
-    return await installUpdate(options);
-  } finally {lock.stdin.end();await closed;}
-}
 
 async function installedRelease(paths:ComputerPaths) {
   let target:string;
@@ -45,16 +29,15 @@ async function installedRelease(paths:ComputerPaths) {
   return {target,name,version:receipt?.version??development?.[1]??name,sha256:receipt?.sha256};
 }
 
-async function installUpdate(options:UpdateOptions):Promise<UpdateResult> {
+// The caller holds the daemon lock through activation.
+export async function applyComputerUpdate(options: UpdateOptions): Promise<UpdateResult> {
   const release = options.manifest.releases['linux-x64'];
   if (!release) throw new Error('No Linux x64 Computer release is available');
   if(!/^\d[A-Za-z0-9.+_-]{0,119}$/.test(options.manifest.version))throw Error('Invalid Computer release version');
   if (!/^[a-f0-9]{64}$/.test(release.sha256)) throw new Error('Invalid release SHA-256');
   const installed=await installedRelease(options.paths),from=installed?.version;
   if (from === options.manifest.version && (!options.dev || installed?.sha256===release.sha256)) return { status: 'current', version: from };
-  if (options.activeAttemptIds().length) return { status: 'deferred', version: options.manifest.version };
   const bytes = await options.download();
-  if (options.activeAttemptIds().length) return { status: 'deferred', version: options.manifest.version };
   const actual = createHash('sha256').update(bytes).digest('hex');
   if (actual !== release.sha256) throw new Error('Computer release SHA-256 mismatch');
   await mkdir(options.paths.versions, { recursive: true, mode: 0o700 });
@@ -69,8 +52,6 @@ async function installUpdate(options:UpdateOptions):Promise<UpdateResult> {
     }
     await exec('tar',['-xzf',tempArchive,'-C',staging]);
     await writeFile(join(staging,receiptName),JSON.stringify({version:options.manifest.version,sha256:actual})+'\n',{mode:0o600});
-    // Recheck after unpacking as a new turn could have started during extraction.
-    if(options.activeAttemptIds().length)return {status:'deferred',version:options.manifest.version};
     const buildName=options.dev?`${options.manifest.version}-dev-${actual}`:options.manifest.version;
     let target=join(options.paths.versions,buildName);
     try{await rename(staging,target);}catch(error){

@@ -1,5 +1,4 @@
 import {PtyOutputBuffer} from './output-buffer.js';
-import type {CodexPermissions} from '../runtime/codex-permissions.js';
 import * as pty from 'node-pty';
 import {accessibleDirectory} from '../shared/local-path.js';
 import { access } from 'node:fs/promises';
@@ -10,7 +9,7 @@ import {DevelopmentAgentSessions,type DevelopmentAgentSessionOptions} from './ag
 import {linkDevelopmentHistory} from './session-history-link.js';
 import {openCodexNoticeBridge} from './codex-notice-bridge.js';
 import {CodexNoticeEvents,DevelopmentNotices,OpenCodeNoticeEvents} from './session-notices.js';
-import { agentIdSchema, type AgentId, type CodexSandboxMode, type DevelopmentResult, type DevelopmentSession } from '../protocol/index.js';
+import { agentIdSchema, type AgentId, type DevelopmentResult, type DevelopmentSession } from '../protocol/index.js';
 
 export interface DevelopmentOutput {session_id:string;sequence:number;data:string;session:DevelopmentSession}
 
@@ -21,24 +20,21 @@ type OpenCommand = Extract<import('../protocol/index.js').DevelopmentCommand, { 
 type ResumedSession = DevelopmentSession & {mode:'resume';engine_session_id:string};
 
 interface SessionRecord { spec: OpenCommand; session: ResumedSession; child: pty.IPty; output:PtyOutputBuffer; pendingOutput:string; readers:Set<()=>void>; flushTimer?:ReturnType<typeof setTimeout>; timer?:ReturnType<typeof setTimeout>; termination?:Promise<void>; exited:Promise<void>; createdAt: number; updatedAt: number; release: () => void; history:DevelopmentAgentSessions }
-export interface DevelopmentSessionOptions extends DevelopmentAgentSessionOptions { codexPermissions?:CodexPermissions; agentPaths?: Partial<Record<AgentId, string>>; maxSessions?: number; gitSshCommand?: string; leaseMs?: number | null; activeCount?: () => number; onOutput?: (event: DevelopmentOutput) => void; notices?:DevelopmentNotices; acquireTerminalWriter?:(session:DevelopmentSession)=>()=>void; }
+export interface DevelopmentSessionOptions extends DevelopmentAgentSessionOptions { agentPaths?: Partial<Record<AgentId, string>>; loadAgentPaths?:()=>Promise<Partial<Record<AgentId,string>>>; maxSessions?: number; gitSshCommand?: string; leaseMs?: number | null; activeCount?: () => number; onOutput?: (event: DevelopmentOutput) => void; notices?:DevelopmentNotices; acquireTerminalWriter?:(session:DevelopmentSession)=>()=>void; }
 
 export class DevelopmentSessions {
-  private readonly codexPermissions?:CodexPermissions;
   private readonly opening=new Map<string,{spec:OpenCommand;promise:Promise<Extract<DevelopmentResult,{action:'open'}>>}>();
   private closing=false;
   private readonly records = new Map<string, SessionRecord>();
   private readonly gitSshCommand?: string;
   private paths: Partial<Record<AgentId, string>>;
   private maxSessions: number;
-  private sandboxMode?:CodexSandboxMode;
   private readonly leaseMs: number | null;
   private activeCount: () => number;
   private onOutput?: (event: DevelopmentOutput) => void;
-  constructor(private readonly options: DevelopmentSessionOptions = {}) { this.codexPermissions=options.codexPermissions; this.gitSshCommand=options.gitSshCommand; this.paths = {...options.agentPaths}; this.maxSessions = options.maxSessions ?? 16; this.leaseMs = options.leaseMs === null ? null : options.leaseMs ?? LEASE_MS; this.activeCount = options.activeCount ?? (() => 0); this.onOutput = options.onOutput; }
+  constructor(private readonly options: DevelopmentSessionOptions = {}) { this.gitSshCommand=options.gitSshCommand; this.paths = {...options.agentPaths}; this.maxSessions = options.maxSessions ?? 16; this.leaseMs = options.leaseMs === null ? null : options.leaseMs ?? LEASE_MS; this.activeCount = options.activeCount ?? (() => 0); this.onOutput = options.onOutput; }
   setOutputSink(sink: (event: DevelopmentOutput) => void): void { this.onOutput = sink; }
   setExternalOccupancy(count:()=>number):void { this.activeCount=count; }
-  updateConfig(agentPaths: Partial<Record<AgentId,string>>, maxSessions: number, sandboxMode?:CodexSandboxMode): void { this.paths = {...agentPaths}; this.maxSessions = maxSessions; this.sandboxMode=sandboxMode; }
 
   open(command:OpenCommand, authorize:()=>void=()=>{}, environment:NodeJS.ProcessEnv=process.env):Promise<Extract<DevelopmentResult,{action:'open'}>> {
     const pending=this.opening.get(command.session_id);
@@ -53,10 +49,9 @@ export class DevelopmentSessions {
     if (existing) { if (JSON.stringify(existing.spec) !== JSON.stringify(command)) throw new Error('Session ID is already open with a different specification'); return { action: 'open', session: existing.session }; }
     if (this.occupied() >= this.maxSessions || this.activeCount() + this.occupied() >= this.maxSessions) throw new Error('Development session capacity is full');
     agentIdSchema.parse(command.agent);
-    const paths={...this.paths},sandboxMode=this.sandboxMode;
+    const paths=await this.options.loadAgentPaths?.()??this.paths;
     const executable = await resolveDevelopmentAgent(command.agent, paths, command.cwd, environment);
     const args = command.agent === 'codex' ? ['resume', command.engine_session_id] : ['--session', command.engine_session_id];
-    if(command.agent==='codex'&&(this.codexPermissions||sandboxMode)){const mode=sandboxMode??await this.codexPermissions!.mode();args.push('--sandbox',mode);if(mode==='danger-full-access')args.push('-c','approval_policy="never"');}
     const gitEnv=this.gitSshCommand?{GIT_SSH_COMMAND:this.gitSshCommand,GIT_SSH_VARIANT:'ssh'}:{};
     if(command.agent==='codex'&&this.gitSshCommand)args.push('-c','sandbox_workspace_write.network_access=true',...Object.entries(gitEnv).flatMap(([key,value])=>['-c',`shell_environment_policy.set.${key}=${JSON.stringify(value)}`]));
     const history=new DevelopmentAgentSessions({...this.options,cwd:command.cwd,environment});
@@ -106,6 +101,8 @@ export class DevelopmentSessions {
   read(id: string, after: number): Extract<DevelopmentResult, { action: 'read' }> {
     const record=this.require(id);this.flush(record);return{action:'read',session:record.session,...record.output.read(after)};
   }
+
+  agentForSession(id:string){return this.require(id).session.agent;}
 
   historySource(id:string,cwd:string,agent:AgentId) {
     const record=this.require(id);

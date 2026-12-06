@@ -2,7 +2,7 @@ import {createHash, generateKeyPairSync, sign} from 'node:crypto';
 import {expect, test} from 'vitest';
 import {PROTOCOL_VERSION} from '../../src/protocol/index.js';
 import {fetchComputerRelease} from '../../src/cli/releases.js';
-import {validateWorkerConfig} from '../../src/runtime/environment.js';
+import {validateComputerReleaseSource as validateWorkerConfig} from '../../src/cli/releases.js';
 
 function fixture(change: Record<string, unknown> = {}) {
   const keys = generateKeyPairSync('ed25519');
@@ -107,7 +107,7 @@ test('legacy configuration reads the unsigned Core mirror and checks archive siz
 });
 
 test('local configuration requires the independent source and key together',()=>{
-  const f=fixture();expect(validateWorkerConfig(f.config)).toEqual(f.config);
+  const f=fixture();expect(()=>validateWorkerConfig(f.config)).not.toThrow();
   const {release_public_key:_,...noKey}=f.config;const {release_url:__,...noUrl}=f.config;
   expect(()=>validateWorkerConfig(noKey)).toThrow(/together|key/i);expect(()=>validateWorkerConfig(noUrl)).toThrow(/together|URL/i);
 });
@@ -122,7 +122,7 @@ test.each(['http://downloads.test/computer','file:///computer','ftp://localhost/
 });
 
 test.each(['http://127.0.0.1:8080/computer','http://localhost:8080/computer','http://[::1]:8080/computer'])('accepts loopback HTTP feed %s',release_url=>{
-  expect(validateWorkerConfig({...fixture().config,release_url}).release_url).toBe(release_url);
+  expect(()=>validateWorkerConfig({...fixture().config,release_url})).not.toThrow();
 });
 
 test('rejects non-Ed25519 public keys',()=>{

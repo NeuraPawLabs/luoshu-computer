@@ -1,6 +1,6 @@
 # Release procedure
 
-Computer versions are independent of Engine. Current Computer builds use device protocol **v12** and target Linux x64 with systemd 254+ and cgroup v2. The earlier Computer releases `v0.3.0` and `v0.2.0` use v11 and v10 respectively.
+Computer versions are independent of Engine. Computer `v0.7.0` uses device protocol **v15** and targets Linux x64 with systemd 254+ and cgroup v2.
 
 ## One-time signing configuration
 
@@ -42,16 +42,16 @@ The release tool binds source and binary to the clean tagged Git snapshot and re
 ```sh
 curl -fsSL https://raw.githubusercontent.com/NeuraPawLabs/luoshu-computer/main/scripts/templates/install-github-computer.sh | sh
 luoshu-computer setup --server https://console.example --code '<pairing-code>' --name 'My computer'
+luoshu-computer stop
 luoshu-computer update
+luoshu-computer start
 ```
 
 The installer needs Linux x64, curl, OpenSSL with Ed25519 support, Python 3, tar and flock. It verifies the exact manifest bytes with the embedded public key **before downloading the archive**. It then checks protocol, platform, tag, digest, size and archive paths before activating the installed version. Verification failure preserves the old version and device identity.
 
-The installer saves the verified repository and public key in local `release-source.json`. Setup copies them into the device's local configuration. CLI and daemon updates use GitHub's latest formal release and repeat signature and archive checks. Downloads accept only HTTPS redirects to official GitHub release-asset domains. Unsigned releases are rejected, and active work defers updates.
+The installer saves the verified repository and public key in local `release-source.json`. Setup copies them into the device's local configuration. Updates using the GitHub feed use the latest formal release and repeat signature and archive checks. Downloads accept only HTTPS redirects to official GitHub release-asset domains. The updater rejects unsigned GitHub releases and requires the Computer service to be stopped.
 
-Use the installer from the matching signed v12 release when upgrading across protocol versions. Let active work finish, then install under the same OS user. The installer preserves the device identity and local state.
-
-Before starting the v12 services, remove the obsolete `roots` property from `development-state/development.json` and any `development_roots` and `development_roots_revision` properties from `state/config.json`. These paths are under the Computer data directory. Keep the enrollment and identity files in place. Restart the service with `luoshu-computer restart` and check `luoshu-computer status`.
+To move from 0.6.0 to 0.7.0, stop the service, install the matching signed release, then start the service. The existing device registration and local Agent session history stay in place.
 
 Custom static HTTPS feeds remain supported via `setup --release-url URL --release-key /trusted/public.pem`. A public key downloaded beside a release does not establish trust; the local pinned key is authoritative. Key rotation requires an explicit local change to that trust setting, rather than a manifest instructing clients to trust a different key.
 

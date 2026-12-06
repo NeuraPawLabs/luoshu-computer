@@ -1,22 +1,48 @@
-import { generateKeyPairSync, randomUUID } from 'node:crypto';
-import { access, chmod, mkdir, readdir, readFile, writeFile, rename } from 'node:fs/promises';
-import { constants } from 'node:fs';
-import { arch, platform } from 'node:os';
+import { createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID } from 'node:crypto';
+import { access, open, readdir, writeFile, rm } from 'node:fs/promises';
+import { constants, renameSync } from 'node:fs';
+import { arch, platform, userInfo } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { execFile } from 'node:child_process';
-import { agentIdSchema, idSchema, deviceObservationSchema, PROTOCOL_VERSION, type AgentId, type DeviceObservation, type DeviceServiceReport, codexSandboxModeSchema, type CodexSandboxMode } from '../protocol/index.js';
+import {z} from 'zod';
+import {nativeDevelopmentOriginSchema} from '../protocol/native-development.js';
+import {deviceObservationSchema, PROTOCOL_VERSION, type AgentId, type DeviceObservation } from '../protocol/index.js';
 import { COMPUTER_VERSION } from '../cli/version.js';
-import {assertSystemdUserAvailable} from '../engines/native-systemd-supervisor.js';
-import {lockWorkerConfig} from './config-lock.js';
+import {readDevelopmentEnvironment} from '../development/local-environment.js';
 import {validateComputerReleaseSource} from '../cli/releases.js';
 
 const execFileAsync = promisify(execFile);
 const TOOLS = { git: ['--version'], node: ['--version'], codex: ['--version'], opencode: ['--version'] } as const;
 
-export interface EnvironmentOptions { name: string; capacity: number; computerVersion?: string; probe?: (tool: keyof typeof TOOLS) => Promise<string | undefined>; agentPaths?: Partial<Record<AgentId,string>>; supervisorAvailable?:()=>Promise<boolean>; nativeAudit?:()=>Promise<'ready'|'login_required'|'permissions_unavailable'|'protocol_unsupported'>; services?: DeviceServiceReport[]; gitCredentials?: DeviceObservation['git_credentials'] }
-export interface WorkerConfig { release_repository?: string; release_url?: string; release_public_key?: string; worker_id: string; url: string; name: string; capacity: number; agent_paths?: Partial<Record<AgentId,string>>; maintenance_roots?: string[]; codex_sandbox?: CodexSandboxMode; codex_settings_revision?: string; worker_config_revision?: string }
-export interface WorkerIdentity { publicKey: string; privateKey: string }
+export interface EnvironmentOptions {
+  computerVersion?: string;
+  probe?: (tool: keyof typeof TOOLS) => Promise<string | undefined>;
+  agentPaths?: Partial<Record<AgentId, string>>;
+}
+
+const identitySchema = z.strictObject({publicKey: z.string(), privateKey: z.string()}).refine(identity => {
+  try {
+    const privateKey = createPrivateKey(identity.privateKey);
+    return privateKey.asymmetricKeyType === 'ed25519' &&
+      createPublicKey(privateKey).export({type: 'spki', format: 'pem'}) === identity.publicKey;
+  } catch { return false; }
+}, 'Invalid Ed25519 device identity');
+
+const agentPath = z.string().min(1).max(4096).startsWith('/').refine(path => !/[\x00-\x1f\x7f]/.test(path));
+const workerConfigSchema = z.object({
+  agent_paths: z.strictObject({codex:agentPath.optional(),opencode:agentPath.optional()}).optional(),
+  worker_id: z.uuid(),
+  owner_id: z.string().min(1).max(512),
+  binding_id: z.uuid(),
+  identity: identitySchema,
+  url: nativeDevelopmentOriginSchema,
+  release_url: z.string().optional(),
+  release_repository: z.string().optional(),
+  release_public_key: z.string().optional(),
+});
+export type WorkerConfig = z.infer<typeof workerConfigSchema>;
+export type WorkerIdentity = z.infer<typeof identitySchema>;
 
 async function defaultProbe(tool: keyof typeof TOOLS): Promise<string | undefined> {
   try { return (await execFileAsync(tool, TOOLS[tool], { timeout: 5_000, maxBuffer: 16_384 })).stdout.trim(); }
@@ -64,66 +90,78 @@ export async function buildEnvironmentReport(options: EnvironmentOptions): Promi
   const ids:AgentId[]=['codex','opencode'];
   const agents=ids.map(id=>({id,version:detected[id]??null,detected:Boolean(detected[id])}));
   const software=Object.entries(detected).map(([id,ver])=>({id,version:ver,detected:true}));
-  const services=(options.services??[]).map(service=>deviceObservationSchema.shape.services.element.parse(service));
-  const report={protocol_version:PROTOCOL_VERSION,report_revision:1,platform:{os:platform(),arch:arch(),computer_version:options.computerVersion??COMPUTER_VERSION},software,agents,services,git_credentials:options.gitCredentials??[]};
+  const report={protocol_version:PROTOCOL_VERSION,report_revision:1,platform:{os:platform(),arch:arch(),computer_version:options.computerVersion??COMPUTER_VERSION},software,agents};
   return deviceObservationSchema.parse(report);
 }
 
-export async function createIdentity(stateDir: string): Promise<WorkerIdentity> {
-  await mkdir(stateDir, { recursive: true, mode: 0o700 });
-  const path = `${stateDir}/identity.json`;
-  try { return JSON.parse(await readFile(path, 'utf8')) as WorkerIdentity; } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-  const pair = generateKeyPairSync('ed25519', { publicKeyEncoding: { type: 'spki', format: 'pem' }, privateKeyEncoding: { type: 'pkcs8', format: 'pem' } });
-  const identity = { publicKey: pair.publicKey, privateKey: pair.privateKey };
-  await writeFile(path, `${JSON.stringify(identity)}\n`, { mode: 0o600, flag: 'wx' });
-  await chmod(path, 0o600);
+export async function describeWorker(config: WorkerConfig): Promise<DeviceObservation> {
+  const home = userInfo().homedir;
+  const environment = await readDevelopmentEnvironment(home).catch(() => process.env);
+  const agentPaths = await resolveAgentPaths({agentPaths: config.agent_paths, envPath: environment.PATH});
+  const env = {...environment, PATH: agentEnvironmentPath(agentPaths, environment.PATH)};
+  return buildEnvironmentReport({probe: async tool => {
+    try {
+      const executable = agentPaths[tool as AgentId] ?? tool;
+      return (await execFileAsync(executable, TOOLS[tool], {cwd: home, env, timeout: 5_000, maxBuffer: 16_384})).stdout.trim();
+    } catch { return undefined; }
+  }});
+}
+
+export function createIdentity(): WorkerIdentity {
+  return generateKeyPairSync('ed25519', {
+    publicKeyEncoding: {type: 'spki', format: 'pem'}, privateKeyEncoding: {type: 'pkcs8', format: 'pem'},
+  });
+}
+
+async function writePrivateJson(path: string, value: unknown, signal?: AbortSignal): Promise<void> {
+  const temporary = `${path}.new-${randomUUID()}`;
+  try {
+    await writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, {mode: 0o600, flag: 'wx'});
+    signal?.throwIfAborted();
+    renameSync(temporary, path);
+  } finally { await rm(temporary, {force: true}); }
+}
+
+async function readPrivateJson(path: string): Promise<unknown> {
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const info = await file.stat();
+    if (!info.isFile() || info.uid !== process.getuid?.() || (info.mode & 0o077)) throw Error('Unsafe Worker config file');
+    return JSON.parse(await file.readFile('utf8'));
+  } finally { await file.close(); }
+}
+
+/** Caller holds the configuration lock. Keep a stable key if the join response is lost. */
+export async function enrollmentIdentity(stateDir: string, url: string): Promise<WorkerIdentity> {
+  const path = join(stateDir, 'enrollment-key.json');
+  const pending = await readPrivateJson(path).catch(error => {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  });
+  if (pending !== undefined) {
+    const saved = z.strictObject({url: nativeDevelopmentOriginSchema, identity: identitySchema}).parse(pending);
+    if (saved.url !== url) throw Error('Worker enrollment is already pending for another server');
+    return saved.identity;
+  }
+  const identity = createIdentity();
+  await writePrivateJson(path, {url, identity});
   return identity;
 }
 
-export async function saveWorkerConfig(stateDir: string, config: WorkerConfig): Promise<void> {
-  const release=await lockWorkerConfig(stateDir);
-  try{await writeWorkerConfig(stateDir,config);}finally{await release();}
+export async function clearEnrollmentIdentity(stateDir: string): Promise<void> {
+  await rm(join(stateDir, 'enrollment-key.json'), {force: true});
 }
 
-async function writeWorkerConfig(stateDir:string,config:WorkerConfig):Promise<void> {
-  config=validateWorkerConfig(config);
-  await mkdir(stateDir, { recursive: true, mode: 0o700 });
-  const temporary=`${stateDir}/config.json.new-${randomUUID()}`;await writeFile(temporary, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });await rename(temporary,`${stateDir}/config.json`);
-  await chmod(`${stateDir}/config.json`, 0o600);
+/** Caller holds the configuration lock. */
+export async function writeWorkerConfig(stateDir: string, config: WorkerConfig, signal?: AbortSignal): Promise<void> {
+  await writePrivateJson(join(stateDir, 'config.json'), validateWorkerConfig(config), signal);
 }
 
 export async function loadWorkerConfig(stateDir: string): Promise<WorkerConfig> {
-  return validateWorkerConfig(JSON.parse(await readFile(`${stateDir}/config.json`, 'utf8')));
+  return validateWorkerConfig(await readPrivateJson(join(stateDir, 'config.json')));
 }
 
-const configUpdates = new Map<string,Promise<unknown>>();
-export async function updateWorkerConfig(stateDir:string, update:(current:WorkerConfig)=>WorkerConfig):Promise<WorkerConfig> {
- const key=resolve(stateDir),previous=configUpdates.get(key)??Promise.resolve();
- const work=previous.catch(()=>{}).then(async()=>{
-  const release=await lockWorkerConfig(key);
-  try{const next=update(await loadWorkerConfig(key));await writeWorkerConfig(key,next);return next;}
-  finally{await release();}
- });
- configUpdates.set(key,work);
- try{return await work;}finally{if(configUpdates.get(key)===work)configUpdates.delete(key);}
-}
-
-export async function loadIdentity(stateDir: string): Promise<WorkerIdentity> {
-  return JSON.parse(await readFile(`${stateDir}/identity.json`, 'utf8')) as WorkerIdentity;
-}
-
-export function validateWorkerConfig(value:unknown):WorkerConfig {
- if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('Invalid Worker configuration');
- const config=value as Record<string,unknown>;
- if(Object.keys(config).some(k=>!['release_repository','release_url','release_public_key','worker_id','url','name','capacity','agent_paths','maintenance_roots','codex_sandbox','codex_settings_revision','worker_config_revision'].includes(k)))throw new Error('Incompatible Worker configuration; join again without local Agent authorization');
- validateComputerReleaseSource(config);
- if(config.codex_sandbox!==undefined)codexSandboxModeSchema.parse(config.codex_sandbox);
- if(config.codex_settings_revision!==undefined&&typeof config.codex_settings_revision!=='string')throw Error('Invalid Codex settings revision');
- idSchema.parse(config.worker_id);
- if(typeof config.url!=='string'||typeof config.name!=='string'||!config.name||config.name.length>100||!Number.isInteger(config.capacity)||Number(config.capacity)<1||Number(config.capacity)>16)throw new Error('Invalid Worker configuration');
- new URL(config.url);
- if(config.agent_paths!==undefined){if(!config.agent_paths||typeof config.agent_paths!=='object'||Array.isArray(config.agent_paths))throw new Error('Invalid agent paths');for(const [agent,path] of Object.entries(config.agent_paths)){agentIdSchema.parse(agent);if(typeof path!=='string'||!path||path.includes('\0'))throw new Error('Invalid agent path');}}
- if(config.worker_config_revision!==undefined&&typeof config.worker_config_revision!=='string')throw Error('Invalid Worker config revision');
- if(config.maintenance_roots!==undefined&&(!Array.isArray(config.maintenance_roots)||config.maintenance_roots.some(path=>typeof path!=='string'||!path.startsWith('/')||path.includes('\0'))))throw new Error('Invalid maintenance roots');
- return config as unknown as WorkerConfig;
+function validateWorkerConfig(value: unknown): WorkerConfig {
+  const config = workerConfigSchema.parse(value);
+  validateComputerReleaseSource(config);
+  return config;
 }

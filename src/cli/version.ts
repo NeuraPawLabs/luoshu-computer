@@ -1,1 +1,1 @@
-export const COMPUTER_VERSION = '0.4.0';
+export const COMPUTER_VERSION = '0.7.0';

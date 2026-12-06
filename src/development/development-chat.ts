@@ -22,6 +22,7 @@ interface ChatOptions {
   stateDir:string;
   binding:string;
   agentPaths?:Partial<Record<ChatAgent,string>>;
+  loadAgentPaths?:()=>Promise<Partial<Record<ChatAgent,string>>>;
   loadEnvironment:(cwd:string)=>Promise<NodeJS.ProcessEnv>;
   assertAuthorized?:()=>void;
   native?:(context:ChatAgentContext)=>ChatNativeAgent;
@@ -158,7 +159,7 @@ export class DevelopmentChat {
     if(command.agent==='codex')return {commands:[]};
     const environment=await this.environment(cwd);
     assertRequest();
-    const executable=await resolveDevelopmentAgent(command.agent,this.options.agentPaths??{},cwd,environment);
+    const executable=await resolveDevelopmentAgent(command.agent,await this.agentPaths(),cwd,environment);
     const lease=await this.journal.units.acquire(command.chat_id);
     try {
       await this.canonicalProject(cwd);
@@ -189,10 +190,12 @@ export class DevelopmentChat {
     try { return await this.options.loadEnvironment(path); }
     catch (error) { throw new ChatRequestError(errorText(error)); }
   }
+  private async agentPaths() { return this.options.loadAgentPaths?.() ?? this.options.agentPaths ?? {}; }
   private async detectAgents(cwd:string,environment:NodeJS.ProcessEnv):Promise<ChatAgent[]> {
+    const paths=await this.agentPaths();
     const agents=await Promise.all(chatAgentSchema.options.map(async agent=>{
       try {
-        await resolveDevelopmentAgent(agent,this.options.agentPaths??{},cwd,environment);
+        await resolveDevelopmentAgent(agent,paths,cwd,environment);
         return agent;
       } catch {return undefined;}
     }));
@@ -275,7 +278,7 @@ export class DevelopmentChat {
     try {
       assertCurrent();
       const environment=savedEnvironment??await this.environment(command.path);
-      const executable=await resolveDevelopmentAgent(command.agent,this.options.agentPaths??{},command.path,environment);
+      const executable=await resolveDevelopmentAgent(command.agent,await this.agentPaths(),command.path,environment);
       if (await this.directory(command.path)!==command.path) throw Error('The chat project changed during preparation.');
       assertCurrent();
       const context:ChatAgentContext={id:command.turn_id,chatId:command.chat_id,cwd:command.path,agent:command.agent,

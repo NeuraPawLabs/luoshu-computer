@@ -5,10 +5,6 @@ const agentIdSchema = z.enum(['codex', 'opencode']);
 const pathValue = z.string().min(1).max(4096);
 const dimensions = z.number().int().min(1).max(1000);
 const sessionId = idSchema;
-export const codexSandboxModeSchema = z.enum(['workspace-write', 'danger-full-access']);
-export type CodexSandboxMode = z.infer<typeof codexSandboxModeSchema>;
-export const codexSettingsStateSchema = z.object({mode:codexSandboxModeSchema, revision:z.string().max(100)}).strict();
-export type CodexSettingsState = z.infer<typeof codexSettingsStateSchema>;
 
 export const developmentSessionSchema = z.object({
   id: sessionId,
@@ -54,7 +50,6 @@ const openCommandSchema = z.object({
 }).strict();
 
 export const developmentCommandSchema = z.discriminatedUnion('action', [
-  z.object({action:z.literal('codex_settings')}).strict(),
   z.object({ action: z.literal('list'), path: pathValue.optional() }).strict(),
   z.object({ action: z.literal('repository'), path: pathValue }).strict(),
   z.object({ action: z.literal('agents'), path: pathValue }).strict(),
@@ -76,7 +71,6 @@ export const developmentCommandSchema = z.discriminatedUnion('action', [
 export type DevelopmentCommand = z.infer<typeof developmentCommandSchema>;
 
 export const developmentResultSchema = z.discriminatedUnion('action', [
-  z.object({action:z.literal('codex_settings'),state:codexSettingsStateSchema}).strict(),
   z.object({
     action: z.literal('repository'), path: pathValue, repository_path: pathValue,
     root_path: z.string().min(1).max(500), default_branch: z.string().min(1).max(200),

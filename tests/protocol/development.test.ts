@@ -79,17 +79,7 @@ test('Engine transport rejects native terminal output envelopes', () => {
   expect(protocol.workerMessageSchema.safeParse({ ...output, extra: true }).success).toBe(false);
 });
 
-test('v12 rejects the retired independent configuration write paths',()=>{
+test('v13 rejects the retired independent configuration write paths',()=>{
  for(const command of [{action:'roots'},{action:'roots_state'},{action:'roots_update',roots:[],revision:'11111111-1111-4111-8111-111111111111'}, {action:'codex_settings_update',mode:'danger-full-access',expected_revision:'r'}]) expect(protocol.developmentCommandSchema.safeParse(command).success).toBe(false);
  expect(protocol.serverMessageSchema.safeParse({type:'worker_config_read',request_id:'old'}).success).toBe(false);
-});
-
-test('v12 configuration separates desired and actual applied revisions',()=>{
- const config={name:'专用 Codex',capacity:4,agent_paths:{codex:'/opt/codex'},maintenance_roots:[],codex_sandbox:'danger-full-access'};
- const request={type:'device_configuration_request',request_id:'config_1',device_id:'device',connection_generation:2,expected_revision:'original',desired_revision:'next',config};
- expect(protocol.serverMessageSchema.safeParse(request).success).toBe(true);
- const state={desired_revision:'next',applied_revision:'next',desired:config,applied:config,status:'applied',error:null};
- expect(protocol.deviceConfigurationStateSchema.safeParse(state).success).toBe(true);
- for(const change of [{applied_revision:null},{applied:null},{applied_revision:'previous'},{applied:{...config,capacity:1}}])expect(protocol.deviceConfigurationStateSchema.safeParse({...state,...change}).success).toBe(false);
- for(const field of ['owner_id','url','private_key','state_dir','development_roots','development_policy']) expect(protocol.serverMessageSchema.safeParse({...request,config:{...config,[field]:'secret'}}).success).toBe(false);
 });

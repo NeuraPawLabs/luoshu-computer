@@ -7,7 +7,7 @@ const root=resolve(import.meta.dirname,'..'),target=join(root,'dist/runtime');
 const source=JSON.parse(readFileSync(join(root,'package.json'),'utf8'));
 const {scripts,devDependencies,...manifest}=source;
 manifest.scripts={start:'node dist/main.js'};
-manifest.bin={'luoshu-computer':'dist/main.js','luoshu-worker':'dist/runtime/worker-main.js'};
+manifest.bin={'luoshu-computer':'dist/main.js'};
 rmSync(target,{recursive:true,force:true});mkdirSync(target,{recursive:true});
 function copyCompiledSources(relative=''){
  for(const entry of readdirSync(join(root,'src',relative),{withFileTypes:true})){

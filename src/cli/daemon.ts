@@ -1,73 +1,77 @@
-import {CodexPermissions} from '../runtime/codex-permissions.js';
-import {gitSshCommand,startGitCredentialServer} from '../runtime/git-helper.js';
-import { WorkerClient } from '../runtime/client.js';
-import { Executor } from '../runtime/executor.js';
-import { agentEnvironmentPath, loadWorkerConfig, resolveAgentPaths, updateWorkerConfig } from '../runtime/environment.js';
-import {fetchComputerRelease} from './releases.js';
-import { applyComputerUpdate, confirmComputerUpdate } from './update.js';
-import { execFile } from 'node:child_process';
-import type { ComputerPaths } from './paths.js';
-import {runtimeMaintenance} from '../runtime/config-maintenance.js';
-import {codebasePreparation as createCodebasePreparation} from '../runtime/codebase-workspace.js';
-import {CheckpointStore} from '../runtime/checkpoints.js';
-import {WorkerDeliveryService} from '../runtime/delivery.js';
-import {WorkerConfigController} from '../runtime/config-controller.js';
+import {randomBytes} from 'node:crypto';
+import {describeWorker, loadWorkerConfig} from '../runtime/environment.js';
+import {WorkerClient} from '../runtime/client.js';
+import {tryLockWorkerDaemon} from '../runtime/config-lock.js';
+import {DevelopmentChat} from '../development/development-chat.js';
+import {createDevelopmentRelay} from '../development/development-relay.js';
+import {readDevelopmentEnvironment} from '../development/local-environment.js';
+import {OwnerAccess} from '../development/owner-access.js';
+import {startOwnerDevelopmentServer} from '../development/owner-server.js';
+import type {ComputerPaths} from './paths.js';
+import {assertWorkerEnrollment, assertWorkerStateDirectory} from './setup.js';
+import {confirmComputerUpdate} from './update.js';
 
-export async function runComputerDaemon(options: { paths: ComputerPaths }): Promise<void> {
-  const config = await loadWorkerConfig(options.paths.state);
-  const agentPaths = await resolveAgentPaths({ agentPaths: config.agent_paths, refreshMissing: true });
-  if (JSON.stringify(agentPaths) !== JSON.stringify(config.agent_paths ?? {})) {
-    await updateWorkerConfig(options.paths.state, current=>({ ...current, agent_paths: agentPaths }));
-  }
-  process.env.PATH = agentEnvironmentPath(agentPaths);
-  const codexPermissions=new CodexPermissions(options.paths.state);
-  const configController=new WorkerConfigController(options.paths.state);
-  const maintenance=runtimeMaintenance(options.paths.state,configController);
-  const ssh=gitSshCommand(options.paths.state);const codebasePreparation=createCodebasePreparation(options.paths.state,ssh);
-  const client:WorkerClient = new WorkerClient({ stateDir:options.paths.state, configController, codebasePreparation, serviceReports:()=>[executor.describe()], maintenance });
-  const checkpoints=new CheckpointStore(client.state.db);
-  const delivery=new WorkerDeliveryService({state:client.state,checkpoints,stateDir:options.paths.state,isExecutionActive:id=>client.state.activeAttemptIds().includes(id)});
-  for(const item of client.state.recoverInterrupted())client.state.appendEvent({type:'event',attempt_id:item.attemptId,lease_epoch:item.leaseEpoch,sequence:client.state.nextSequence(item.attemptId),event:{type:'unknown',reason:'Worker restarted without verified completion'}});
-  const gitHelper = await startGitCredentialServer(options.paths.state);
-  const executor = new Executor({
-    codexPermissions, gitSshCommand: ssh,
-    state: client.state,
-    stateDir: options.paths.state,
-    agentPaths,checkpoints,delivery,
-    emitLive: (id,epoch,text) => client.sendLiveProgress(id,epoch,text),
-    emit: async event => { client.state.appendEvent(event); await client.send(event).catch(() => undefined); },
-  });
-  configController.onApplied(config=>executor.updateConfig(config.agent_paths,config.codex_sandbox));
-  client.onRecovery=command=>delivery.handle(command);
-  client.onImported=ack=>delivery.markImported(ack.execution_id,ack.delivery_id,ack.package_sha256);
-  client.onOffer = () => true;
-  client.onStart = async (assignment, leaseMs) => { await executor.runAttempt(assignment, leaseMs); };
-  client.onCancel = async (id, reason) => { await executor.stop(id, reason); };
-  client.onLease = (id, epoch, leaseMs) => { executor.renewLease(id, epoch, leaseMs); };
-  let stopping = false;
-  let resolveShutdown!: () => void;
-  const shutdown = new Promise<void>(resolve => { resolveShutdown = resolve; });
-  const stop = async () => { if (stopping) return; stopping = true; try { await executor.stopAll('computer-shutdown'); await delivery.close(); await gitHelper.close(); client.stop(); } finally { resolveShutdown(); } };
-  process.once('SIGTERM', () => { void stop(); });
-  process.once('SIGINT', () => { void stop(); });
-  try{await client.connect();}catch(error){await gitHelper.close();client.stop();throw error;}
-  await confirmComputerUpdate(options.paths);
-  const checkUpdate = async () => {
+export async function runComputerDaemon({paths, signal}: {paths: ComputerPaths; signal?: AbortSignal}): Promise<void> {
+  if (process.getuid?.() === 0) throw Error('Run Computer as the owner account without sudo');
+  await assertWorkerStateDirectory(paths.state);
+  const unlock = await tryLockWorkerDaemon(paths.state);
+  if (!unlock) throw Error('Computer is already running or updating');
+  const stop = new AbortController();
+  const halt = () => stop.abort();
+  const shutdown = signal ? AbortSignal.any([stop.signal, signal]) : stop.signal;
+  process.once('SIGINT', halt);
+  process.once('SIGTERM', halt);
+  let access: OwnerAccess | undefined;
+  let native: Awaited<ReturnType<typeof startOwnerDevelopmentServer>> | undefined;
+  let confirmation: Promise<void> | undefined;
+  let relay: ReturnType<typeof createDevelopmentRelay> | undefined;
+  let chat: DevelopmentChat | undefined;
+  let client: WorkerClient | undefined;
+  let enrollmentTimer: ReturnType<typeof setInterval> | undefined;
+  try {
+    if (shutdown.aborted) return;
+    const config = await loadWorkerConfig(paths.state);
+    const enrollment = new OwnerAccess(paths.state);
+    access = enrollment;
+    const assertAuthorized = () => assertWorkerEnrollment(enrollment, config);
+    assertAuthorized();
+    enrollmentTimer = setInterval(() => {
+      try { assertAuthorized(); } catch { halt(); }
+    }, 1000).unref();
+    const loadAgentPaths = async () => {
+      const config = await loadWorkerConfig(paths.state);
+      assertAuthorized();
+      return config.agent_paths ?? {};
+    };
+    const workspace = new DevelopmentChat({
+      stateDir: paths.state, binding: config.binding_id, loadEnvironment: readDevelopmentEnvironment, loadAgentPaths, assertAuthorized,
+      publishOutput: batch => relay!.publishOutput(batch),
+    });
+    chat = workspace;
+    const relayToken=randomBytes(32).toString('base64url');
+    native = await startOwnerDevelopmentServer({
+      stateDir: paths.state, loadAgentPaths, relayToken,
+      acquireTerminalWriter: session => workspace.acquireTerminalWriter(session),
+      onNoticesChanged: () => relay?.noticesChanged(),
+    });
+    if (shutdown.aborted) return;
+    relay = createDevelopmentRelay({issuer: config.url, deviceId: config.worker_id, bindingId: config.binding_id,
+      listenerUrl: native.url, relayToken, chat: command => workspace.handle(command)});
+    client = new WorkerClient({
+      stateDir: paths.state, config, assertAuthorized, development: relay, describe: describeWorker,
+      onReady: () => { confirmation ??= confirmComputerUpdate(paths).catch(error => { console.error('Could not confirm Computer update:', error.message); }); },
+      onRevoked: halt,
+    });
+    client.start();
+    await new Promise<void>(resolve => shutdown.aborted ? resolve() : shutdown.addEventListener('abort', () => resolve(), {once: true}));
+  } finally {
+    clearInterval(enrollmentTimer);
+    process.off('SIGINT', halt);
+    process.off('SIGTERM', halt);
+    relay?.close();
     try {
-      const {manifest, download} = await fetchComputerRelease(config);
-      const result = await applyComputerUpdate({
-        paths: options.paths,
-        manifest,
-        download,
-        activeAttemptIds: () => [...delivery.activeRecoveryIds(), ...Array.from({ length: client.executionLoad() }, (_, index) => `execution-slot-${index}`)],
-      });
-      if (result.status === 'updated') {
-        await new Promise<void>((resolve, reject) => execFile('systemctl', ['--user', 'restart', 'luoshu-computer.service'], error => error ? reject(error) : resolve()));
-      }
-    } catch { /* keep the current version; doctor exposes update failures separately in a later pass */ }
-  };
-  void checkUpdate();
-  const updateTimer = setInterval(() => void checkUpdate(), 24 * 60 * 60 * 1000);
-  await shutdown;
-  clearInterval(updateTimer);
+      const results = await Promise.allSettled([client?.close(), chat?.close(), native?.close(), confirmation]);
+      for (const result of results) if (result.status === 'rejected') throw result.reason;
+    } finally { try { access?.close(); } finally { await unlock(); } }
+  }
 }

@@ -1,14 +1,15 @@
 import {createServer as createHttpServer, type IncomingMessage, type ServerResponse} from 'node:http';
 import {DevelopmentWriterConflict} from './workspace-writer.js';
-import type {AgentId} from '../protocol/index.js';
+import {agentIdSchema,type AgentId} from '../protocol/index.js';
 import {OwnerAccess} from './owner-access.js';
-import {DevelopmentService} from './service.js';
+import {DevelopmentService,AgentAccessDenied} from './service.js';
 import {DevelopmentKeyUnavailable, DevelopmentTicketVerifier} from './development-ticket.js';
 import {DevelopmentEnvironmentError,readDevelopmentEnvironment} from './local-environment.js';
 import type {DevelopmentSessionOptions} from './sessions.js';
 
-export type OwnerServerOptions = Pick<DevelopmentSessionOptions,'acquireTerminalWriter'> & {
+export type OwnerServerOptions = Pick<DevelopmentSessionOptions,'acquireTerminalWriter'|'loadAgentPaths'> & {
  stateDir:string;
+ relayToken?:string;
  agentPaths?:Partial<Record<AgentId,string>>; maxSessions?:number;
  shell?:string; environment?:NodeJS.ProcessEnv;
  onNoticesChanged?:()=>void;
@@ -39,7 +40,7 @@ export async function startOwnerDevelopmentServer(options:OwnerServerOptions):Pr
    }
    if(access.binding()?.generation!==generation)throw unauthorized();
    return new DevelopmentService({acquireTerminalWriter:options.acquireTerminalWriter,
-    agentPaths:options.agentPaths,maxSessions:options.maxSessions,leaseMs:null,onNoticesChanged:options.onNoticesChanged,
+    agentPaths:options.agentPaths,loadAgentPaths:options.loadAgentPaths,maxSessions:options.maxSessions,leaseMs:null,onNoticesChanged:options.onNoticesChanged,
     loadEnvironment:cwd=>readDevelopmentEnvironment(cwd,options)});
   });transitions=service;services.set(generation,service);}
   return service;
@@ -54,6 +55,7 @@ export async function startOwnerDevelopmentServer(options:OwnerServerOptions):Pr
    const binding = access.developmentBinding();
    if (!binding || origin === undefined) throw unauthorized();
    if (origin !== binding.issuer) throw new HttpFailure(403, 'Forbidden origin');
+   if(options.relayToken&&request.headers['x-luoshu-local-relay']!==options.relayToken)throw unauthorized();
    if(request.method!=='POST')throw new HttpFailure(405,'Method not allowed');
    if(closing)throw new HttpFailure(503,'Worker shutting down');
    if (accessRequest) {
@@ -78,13 +80,20 @@ export async function startOwnerDevelopmentServer(options:OwnerServerOptions):Pr
    if(!match)throw unauthorized();
    let authorization;try{authorization=access.authenticate(match[1]);}catch{throw unauthorized();}
    const body=await jsonBody(request);
+   let allowedAgents:ReadonlySet<AgentId>|undefined;
+   if(options.relayToken){
+    const raw=request.headers['x-luoshu-allowed-agents'];
+    if(typeof raw!=='string')throw unauthorized();
+    try{allowedAgents=new Set(agentIdSchema.array().max(2).parse(JSON.parse(raw)));}catch{throw unauthorized();}
+   }
    try{access.authenticate(match[1]);}catch{throw unauthorized();}
    const service=await getService(authorization.generation);
    // Re-check after body reads and async setup: local revocation wins before dispatch.
    try{access.authenticate(match[1]);}catch{throw unauthorized();}
    let result;
-   try{result=await service.handle(body,()=>{try{access.authenticate(match[1]);}catch{throw unauthorized();}});}catch(error){
+   try{result=await service.handle(body,()=>{try{access.authenticate(match[1]);}catch{throw unauthorized();}},allowedAgents);}catch(error){
     if(error instanceof HttpFailure)throw error;
+    if(error instanceof AgentAccessDenied)throw new HttpFailure(409,error.message);
     if(error instanceof DevelopmentWriterConflict)throw new HttpFailure(409,error.message);
     if(error instanceof DevelopmentEnvironmentError)throw new HttpFailure(422,error.message);
     throw new HttpFailure(400,'Native development command failed');

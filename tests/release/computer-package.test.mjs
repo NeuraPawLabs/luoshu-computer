@@ -22,7 +22,7 @@ test('computer package contains a Linux release and manifest digest', async () =
   const packagedVersion = execFileSync('tar', ['-xOzf', archive, './app/dist/cli/version.js'], { encoding: 'utf8' });
   const runtime = await import(`data:text/javascript,${encodeURIComponent(packagedVersion)}`);
   assert.equal(runtime.COMPUTER_VERSION, manifest.version);
-  assert.equal(manifest.protocol_version, 12);
+  assert.equal(manifest.protocol_version, 15);
   assert.equal(manifest.releases['linux-x64'].sha256.length, 64);
   assert.ok(existsSync(join(root, 'dist/computer', manifest.releases['linux-x64'].path.replace(/^\/computer\//, ''))));
   const listing = execFileSync('tar', ['-tzf', join(root, 'dist/computer', manifest.releases['linux-x64'].path.replace(/^\/computer\//, ''))], { encoding: 'utf8' });
@@ -48,7 +48,7 @@ test('the generated release activates a different installed version', async () =
   try {
     mkdirSync(join(paths.versions, '0.1.2'), { recursive: true });
     symlinkSync(join(paths.versions, '0.1.2'), paths.current);
-    const result = await applyComputerUpdate({ paths, manifest, activeAttemptIds: () => [], download: async () => readFileSync(join(computerRoot, manifest.releases['linux-x64'].path.replace(/^\/computer\//, ''))) });
+    const result = await applyComputerUpdate({ paths, manifest, download: async () => readFileSync(join(computerRoot, manifest.releases['linux-x64'].path.replace(/^\/computer\//, ''))) });
     assert.deepEqual(result, { status: 'updated', from: '0.1.2', to: manifest.version });
     assert.equal(readlinkSync(paths.current), join(paths.versions, manifest.version));
     assert.ok(existsSync(join(paths.current, 'bin/luoshu-computer')));
@@ -79,10 +79,12 @@ test('installer consumes a signed manifest with a pinned public key and activate
     assert.equal(existsSync(join(home, '.local/bin/luoshu-computer')), true);
     assert.equal(existsSync(join(home, '.local/share/luoshu-computer/current/runtime/node')), true);
     const state = join(home, '.local/share/luoshu-computer/state');
-    mkdirSync(state, { recursive: true });
-    writeFileSync(join(state, 'config.json'), JSON.stringify({ worker_id: 'worker_1', url: 'http://127.0.0.1:8080', name: 'desk', capacity: 1 }));
+    mkdirSync(state, { recursive: true, mode: 0o700 });
+    const {createIdentity,writeWorkerConfig}=await import('../../dist/lib/runtime/environment.js');
+    const workerId='11111111-1111-4111-8111-111111111111';
+    await writeWorkerConfig(state, {worker_id:workerId,owner_id:'owner',binding_id:workerId,identity:createIdentity(),url:'http://127.0.0.1:8080',name:'desk',capacity:1});
     const status = await exec(join(home, '.local/bin/luoshu-computer'), ['status'], { env: { ...process.env, HOME: home }, timeout: 30_000 });
-    assert.equal(JSON.parse(status.stdout).worker_id, 'worker_1');
+    assert.equal(JSON.parse(status.stdout).worker_id, workerId);
     const installed=readlinkSync(join(home,'.local/share/luoshu-computer/current'));
     signature.fill(0);
     await assert.rejects(exec('sh',[join(computerRoot,'install.sh')],{env:{...process.env,HOME:home,LUOSHU_RELEASE_KEY:keyPath,LUOSHU_BASE_URL:`http://127.0.0.1:${address.port}`},timeout:30000}),/signature verification failed/);
@@ -105,7 +107,7 @@ test('generated package refreshes the same version explicitly and then skips ide
   const paths={root:installRoot,state:join(installRoot,'state'),versions:join(installRoot,'versions'),current:join(installRoot,'current'),executable:join(installRoot,'bin/luoshu-computer'),service:join(installRoot,'service')};
   try{
     const original=join(paths.versions,manifest.version);mkdirSync(original,{recursive:true});writeFileSync(join(original,'old-build.txt'),'keep');symlinkSync(original,paths.current);
-    const options={paths,manifest,dev:true,activeAttemptIds:()=>[],download:async()=>readFileSync(join(computerRoot,manifest.releases['linux-x64'].path.replace(/^\/computer\//,'')))};
+    const options={paths,manifest,dev:true,download:async()=>readFileSync(join(computerRoot,manifest.releases['linux-x64'].path.replace(/^\/computer\//,'')))};
     assert.equal((await applyComputerUpdate(options)).status,'updated');
     assert.ok(existsSync(join(paths.current,'runtime/node')));assert.ok(existsSync(join(original,'old-build.txt')));
     assert.equal(readFileSync(join(paths.root,'rollback-version'),'utf8'),original);

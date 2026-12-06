@@ -22,29 +22,13 @@ test('development updates opt in to build checks without adding flags to other c
 
 test('parses stable product commands and rejects removed local authorization flags', () => {
   expect(parseComputerCommand(['setup', '--server', 'https://luoshu.test', '--code', 'secret', '--name', 'desk'])).toEqual({
-    command: 'setup', server: 'https://luoshu.test', code: 'secret', name: 'desk',
+    command: 'setup', server: 'https://luoshu.test', code: 'secret', name: 'desk', releaseUrl:undefined, releaseKey:undefined,
   });
-  expect(parseComputerCommand(['connect-tasks', '--server', 'https://luoshu.test', '--code', 'secret', '--maintenance-root', '/home/alice/src/luoshu'])).toEqual({
-    command: 'connect-tasks', server: 'https://luoshu.test', code: 'secret', maintenanceRoot: '/home/alice/src/luoshu',
-  });
-  expect(parseComputerCommand(['connect-tasks', '--server', 'https://luoshu.test', '--code', 'secret', '--capacity', '4'])).toEqual({
-    command: 'connect-tasks', server: 'https://luoshu.test', code: 'secret', capacity: 4,
-  });
-  expect(() => parseComputerCommand(['connect-tasks', '--server', 'https://luoshu.test', '--code', 'secret', '--capacity', '0'])).toThrow(/capacity/i);
-  expect(() => parseComputerCommand(['connect-tasks', '--server', 'https://luoshu.test', '--code', 'secret', '--capacity', '17'])).toThrow(/capacity/i);
-  expect(() => parseComputerCommand(['connect-tasks', '--server', 'https://luoshu.test', '--code', 'secret', '--maintenance-root', '../repo'])).toThrow(/absolute/i);
   expect(() => parseComputerCommand(['setup', '--agents', 'codex'])).toThrow(/Unknown/);
   expect(parseComputerCommand(['start'])).toEqual({ command: 'start' });
   expect(parseComputerCommand(['stop'])).toEqual({ command: 'stop' });
   expect(parseComputerCommand(['restart'])).toEqual({ command: 'restart' });
   expect(() => parseComputerCommand(['stop', '--purge'])).toThrow(/Unknown/);
-});
-
-test('task connection accepts an explicit Codex permission mode and rejects unsupported modes',()=>{
- const base=['connect-tasks','--server','https://luoshu.test','--code','secret'];
- expect(parseComputerCommand([...base,'--codex-sandbox','danger-full-access'])).toMatchObject({codexSandbox:'danger-full-access'});
- expect(parseComputerCommand([...base,'--codex-sandbox','workspace-write'])).toMatchObject({codexSandbox:'workspace-write'});
- expect(()=>parseComputerCommand([...base,'--codex-sandbox','anything'])).toThrow();
 });
 
 test('setup accepts a local release key file only together with a directory feed URL',()=>{

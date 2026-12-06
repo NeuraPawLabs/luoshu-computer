@@ -6,7 +6,7 @@ import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {afterEach,expect,test,vi} from 'vitest';
 import {PROTOCOL_VERSION} from '../../src/protocol/index.js';
-import {saveWorkerConfig} from '../../src/runtime/environment.js';
+import {saveWorkerConfig} from '../helpers/worker-config.js';
 import {runComputerCli} from '../../src/cli/index.js';
 import type {ComputerPaths} from '../../src/cli/paths.js';
 
@@ -23,6 +23,7 @@ async function fixture(){
  const archiveFile=join(root,'release.tar.gz');await promisify(execFile)('tar',['-czf',archiveFile,'-C',join(root,'source'),'.']);const archive=await readFile(archiveFile);
  await mkdir(join(paths.versions,'0.1.0'),{recursive:true});await symlink(join(paths.versions,'0.1.0'),paths.current);
  const keys=generateKeyPairSync('ed25519'),manifest=Buffer.from(JSON.stringify({version:'0.2.0',protocol_version:PROTOCOL_VERSION,releases:{'linux-x64':{path:'/computer/releases/0.2.0/linux-x64.tar.gz',sha256:createHash('sha256').update(archive).digest('hex'),size:archive.length}}}));
+ await mkdir(paths.state,{mode:0o700});
  await saveWorkerConfig(paths.state,{worker_id:'worker_1',url:'https://core.test',name:'desk',capacity:1,release_url:'https://downloads.test/computer',release_public_key:keys.publicKey.export({type:'spki',format:'pem'}).toString()});
  const bodies=new Map([['https://downloads.test/computer/manifest.json',manifest],['https://downloads.test/computer/manifest.sig',sign(null,manifest,keys.privateKey)],['https://downloads.test/computer/releases/0.2.0/linux-x64.tar.gz',archive]]),requests:string[]=[];
  vi.stubGlobal('fetch',async(input:RequestInfo|URL,init?:RequestInit)=>{const url=String(input);requests.push(url);expect(init?.redirect).toBe('error');const bytes=bodies.get(url);return bytes?new Response(bytes):new Response('missing',{status:404});});
