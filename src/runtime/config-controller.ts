@@ -4,23 +4,16 @@ import {createHash, randomUUID} from 'node:crypto';
 import {redact} from '../shared/security.js';
 import {deviceConfigurationStateSchema,deviceMutableConfigurationSchema,type DeviceConfigurationState,type DeviceMutableConfiguration} from '../protocol/index.js';
 import {loadWorkerConfig,saveWorkerConfig,updateWorkerConfig,type WorkerConfig} from './environment.js';
-import {validateDevelopmentRoots} from '../development/root-policy.js';
+import {validateMaintenanceRoots} from '../maintenance/roots.js';
 
 export function mutableConfig(config: WorkerConfig): DeviceMutableConfiguration {
-  const roots=config.development_roots;
-  const development_policy=roots===undefined?{mode:'home' as const,roots:[] as []}:roots.length===0?{mode:'disabled' as const,roots:[] as []}:{mode:'custom' as const,roots:roots as [string,...string[]]};
-  return deviceMutableConfigurationSchema.parse({name:config.name,capacity:config.capacity,agent_paths:config.agent_paths??{},development_policy,maintenance_roots:config.maintenance_roots??[],codex_sandbox:config.codex_sandbox??'workspace-write'});
+  return deviceMutableConfigurationSchema.parse({name:config.name,capacity:config.capacity,agent_paths:config.agent_paths??{},maintenance_roots:config.maintenance_roots??[],codex_sandbox:config.codex_sandbox??'workspace-write'});
 }
 function revisionOf(config:WorkerConfig,value:DeviceMutableConfiguration):string{return createHash('sha256').update(JSON.stringify([config.worker_config_revision??'',value])).digest('hex');}
 function stateOf(config:WorkerConfig):DeviceConfigurationState{const value=mutableConfig(config),revision=config.worker_config_revision??`local-${revisionOf(config,value)}`;return{desired_revision:revision,applied_revision:revision,desired:value,applied:value,status:'applied',error:null};}
 function errorMessages(error:Error):string[]{return error instanceof AggregateError?[...error.errors].flatMap(cause=>errorMessages(cause instanceof Error?cause:new Error(String(cause)))):[error.message];}
 function localPatch(current:WorkerConfig,config:DeviceMutableConfiguration,revision:string):WorkerConfig {
-  const {development_policy,...rest}=config;
-  const next:WorkerConfig={...current,name:rest.name,capacity:rest.capacity,agent_paths:rest.agent_paths,maintenance_roots:rest.maintenance_roots,codex_sandbox:rest.codex_sandbox,worker_config_revision:revision,development_roots_revision:revision,codex_settings_revision:revision};
-  if(development_policy.mode==='custom')next.development_roots=[...development_policy.roots];
-  else if(development_policy.mode==='disabled')next.development_roots=[];
-  else delete next.development_roots;
-  return next;
+  return {...current,...config,worker_config_revision:revision,codex_settings_revision:revision};
 }
 export class WorkerConfigController {
   private readonly listeners=new Set<(config:DeviceMutableConfiguration,revision:string)=>void|Promise<void>>();
@@ -45,8 +38,7 @@ export class WorkerConfigController {
     try{
       if(!desiredRevision)throw Error('Missing desired revision');
       const config=deviceMutableConfigurationSchema.parse(request.config);
-      if(config.development_policy.mode==='custom')validateDevelopmentRoots([...config.development_policy.roots]);
-      validateDevelopmentRoots(config.maintenance_roots);
+      await validateMaintenanceRoots(config.maintenance_roots);
       for(const [agent,path] of Object.entries(config.agent_paths))if(path){if(!(await stat(path)).isFile())throw Error(`${agent} executable is not a file: ${path}`);await access(path,constants.X_OK).catch(()=>{throw Error(`${agent} executable is not available: ${path}`);});}
       before=await loadWorkerConfig(this.stateDir);previous=await this.stateFor(before);
       const expectedApplied=previous.applied_revision??previous.desired_revision;

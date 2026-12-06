@@ -4,7 +4,6 @@ import {join} from 'node:path';
 import {runTaskWorkspace,type TaskWorkspaceInput} from './task-workspace.js';
 import type {CodexPermissions} from './codex-permissions.js';
 import type {CodexSandboxMode} from '../protocol/index.js';
-import {DevelopmentRootPolicy} from '../development/root-policy.js';
 import { runCodex, type CodexResult } from './codex.js';
 import { WorkerState } from './state.js';
 import type { Assignment, ExecutionResult, WorkerEvent, AgentId, DeviceServiceReport } from '../protocol/index.js';
@@ -18,7 +17,7 @@ import {WorkerDeliveryService} from './delivery.js';
 
 type AdapterInput={sandboxMode?:CodexSandboxMode;cwd:string;prompt:string;signal:AbortSignal;onProgress?:(text:string)=>void;onSession?:(id:string)=>void;executable?:string;env?:Record<string,string>};
 type AdapterResult=CodexResult|OpenCodeResult;
-export interface ExecutorOptions {taskWorkspace?:(input:TaskWorkspaceInput)=>Promise<CodexResult>;codexPermissions?:CodexPermissions;state:WorkerState;stateDir:string;emit:(event:WorkerEvent)=>Promise<void>|void;emitLive?:(attemptId:string,leaseEpoch:number,text:string)=>Promise<void>|void;agents?:Partial<Record<AgentId,(input:AdapterInput)=>Promise<AdapterResult>>>;agentPaths?:Partial<Record<AgentId,string>>;gitSshCommand?:string;developmentRoots?:string[];rootPolicy?:DevelopmentRootPolicy;leaseGraceMs?:number;checkpoints?:CheckpointStore;delivery?:WorkerDeliveryService;}
+export interface ExecutorOptions {taskWorkspace?:(input:TaskWorkspaceInput)=>Promise<CodexResult>;codexPermissions?:CodexPermissions;state:WorkerState;stateDir:string;emit:(event:WorkerEvent)=>Promise<void>|void;emitLive?:(attemptId:string,leaseEpoch:number,text:string)=>Promise<void>|void;agents?:Partial<Record<AgentId,(input:AdapterInput)=>Promise<AdapterResult>>>;agentPaths?:Partial<Record<AgentId,string>>;gitSshCommand?:string;leaseGraceMs?:number;checkpoints?:CheckpointStore;delivery?:WorkerDeliveryService;}
 export class Executor {
  private readonly taskWorkspace:typeof runTaskWorkspace;
  private readonly codexPermissions?:CodexPermissions;
@@ -31,14 +30,13 @@ export class Executor {
  private agentPaths:NonNullable<ExecutorOptions['agentPaths']>;
  private readonly leaseGraceMs:number;
  private readonly gitSshCommand?:string;
- private readonly rootPolicy:DevelopmentRootPolicy;
  private readonly controllers=new Map<string,AbortController>();
  private readonly epochs=new Map<string,number>();
  private readonly timers=new Map<string,ReturnType<typeof setTimeout>>();
  private readonly completions=new Map<string,Promise<ExecutionResult>>();
  private readonly checkpoints:CheckpointStore;
  readonly delivery:WorkerDeliveryService;
- constructor(options:ExecutorOptions){this.taskWorkspace=options.taskWorkspace??runTaskWorkspace;this.codexPermissions=options.codexPermissions;this.state=options.state;this.stateDir=options.stateDir;this.emit=options.emit;this.emitLive=options.emitLive??(()=>undefined);this.agents={codex:runCodex,opencode:runOpenCode,...options.agents};this.agentPaths={...options.agentPaths};this.gitSshCommand=options.gitSshCommand;this.rootPolicy=options.rootPolicy??new DevelopmentRootPolicy({roots:options.developmentRoots});this.leaseGraceMs=options.leaseGraceMs??2000;this.checkpoints=options.checkpoints??new CheckpointStore(this.state.db);this.delivery=options.delivery??new WorkerDeliveryService({state:this.state,checkpoints:this.checkpoints,stateDir:this.stateDir,isExecutionActive:id=>this.state.activeAttemptIds().includes(id)});}
+ constructor(options:ExecutorOptions){this.taskWorkspace=options.taskWorkspace??runTaskWorkspace;this.codexPermissions=options.codexPermissions;this.state=options.state;this.stateDir=options.stateDir;this.emit=options.emit;this.emitLive=options.emitLive??(()=>undefined);this.agents={codex:runCodex,opencode:runOpenCode,...options.agents};this.agentPaths={...options.agentPaths};this.gitSshCommand=options.gitSshCommand;this.leaseGraceMs=options.leaseGraceMs??2000;this.checkpoints=options.checkpoints??new CheckpointStore(this.state.db);this.delivery=options.delivery??new WorkerDeliveryService({state:this.state,checkpoints:this.checkpoints,stateDir:this.stateDir,isExecutionActive:id=>this.state.activeAttemptIds().includes(id)});}
   describe():DeviceServiceReport { const agent=this.agentPaths.codex?'codex':this.agentPaths.opencode?'opencode':null; return {id:'task-execution',type:'task_execution',version:'1',agent_id:agent,status:agent?'ready':'unavailable',reason:agent?null:'agent_not_detected',features:agent?['task_scope','live_progress']:[]}; }
  async runAttempt(assignment:Assignment,leaseMs:number):Promise<ExecutionResult>{
   const existing=this.completions.get(assignment.attempt_id);if(existing)return existing;
@@ -47,14 +45,12 @@ export class Executor {
  private async execute(assignment:Assignment,leaseMs:number):Promise<ExecutionResult>{
   const {attempt_id:id,lease_epoch:epoch,agent}=assignment;
   const executable=this.agentPaths[agent],configuredSandboxMode=this.sandboxMode;
-  const allowedRoots=this.rootPolicy.roots();
   const controller=new AbortController();this.controllers.set(id,controller);this.epochs.set(id,epoch);this.renewLease(id,epoch,leaseMs);
   const emit=(event:WorkerEvent['event'])=>this.emit({type:'event',attempt_id:id,lease_epoch:epoch,sequence:this.state.nextSequence(id),event});
   const clearExecutionDeadline=scheduleDeadline(budgetDeadline(Date.now(),assignment.timeout_seconds===null?null:assignment.timeout_seconds*1000),()=>controller.abort('execution-timeout'));
   let result:ExecutionResult;let codebaseWorkspace:CodebaseWorkspace|undefined;
-  let agentStarted=false;let releaseRoots=()=>{};
+  let agentStarted=false;
   try{
-   releaseRoots=this.rootPolicy.acquire(`task:${id}`,'task',assignment.codebases.flatMap(item=>item.source.kind==='local'?[item.source.path]:[]),async()=>{await this.stop(id,'directory-access-removed');});
    this.checkpoints.begin(assignment);
    if(this.checkpoints.read(id)?.evidence)throw new Error('Execution already completed; use delivery recovery');
    if(assignment.permission_scope&&agent!=='codex')throw Error('Task workspace scope is unavailable for this Agent');
@@ -62,7 +58,7 @@ export class Executor {
    await emit({type:'started'});
    if(sandboxMode==='danger-full-access'&&assignment.codebases.some(item=>item.access_mode==='read'))throw Error('完全访问模式不能保证只读 Codebase 隔离，请改用工作区沙箱，或调整本次 Codebase 授权');
    const workspace=await prepareWorkspace({stateDir:this.stateDir,attemptId:id,inputFiles:assignment.input_files});
-   if(assignment.codebases.length){if(!assignment.run_id)throw new Error('Codebase Run ID is required');if(assignment.codebases.some(item=>item.access_mode==='read')&&agent!=='codex')throw new Error('Read Codebase isolation is unavailable for this Agent');codebaseWorkspace=await prepareCodebaseWorkspace({stateDir:this.stateDir,workspaceId:assignment.run_id,codebases:assignment.codebases,allowedRoots,gitSshCommand:this.gitSshCommand});}
+   if(assignment.codebases.length){if(!assignment.run_id)throw new Error('Codebase Run ID is required');if(assignment.codebases.some(item=>item.access_mode==='read')&&agent!=='codex')throw new Error('Read Codebase isolation is unavailable for this Agent');codebaseWorkspace=await prepareCodebaseWorkspace({stateDir:this.stateDir,workspaceId:assignment.run_id,codebases:assignment.codebases,gitSshCommand:this.gitSshCommand});}
    const taskResults=assignment.permission_scope==='task_workspace'&&codebaseWorkspace?new TaskCodebaseResults(this.state.db):undefined;
    if(taskResults)await taskResults.prepare(assignment,codebaseWorkspace!,()=>controller.signal.throwIfAborted());
    if(controller.signal.aborted)throw new Error('Execution cancelled during workspace preparation');
@@ -100,7 +96,6 @@ export class Executor {
     result={status:controller.signal.aborted?'cancelled':'failed',summary:'Execution failed',checks:[],agent,error:message,codebases:[]};
    }
   }finally{
-   releaseRoots();
    clearExecutionDeadline();const timer=this.timers.get(id);if(timer)clearTimeout(timer);
    this.timers.delete(id);this.controllers.delete(id);this.epochs.delete(id);
   }

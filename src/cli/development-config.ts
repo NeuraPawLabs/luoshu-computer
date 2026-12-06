@@ -11,7 +11,6 @@ const configSchema = z.object({
   owner_id: z.string().min(1).max(512),
   binding_id: z.uuid(),
   name: z.string().trim().min(1).max(100),
-  roots: z.array(z.string().min(1).max(4096).startsWith('/')).min(1).max(32),
   release_url: z.string().optional(),
   release_repository: z.string().optional(),
   release_public_key: z.string().optional(),

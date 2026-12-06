@@ -7,7 +7,7 @@ import {z} from 'zod';
 import {codebaseAssignmentSchema,nativeCodebaseSpecsSchema,nativeCodebaseReceiptsSchema,type NativeCodebaseSpec,type CodebaseAssignment,type NativeCodebaseReceipt} from '../protocol/index.js';
 export {nativeCodebaseSpecsSchema,type NativeCodebaseSpec} from '../protocol/index.js';
 import {resolveCodebaseAssignments,prepareCodebaseWorkspace,existingCodebaseWorkspace,collectCodebaseResults,type CodebaseWorkspace} from '../runtime/codebase-workspace.js';
-import {containsDirectory} from '../development/root-policy.js';
+import {accessibleDirectory} from '../shared/local-path.js';
 import {NativeCodebaseCommits} from './native-codebase-commit.js';
 import {NativeCodebaseWorkspaceOwners,type NativeCodebaseWorkspaceIdentity} from './native-codebase-workspace-owners.js';
 import {withOutputRoot} from '../runtime/files.js';
@@ -33,7 +33,7 @@ export class NativeCodebases {
  private readonly collecting=new Map<string,number>();
  private readonly commits:NativeCodebaseCommits;
  private readonly owners:NativeCodebaseWorkspaceOwners;
- constructor(private db:Database.Database,private options:{stateDir:string;allowedRoots:()=>string[];gitSshCommand?:string;isPreparationCancelled?:(identity:Identity)=>boolean}){
+ constructor(private db:Database.Database,private options:{stateDir:string;gitSshCommand?:string;isPreparationCancelled?:(identity:Identity)=>boolean}){
   db.exec(`CREATE TABLE IF NOT EXISTS assistant_native_codebases(
    run_id TEXT PRIMARY KEY,session_id TEXT NOT NULL,submission_id TEXT NOT NULL UNIQUE,
    specs_json TEXT NOT NULL,assignments_json TEXT,state TEXT NOT NULL)`);
@@ -55,9 +55,8 @@ export class NativeCodebases {
    assertCurrent();
    if(spec.source.kind==='local'){
     const path=spec.source.path;
-    if(!isAbsolute(path)||resolve(path)!==path||await realpath(path)!==path)throw Error('Native Codebase source path must be canonical');
-    assertCurrent();const roots=await Promise.all(this.options.allowedRoots().map(p=>realpath(p)));assertCurrent();
-    if(!roots.some(root=>containsDirectory(root,path)))throw Error('Native Codebase source is outside authorized roots');
+    if(await accessibleDirectory(path)!==path)throw Error('Native Codebase source path must be canonical');
+    assertCurrent();
    }else{
     let valid=false;
     try{const url=new URL(spec.source.repository_url);valid=['https:','ssh:'].includes(url.protocol)&&Boolean(url.hostname)&&!url.password&&(url.protocol!=='https:'||!url.username);}catch{valid=/^git@[a-zA-Z0-9.-]+:[A-Za-z0-9_./-]+$/u.test(spec.source.repository_url);}
@@ -116,13 +115,13 @@ export class NativeCodebases {
   const state=await this.stateRoot();assertCurrent();await this.sources(specs,assertCurrent);assertCurrent();
   let row=this.row(identity)!;
   if(!row.assignments_json){
-   const assignments=await resolveCodebaseAssignments({codebases:specs.map(s=>({...s,branch:s.access_mode==='write'?`luoshu/feature/${identity.run_id.slice(0,48)}-${s.alias.slice(0,60)}`:null})),allowedRoots:this.options.allowedRoots(),gitSshCommand:this.options.gitSshCommand,signal});
+   const assignments=await resolveCodebaseAssignments({codebases:specs.map(s=>({...s,branch:s.access_mode==='write'?`luoshu/feature/${identity.run_id.slice(0,48)}-${s.alias.slice(0,60)}`:null})),gitSshCommand:this.options.gitSshCommand,signal});
    assertCurrent();await this.sources(specs,assertCurrent);assertCurrent();
    this.db.transaction(()=>{const current=this.row(identity)!;if(current.assignments_json&&!isDeepStrictEqual(JSON.parse(current.assignments_json),assignments))throw Error('Native Codebase resolved pin conflict');if(!current.assignments_json)this.db.prepare("UPDATE assistant_native_codebases SET assignments_json=?,state='pinned' WHERE run_id=?").run(JSON.stringify(assignments),identity.run_id);})();
    row=this.row(identity)!;
   }
   const assignments=z.array(codebaseAssignmentSchema).parse(JSON.parse(row.assignments_json!));
-  if(row.state!=='ready'){await this.owners.prepare(identity);await this.owners.assertOwned(identity);assertCurrent();await prepareCodebaseWorkspace({stateDir:state,workspaceId:identity.run_id,codebases:assignments,allowedRoots:this.options.allowedRoots(),gitSshCommand:this.options.gitSshCommand,signal,ownedRoot:true});await this.owners.assertOwned(identity);}
+  if(row.state!=='ready'){await this.owners.prepare(identity);await this.owners.assertOwned(identity);assertCurrent();await prepareCodebaseWorkspace({stateDir:state,workspaceId:identity.run_id,codebases:assignments,gitSshCommand:this.options.gitSshCommand,signal,ownedRoot:true});await this.owners.assertOwned(identity);}
   assertCurrent();await this.sources(specs,assertCurrent);assertCurrent();
   const workspace=await existingCodebaseWorkspace(state,identity.run_id,assignments);assertCurrent();
   this.db.prepare("UPDATE assistant_native_codebases SET state='ready' WHERE run_id=?").run(identity.run_id);

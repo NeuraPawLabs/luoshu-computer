@@ -59,7 +59,7 @@ export interface ChatTurn {
 export interface ChatSavedCatalog {sessions:DevelopmentAgentSessionSummary[];truncated:boolean}
 export interface ChatSavedHistory {messages:DevelopmentHistoryMessage[];truncated:boolean}
 export interface ChatWorkerInfo {
-  workspace:{roots:string[];agents:ChatAgent[];platform:{os:string;arch:string;computer_version:string}};
+  workspace:{agents:ChatAgent[];platform:{os:string;arch:string;computer_version:string}};
 }
 export type ChatResult = {path:string;agents:ChatAgent[]} | {commands:Array<{name:string;description:string}>} | {turn:ChatTurn|null} | {file:ChatFile&{content_base64:string}} |
   ChatSavedCatalog | ChatSavedHistory | ChatWorkerInfo;

@@ -1,18 +1,16 @@
-import {userInfo} from 'node:os';
 import {lstat, mkdir} from 'node:fs/promises';
 import {z} from 'zod';
 import type {ComputerPaths} from './paths.js';
 import {createIdentity} from '../runtime/environment.js';
 import {nativeDevelopmentOriginSchema} from '../protocol/native-development.js';
 import {OwnerAccess} from '../development/owner-access.js';
-import {validateDevelopmentRoots} from '../development/root-policy.js';
 import {lockWorkerConfig} from '../runtime/config-lock.js';
 import {findDevelopmentConfig, saveDevelopmentConfig, type DevelopmentConfig} from './development-config.js';
 import {installUserService} from './service.js';
 import {computerReleaseSetup} from './setup.js';
 
 export interface DevelopmentSetupOptions {
-  paths:ComputerPaths; home?:string; server:string; code:string; name:string; developmentRoots?:string[];
+  paths:ComputerPaths; server:string; code:string; name:string;
   releaseUrl?:string; releaseKey?:string;
   run?:(program:string,args:string[])=>Promise<void>|void;
 }
@@ -25,7 +23,7 @@ function enrollmentOrigin(server:string):string {
   return nativeDevelopmentOriginSchema.parse(origin);
 }
 
-async function enroll(options:DevelopmentSetupOptions, issuer:string, name:string, roots:string[]):Promise<DevelopmentConfig> {
+async function enroll(options:DevelopmentSetupOptions, issuer:string, name:string):Promise<DevelopmentConfig> {
   const releaseSource = await computerReleaseSetup(options);
   const {state} = options.paths;
   const access = new OwnerAccess(state);
@@ -43,7 +41,7 @@ async function enroll(options:DevelopmentSetupOptions, issuer:string, name:strin
     }
     const result = enrolledDevice.parse(await response.json());
     const {binding_id} = access.bindDevelopment({issuer,subject:result.owner_id},result.device_id);
-    const config = {...result,...releaseSource,issuer,name,roots,binding_id};
+    const config = {...result,...releaseSource,issuer,name,binding_id};
     const {status:_status,...saved} = config;
     await saveDevelopmentConfig(state,saved);
     return saved;
@@ -55,8 +53,6 @@ export async function setupDevelopmentComputer(options:DevelopmentSetupOptions):
   const issuer = enrollmentOrigin(options.server);
   const name=options.name.trim();
   if (!name || name.length > 100) throw Error('Device name must contain 1 to 100 characters');
-  const roots=validateDevelopmentRoots(options.developmentRoots ?? [options.home ?? userInfo().homedir]);
-  if (!roots.length) throw Error('Select at least one development directory');
   const {state} = options.paths;
   await mkdir(state,{recursive:true,mode:0o700});
   const stateInfo = await lstat(state);
@@ -68,7 +64,7 @@ export async function setupDevelopmentComputer(options:DevelopmentSetupOptions):
   try {
     const previous = await findDevelopmentConfig(options.paths);
     if (previous && previous.issuer !== issuer) throw Error('Development already configured for another server');
-    config = previous ?? await enroll(options,issuer,name,roots);
+    config = previous ?? await enroll(options,issuer,name);
   } finally { await release(); }
   await installUserService(options.paths,options.run);
   return {workerId:config.device_id,status:'active',service:'started'};

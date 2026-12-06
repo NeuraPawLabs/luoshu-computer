@@ -11,7 +11,6 @@ import {CodexEngineService} from '../../src/engines/service.js';
 import {NativeCodebases} from '../../src/engines/native-codebases.js';
 import {NativeRunFiles} from '../../src/engines/native-files.js';
 import {withNativePolicy} from '../helpers/native-policy.js';
-import {DevelopmentRootPolicy} from '../../src/development/root-policy.js';
 import {engineWireResponseSchema,NATIVE_CHUNK_BYTES} from '../../src/protocol/index.js';
 const exec=promisify(execFile);
 async function fixture(options:{blockedGit?:boolean}={}){
@@ -19,13 +18,12 @@ async function fixture(options:{blockedGit?:boolean}={}){
  const git=async(args:string[])=>(await exec('git',args,{cwd:source})).stdout.trim();await git(['init','-b','main']);await writeFile(join(source,'index.txt'),'base');await git(['add','.']);await git(['-c','user.name=Fixture','-c','user.email=f@invalid','commit','-m','init']);const base=await git(['rev-parse','HEAD']);
  const helper=join(root,'ssh'),helperPid=join(root,'helper-pid');
  if(options.blockedGit)await writeFile(helper,`#!${process.execPath}\nrequire('node:fs').writeFileSync(${JSON.stringify(helperPid)},String(process.pid));process.on('SIGTERM',()=>{});setInterval(()=>{},1000);\n`,{mode:0o700});
- const db=new Database(':memory:'),store=new CodexSessionStore(db),codebases=new NativeCodebases(db,{stateDir:state,allowedRoots:()=>[source],...(options.blockedGit?{gitSshCommand:helper}:{})}),files=new NativeRunFiles(db,i=>Boolean(store.result(i.engine_session_id,i.submission_id)));let starts=0;
+ const db=new Database(':memory:'),store=new CodexSessionStore(db),codebases=new NativeCodebases(db,{stateDir:state,...(options.blockedGit?{gitSshCommand:helper}:{})}),files=new NativeRunFiles(db,i=>Boolean(store.result(i.engine_session_id,i.submission_id)));let starts=0;
  const calls:any[]=[];const rpc:any={initialize:async()=>({}),startThread:async(p:any)=>{calls.push(['thread/start',p]);starts++;return{id:'thread'};},resumeThread:async(p:any)=>{calls.push(['thread/resume',p]);return{id:p.threadId};},startTurn:async(p:any)=>{calls.push(['turn/start',p]);return{id:'turn'};},interruptTurn:async()=>{},backgroundTerminals:async()=>({data:[],nextCursor:null})};
- const rootPolicy=new DevelopmentRootPolicy({roots:[source],persist:async()=>{}});
- const service=new CodexEngineService(store,'worker',()=>withNativePolicy(rpc),{workspacePath:async()=>cwd,files,codebases,rootPolicy,capacity:()=>1});
+ const service=new CodexEngineService(store,'worker',()=>withNativePolicy(rpc),{workspacePath:async()=>cwd,files,codebases,capacity:()=>1});
  const input=[{type:'text',text:'work'}],binding={role:'main' as const, session_id:'room',agent_id:'agent',actor_id:'alice',agent_revision:1,authorization_revision:1,engine:{kind:'device',device_id:'worker',agent:'codex',adapter_version:1}},submission={submission_id:'submission',run_id:'run',engine_session_id:'session',binding,input_message_ids:['message'],context_message_ids:[],input_sha256:createHash('sha256').update(JSON.stringify(input)).digest('hex'),task_id:null,task_revision:null,output_schema:{type:'object'},codebases:[{id:'11111111-1111-4111-8111-111111111111',alias:'app',access_mode:'write',source:{kind:'local',path:source},root_path:'.',default_branch:'main'}]};
  const prepare={action:'workspace_prepare',request_id:'prepare',submission,execution_workspace_id:'session',developer_instructions:'custom',input_files:[],lease_ms:120000};
- return{root,base,db,store,codebases,files,service,input,submission,prepare,calls,rpc,rootPolicy,helperPid,starts:()=>starts,close:async()=>{await service.close();db.close();await rm(root,{recursive:true,force:true});}};
+ return{root,base,db,store,codebases,files,service,input,submission,prepare,calls,rpc,helperPid,starts:()=>starts,close:async()=>{await service.close();db.close();await rm(root,{recursive:true,force:true});}};
 }
 test.each(['cancel','expiry'] as const)('file-only %s frees Worker capacity without a disconnect or a turn',async mode=>{
  const f=await fixture();try{
@@ -76,25 +74,22 @@ test('prepared native resources establish exact permissions before the first thr
  }finally{await f.close();}
 });
 
-test('an expired uncollected native run releases its Codebase root',async()=>{
+test('an expired uncollected native run waits for native quiescence',async()=>{
  const f=await fixture();try{
   await f.service.handle(f.prepare);
   await f.service.handle({action:'session_prepare',request_id:'p',engine_session_id:'session',binding:f.submission.binding,execution_workspace_id:'session',developer_instructions:'custom',resources:{run_id:'run',submission_id:'submission'}});
   await f.service.handle({action:'submit',request_id:'s',submission:f.submission,input:f.input,lease_ms:120000});
   f.service.notification('turn/completed',{threadId:'thread',turn:{id:'turn',status:'completed',items:[]}});
-  await expect(f.rootPolicy.update([join(f.root,'state')],'narrowed',[])).resolves.toMatchObject({status:'blocked'});
 
   const afterExpiry=Date.now()+24*60*60*1000+1000;
   const background=vi.spyOn(f.rpc,'backgroundTerminals').mockResolvedValueOnce({data:[{processId:'process',itemId:'command'}],nextCursor:null});
   await f.service.sweepTransferCaches(afterExpiry);
   expect(background).toHaveBeenCalled();
   expect(f.files.pending()).toHaveLength(1);
-  await expect(f.rootPolicy.update([join(f.root,'state')],'narrowed',[])).resolves.toMatchObject({status:'blocked'});
 
   await f.service.sweepTransferCaches(afterExpiry);
   expect(f.files.pending()).toEqual([]);
-  await f.service.handle(f.prepare); // A replay of a terminal Run must leave the root free.
-  await expect(f.rootPolicy.update([join(f.root,'state')],'narrowed',[])).resolves.toMatchObject({status:'applied'});
+  await f.service.handle(f.prepare);
   await expect(f.service.handle({action:'collect_result',request_id:'collect',engine_session_id:'session',run_id:'run',submission_id:'submission',authorization_revision:1})).rejects.toThrow(/expired/i);
  }finally{await f.close();}
 });
@@ -211,72 +206,6 @@ test('failed source preparation keeps its slot until explicit durable cancellati
   await expect(reopened.handle(request)).rejects.toThrow(/cancel/i);
  }finally{await reopened?.close();await f.close();}
 });
-test('directory narrowing reports native preparation and explicitly cancelling it releases only that source grant',async()=>{
- const f=await fixture();try{
-  await f.service.handle(f.prepare);
-  const blocked=await f.rootPolicy.update([],'revoked',[]);
-  expect(blocked).toMatchObject({status:'blocked',blockers:[{id:'native:submission',kind:'preparation',path:f.submission.codebases[0].source.path,stoppable:true}]});
-  const revoked=await f.rootPolicy.update([],'revoked',['native:submission']);
-  expect(revoked.status).toBe('applied');expect(f.files.activeCount()).toBe(0);
-  await expect(f.service.handle(f.prepare)).rejects.toThrow(/cancel|allowed/i);expect(f.starts()).toBe(0);
- }finally{await f.close();}
-});
-test('native directory stop requests interrupt but retains the root blocker until execution and delivery are confirmed',async()=>{
- const f=await fixture();try{
-  await f.service.handle(f.prepare);
-  await f.service.handle({action:'session_prepare',request_id:'p',engine_session_id:'session',binding:f.submission.binding,execution_workspace_id:'session',developer_instructions:'custom',resources:{run_id:'run',submission_id:'submission'}});
-  await f.service.handle({action:'submit',request_id:'s',submission:f.submission,input:f.input,lease_ms:120000});
-  const interrupt=vi.spyOn(f.rpc,'interruptTurn');
-  expect((await f.rootPolicy.update([],'revoked',['native:submission'])).status).toBe('blocked');
-  expect(interrupt).toHaveBeenCalledWith({threadId:'thread',turnId:'turn'});expect(f.store.submission('submission')?.status).toBe('stopping');
-  f.service.notification('turn/completed',{threadId:'thread',turn:{id:'turn',status:'interrupted',items:[]}});
-  expect((await f.rootPolicy.update([],'revoked',[])).status).toBe('blocked');
-  await f.service.handle({action:'collect_result',request_id:'collect',engine_session_id:'session',run_id:'run',submission_id:'submission',authorization_revision:1});
-  expect((await f.rootPolicy.update([],'revoked',[])).status).toBe('applied');
- }finally{await f.close();}
-});
-test('applied Worker root configuration immediately stops native execution even without output or another request',async()=>{
- const f=await fixture();try{
-  await f.service.handle(f.prepare);
-  await f.service.handle({action:'session_prepare',request_id:'p',engine_session_id:'session',binding:f.submission.binding,execution_workspace_id:'session',developer_instructions:'custom',resources:{run_id:'run',submission_id:'submission'}});
-  await f.service.handle({action:'submit',request_id:'s',submission:f.submission,input:f.input,lease_ms:120000});
-  const interrupt=vi.spyOn(f.rpc,'interruptTurn');
-  f.rootPolicy.setApplied([],'config-revoked');
-  await expect.poll(()=>interrupt.mock.calls.length).toBe(1);
-  expect(f.store.submission('submission')?.status).toBe('stopping');
-  await expect(f.service.serverRequest({id:1,method:'item/commandExecution/requestApproval',params:{threadId:'thread',turnId:'turn',itemId:'command'}})).rejects.toThrow(/authorized/i);
- }finally{await f.close();}
-});
-test('root configuration change during preparation cancels durably and cannot be undone by a regrant',async()=>{
- const f=await fixture();let release!:()=>void;const gate=new Promise<void>(resolve=>release=resolve);
- try{
-  const original=f.codebases.prepare.bind(f.codebases);let entered=false;
-  vi.spyOn(f.codebases,'prepare').mockImplementation(async(input,assertCurrent)=>{entered=true;await gate;return original(input,assertCurrent);});
-  const preparing=f.service.handle(f.prepare);void preparing.catch(()=>{});await expect.poll(()=>entered).toBe(true);
-  f.rootPolicy.setApplied([],'revoked');f.rootPolicy.setApplied([f.submission.codebases[0].source.path],'regranted');
-  release();await expect(preparing).rejects.toThrow(/cancel/i);await expect.poll(()=>f.files.activeCount()).toBe(0);
-  await expect(f.service.handle(f.prepare)).rejects.toThrow(/cancel/i);
- }finally{release();await f.close();}
-});
-test('reopening after source revocation keeps unresolved work inspectable and cannot revive preparation',async()=>{
- const f=await fixture();let reopened:CodexEngineService|undefined;try{
-  await f.service.handle(f.prepare);await f.service.close();f.rootPolicy.setApplied([],'revoked-while-offline');
-  expect(()=>{reopened=new CodexEngineService(new CodexSessionStore(f.db),'worker',()=>{throw Error('Must not spawn');},{workspacePath:async()=>f.store.session('session')!.cwd,files:f.files,codebases:f.codebases,rootPolicy:f.rootPolicy});}).not.toThrow();
-  await expect.poll(()=>f.files.activeCount()).toBe(0);
-  await expect(reopened!.handle(f.prepare)).rejects.toThrow(/cancel/i);
- }finally{await reopened?.close();await f.close();}
-});
-test('replaying a delivered workspace receipt never reacquires an inactive directory grant',async()=>{
- const f=await fixture();try{
-  await f.service.handle(f.prepare);
-  await f.service.handle({action:'session_prepare',request_id:'p',engine_session_id:'session',binding:f.submission.binding,execution_workspace_id:'session',developer_instructions:'custom',resources:{run_id:'run',submission_id:'submission'}});
-  await f.service.handle({action:'submit',request_id:'s',submission:f.submission,input:f.input,lease_ms:120000});
-  f.service.notification('turn/completed',{threadId:'thread',turn:{id:'turn',status:'completed',items:[]}});
-  await f.service.handle({action:'collect_result',request_id:'collect',engine_session_id:'session',run_id:'run',submission_id:'submission',authorization_revision:1});
-  await f.service.handle(f.prepare);
-  expect((await f.rootPolicy.update([],'revoked',[])).status).toBe('applied');
- }finally{await f.close();}
-});
 test('workspace inspection distinguishes a cancellation intent from drained cancellation without running native work',async()=>{
  const f=await fixture();let release!:()=>void;const gate=new Promise<void>(resolve=>release=resolve);
  try{
@@ -374,14 +303,14 @@ test('reopened Worker preserves the original preparation deadline instead of ext
   vi.useRealTimers();await expect.poll(()=>reopened!.handle({action:'workspace_inspect',request_id:'i',submission:f.submission})).toMatchObject({state:'cancelled'});
  }finally{await reopened?.close();reopenedDb?.close();await f.close();vi.useRealTimers();}
 });
-test.each(['cancel','expiry','disconnect','close','revoke'] as const)('%s interrupts actual blocked Git before freeing native preparation capacity',async mode=>{
+test.each(['cancel','expiry','disconnect','close'] as const)('%s interrupts actual blocked Git before freeing native preparation capacity',async mode=>{
  const f=await fixture({blockedGit:true});let preparing:Promise<unknown>|undefined,control:Promise<unknown>|undefined;
  try{
   const submission={...f.submission,codebases:[{...f.submission.codebases[0],source:{kind:'git',repository_url:'ssh://fixture.invalid/project.git'}}]};
   preparing=f.service.handle({...f.prepare,submission});void preparing.catch(()=>{});
   await expect.poll(()=>readFile(f.helperPid,'utf8').catch(()=>null)).not.toBeNull();expect(f.files.activeCount()).toBe(1);
   if(mode==='expiry'){vi.useFakeTimers({toFake:['Date','setTimeout','clearTimeout']});await f.service.handle({action:'workspace_renew',request_id:'renew',submission,lease_ms:100});await vi.advanceTimersByTimeAsync(101);}
-  else control=mode==='cancel'?f.service.handle({action:'workspace_cancel',request_id:'cancel',submission}):mode==='disconnect'?f.service.disconnect():mode==='revoke'?f.rootPolicy.update([],'revoked',['native:submission']):f.service.close();
+  else control=mode==='cancel'?f.service.handle({action:'workspace_cancel',request_id:'cancel',submission}):mode==='disconnect'?f.service.disconnect():f.service.close();
   void control?.catch(()=>{});
   let settled=false;void preparing.then(()=>settled=true,()=>settled=true);
   await expect.poll(()=>settled).toBe(true);await control;

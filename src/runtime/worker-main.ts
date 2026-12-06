@@ -6,7 +6,7 @@ import {gitSshCommand,startGitCredentialServer} from './git-helper.js';
 import { Executor } from './executor.js';
 import {runtimeMaintenance} from './config-maintenance.js';
 import {WorkerConfigController} from './config-controller.js';
-import {runtimeDevelopmentRoots,applyRuntimeDevelopmentRoots,codebasePreparation as createCodebasePreparation} from '../development/runtime-roots.js';
+import {codebasePreparation as createCodebasePreparation} from './codebase-workspace.js';
 import {CheckpointStore} from './checkpoints.js';
 import {WorkerDeliveryService} from './delivery.js';
 
@@ -26,16 +26,15 @@ async function main():Promise<void>{
   if(!a.state)throw new Error('run requires --state');
   const config=await loadWorkerConfig(a.state),ssh=gitSshCommand(a.state);
   const codexPermissions=new CodexPermissions(a.state),configController=new WorkerConfigController(a.state);
-  const rootPolicy=runtimeDevelopmentRoots(a.state,config);
   const maintenance=runtimeMaintenance(a.state,configController);
-  const codebasePreparation=createCodebasePreparation(a.state,rootPolicy,ssh);
+  const codebasePreparation=createCodebasePreparation(a.state,ssh);
   const client:WorkerClient=new WorkerClient({stateDir:a.state,configController,codebasePreparation,serviceReports:()=>[executor.describe()],maintenance});
   const checkpoints=new CheckpointStore(client.state.db);
   const delivery=new WorkerDeliveryService({state:client.state,checkpoints,stateDir:a.state,isExecutionActive:id=>client.state.activeAttemptIds().includes(id)});
   const interrupted=client.state.recoverInterrupted();
   const helper=await startGitCredentialServer(a.state);
-  const executor=new Executor({codexPermissions,gitSshCommand:ssh,rootPolicy,state:client.state,stateDir:a.state,agentPaths:config.agent_paths,checkpoints,delivery,emitLive:(id,epoch,text)=>client.sendLiveProgress(id,epoch,text),emit:async event=>{client.state.appendEvent(event);try{await client.send(event);}catch{}}});
-  configController.onApplied((config,revision)=>{applyRuntimeDevelopmentRoots(rootPolicy,config,revision);executor.updateConfig(config.agent_paths,config.codex_sandbox);});
+  const executor=new Executor({codexPermissions,gitSshCommand:ssh,state:client.state,stateDir:a.state,agentPaths:config.agent_paths,checkpoints,delivery,emitLive:(id,epoch,text)=>client.sendLiveProgress(id,epoch,text),emit:async event=>{client.state.appendEvent(event);try{await client.send(event);}catch{}}});
+  configController.onApplied(config=>executor.updateConfig(config.agent_paths,config.codex_sandbox));
   let shuttingDown=false;const shutdown=async()=>{if(shuttingDown)return;shuttingDown=true;await executor.stopAll('worker-shutdown');await delivery.close();await helper.close();client.stop();};process.once('SIGTERM',()=>{void shutdown();});process.once('SIGINT',()=>{void shutdown();});
   client.onRecovery=command=>delivery.handle(command);
   client.onImported=ack=>delivery.markImported(ack.execution_id,ack.delivery_id,ack.package_sha256);

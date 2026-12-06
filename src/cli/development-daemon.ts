@@ -2,6 +2,7 @@ import {createPrivateKey} from 'node:crypto';
 import {execFile} from 'node:child_process';
 import {basename,join} from 'node:path';
 import {existsSync} from 'node:fs';
+import {userInfo} from 'node:os';
 import {promisify} from 'node:util';
 import Database from 'better-sqlite3';
 import {loadIdentity,resolveAgentPaths} from '../runtime/environment.js';
@@ -11,7 +12,6 @@ import {startOwnerDevelopmentServer} from '../development/owner-server.js';
 import {OwnerAccess} from '../development/owner-access.js';
 import {startDevelopmentRelay} from '../development/development-relay.js';
 import {DevelopmentChat} from '../development/development-chat.js';
-import {DevelopmentRootPolicy} from '../development/root-policy.js';
 import {loadDevelopmentConfig, type DevelopmentConfig} from './development-config.js';
 import type {ComputerPaths} from './paths.js';
 import {applyComputerUpdate, confirmComputerUpdate} from './update.js';
@@ -47,12 +47,11 @@ export async function runDevelopmentDaemon(options:{paths:ComputerPaths;signal?:
     };
     assertBinding();
     const {privateKey} = await loadIdentity(paths.state);
-    const rootPolicy=new DevelopmentRootPolicy({roots:config.roots});
-    const workspaceChat=new DevelopmentChat({stateDir:paths.state,binding:config.binding_id,policy:rootPolicy,
+    const workspaceChat=new DevelopmentChat({stateDir:paths.state,binding:config.binding_id,
       loadEnvironment:readDevelopmentEnvironment,assertAuthorized:assertBinding,
       publishOutput:batch=>relay?relay.publishOutput(batch):Promise.reject(Error('Development relay is not connected'))});
     chat=workspaceChat;
-    native=await startOwnerDevelopmentServer({stateDir:paths.state,rootPolicy,
+    native=await startOwnerDevelopmentServer({stateDir:paths.state,
       acquireTerminalWriter:session=>workspaceChat.acquireTerminalWriter(session),onNoticesChanged:()=>relay?.noticesChanged()});
     if (signal.aborted) return;
     relay=startDevelopmentRelay({issuer:config.issuer,deviceId:config.device_id,bindingId:config.binding_id,
@@ -98,12 +97,12 @@ export async function runDevelopmentLifecycle(command:LifecycleCommand, paths:Co
     console.log(JSON.stringify(await applyComputerUpdate({paths,manifest,download,dev:command.dev,activeAttemptIds})));
     return 0;
   }
-  const directory=config.roots[0];
+  const directory=userInfo().homedir;
   const [active, environment]=await Promise.all([serviceRunning(unit),readDevelopmentEnvironment(directory).catch(()=>undefined)]);
   const agents=environment?Object.fromEntries((await Promise.all(agentIdSchema.options.map(async agent=>[agent,await findLocalExecutable(agent,directory,environment)] as const))).filter(([,path])=>path)):{};
   if (action === 'status') {
     const development={mode:'development',version:COMPUTER_VERSION,service:unit,server:config.issuer,
-      worker_id:config.device_id,roots:config.roots,service_status:active?'active':'inactive',agents};
+      worker_id:config.device_id,service_status:active?'active':'inactive',agents};
     const summary=tasks&&taskUnit?{development,tasks:{...await computerStatus({paths:tasks}),service_status:await serviceRunning(taskUnit)?'active':'inactive'}}:development;
     console.log(JSON.stringify(summary));
     return 0;

@@ -38,7 +38,7 @@ async function fixture() {
   await writeFile(codex, '#!/bin/sh\ncat\n', {mode: 0o700});
   const access = new OwnerAccess(root);
   alive.push(async () => access.close());
-  const native = await startOwnerDevelopmentServer({stateDir: root, roots: [root],
+  const native = await startOwnerDevelopmentServer({stateDir: root,
     agentPaths: {codex, opencode: join(root, 'missing-opencode')}});
   alive.push(native.close);
   const owner = {issuer, subject: 'device-owner'};
@@ -69,11 +69,11 @@ test('exchanges a valid owner ticket once for the current local binding', async 
   const accepted = responses.find(response => response.ok)!;
   const body = await accepted.json() as {credential: string; credential_id: string; expires_at: number};
   expect(body).toMatchObject({owner: f.owner, generation: f.access.binding()?.generation, device_id: f.deviceId});
-  expect(await (await f.nativePost('commands', {action: 'roots'}, body.credential)).json()).toEqual({action: 'roots', roots: [f.root]});
+  expect(await (await f.nativePost('commands', {action: 'list', path:f.root}, body.credential)).json()).toMatchObject({action: 'list', path:f.root});
   expect(await (await f.nativePost('commands', {action: 'agents', path: f.root}, body.credential)).json()).toEqual({action: 'agents', path: f.root, agents: ['codex']});
   expect(() => f.access.authenticate(body.credential, body.expires_at)).toThrow(/Unauthorized/);
   f.access.revoke(body.credential_id);
-  expect((await f.nativePost('commands', {action:'roots'}, body.credential)).status).toBe(401);
+  expect((await f.nativePost('commands', {action:'list',path:f.root}, body.credential)).status).toBe(401);
   expect((await f.nativePost('access', {ticket})).status).toBe(401);
   expect(f.keyRequests()).toBe(1);
 });
@@ -115,7 +115,7 @@ test('temporary issuer failure does not invalidate an admitted owner session', a
   const admitted = await f.nativePost('access', {ticket: f.makeTicket(binding)});
   const {credential} = await admitted.json();
   f.takeIssuerOffline();
-  expect((await f.nativePost('commands', {action: 'roots'}, credential)).status).toBe(200);
+  expect((await f.nativePost('commands', {action: 'list', path:f.root}, credential)).status).toBe(200);
 });
 
 

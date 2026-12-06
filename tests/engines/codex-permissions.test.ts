@@ -4,7 +4,7 @@ import {join} from 'node:path';
 import {expect,test} from 'vitest';
 import {loadWorkerConfig,saveWorkerConfig} from '../../src/runtime/environment.js';
 import {CodexPermissions} from '../../src/runtime/codex-permissions.js';
-import {runtimeDevelopmentRoots} from '../../src/development/runtime-roots.js';
+import Database from 'better-sqlite3';
 import {DevelopmentService} from '../../src/development/service.js';
 import {Executor} from '../../src/runtime/executor.js';
 import {WorkerState} from '../../src/runtime/state.js';
@@ -13,16 +13,16 @@ import {pairWorker} from '../../src/runtime/client.js';
 import {spawn} from 'node:child_process';
 import {pathToFileURL} from 'node:url';
 
-test('permission updates persist before acknowledgement and remain independent of live directory edits',async()=>{
+test('permission updates persist before acknowledgement and preserve maintenance configuration',async()=>{
  const root=await mkdtemp(join(tmpdir(),'codex-permissions-'));
- const config={worker_id:'worker',url:'https://example.test',name:'device',capacity:1};
+ const config={worker_id:'worker',url:'https://example.test',name:'device',capacity:1,maintenance_roots:[root]};
  try{
   await saveWorkerConfig(root,config);
-  const permissions=new CodexPermissions(root),roots=runtimeDevelopmentRoots(root,config);
+  const permissions=new CodexPermissions(root);
   expect(await permissions.state()).toMatchObject({mode:'workspace-write'});
   const revision=(await permissions.state()).revision;
-  await Promise.all([permissions.update('danger-full-access',revision),roots.update([root],crypto.randomUUID(),[])]);
-  expect(await loadWorkerConfig(root)).toMatchObject({codex_sandbox:'danger-full-access',development_roots:[root]});
+  await permissions.update('danger-full-access',revision);
+  expect(await loadWorkerConfig(root)).toMatchObject({codex_sandbox:'danger-full-access',maintenance_roots:[root]});
   expect(await new CodexPermissions(root).mode()).toBe('danger-full-access');
   await expect(permissions.update('workspace-write',revision)).rejects.toThrow(/配置已改变/);
   expect(await permissions.mode()).toBe('danger-full-access');
@@ -65,14 +65,19 @@ await updateWorkerConfig(${JSON.stringify(root)},current=>{
  }finally{await writeFile(release,'go');child.kill();await done;await rm(root,{recursive:true,force:true});}
 });
 
-test('new and resumed PTYs read changed permissions without restarting or changing running PTYs',async()=>{
+test('resumed PTYs read changed permissions without restarting or changing running PTYs',async()=>{
  const root=await mkdtemp(join(tmpdir(),'codex-permissions-pty-')),agent=join(root,'codex'),calls=join(root,'calls');
  await saveWorkerConfig(root,{worker_id:'worker',url:'https://example.test',name:'device',capacity:3});
  await writeFile(agent,`#!/usr/bin/env node\nrequire('fs').appendFileSync(${JSON.stringify(calls)},JSON.stringify(process.argv.slice(2))+'\\n');process.stdin.resume();`,{mode:0o700});
- const permissions=new CodexPermissions(root),service=new DevelopmentService({roots:[root],agentPaths:{codex:agent},codexPermissions:permissions});
+ const db=new Database(join(root,'state_1.sqlite'));
+ db.exec('CREATE TABLE threads (id TEXT, cwd TEXT, rollout_path TEXT, archived INTEGER)');
+ const insert=db.prepare('INSERT INTO threads VALUES (?, ?, NULL, 0)');
+ for(const id of ['native-first','native-session'])insert.run(id,root);
+ db.close();
+ const permissions=new CodexPermissions(root),service=new DevelopmentService({codexHome:root,agentPaths:{codex:agent},codexPermissions:permissions});
  const open={action:'open' as const,agent:'codex' as const,cwd:root,cols:80,rows:24};
  try{
-  await service.handle({...open,session_id:'first',mode:'new'});
+  await service.handle({...open,session_id:'first',mode:'resume',engine_session_id:'native-first'});
   await expect.poll(async()=>{try{return (await readFile(calls,'utf8')).trim().split('\n').length;}catch{return 0;}}).toBe(1);
   await permissions.update('danger-full-access',(await permissions.state()).revision);
   await service.handle({...open,session_id:'second',mode:'resume',engine_session_id:'native-session'});
@@ -88,7 +93,7 @@ test('tasks use current Worker permissions and reject read Codebases before star
  const root=await mkdtemp(join(tmpdir(),'codex-permissions-task-'));
  await saveWorkerConfig(root,{worker_id:'worker',url:'https://example.test',name:'device',capacity:1,codex_sandbox:'danger-full-access'});
  const state=new WorkerState(join(root,'worker.db')),permissions=new CodexPermissions(root);let calls=0,mode='';
- const executor=new Executor({state,stateDir:root,developmentRoots:[root],codexPermissions:permissions,emit:e=>state.appendEvent(e),agents:{codex:async input=>{calls++;mode=input.sandboxMode??'';return{exitCode:0,summary:'done',checks:[],events:[],argv:[]};}}});
+ const executor=new Executor({state,stateDir:root,codexPermissions:permissions,emit:e=>state.appendEvent(e),agents:{codex:async input=>{calls++;mode=input.sandboxMode??'';return{exitCode:0,summary:'done',checks:[],events:[],argv:[]};}}});
  const assignment:Assignment={attempt_id:'full',lease_epoch:1,agent:'codex',instruction:'inspect',input_files:[],codebases:[],timeout_seconds:30};
  try{
   state.recordStart(assignment.attempt_id,1,assignment);expect((await executor.runAttempt(assignment,10000)).status).toBe('succeeded');expect(mode).toBe('danger-full-access');

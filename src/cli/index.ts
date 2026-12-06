@@ -1,7 +1,7 @@
 import {codexSandboxModeSchema, type CodexSandboxMode} from '../protocol/index.js';
 import {isOwnerDevelopmentCommand, runOwnerDevelopmentCommand} from '../development/owner-cli.js';
 
-type Enrollment = {server:string;code:string;releaseUrl?:string;releaseKey?:string;developmentRoots?:string[]};
+type Enrollment = {server:string;code:string;releaseUrl?:string;releaseKey?:string};
 export type ComputerCommand =
   | (Enrollment & {command:'setup';name:string})
   | (Enrollment & {command:'connect-tasks';capacity?:number;maintenanceRoot?:string;codexSandbox?:CodexSandboxMode})
@@ -55,22 +55,13 @@ function args(argv: string[], allowed: string[]) {
 export function parseComputerCommand(argv: string[]): ComputerCommand {
   const [command, ...rest] = argv;
   if (command === 'setup' || command === 'connect-tasks') {
-    const developmentRoots: string[] = [], others: string[] = [];
-    for (let i=0;i<rest.length;i+=2) {
-      if(rest[i]==='--development-root') {
-        const path=rest[i+1];if(!path?.startsWith('/'))throw Error('Development root must be absolute');
-        developmentRoots.push(path);
-      } else others.push(...rest.slice(i,i+2));
-    }
-    if(developmentRoots.length>32)throw Error('At most 32 development roots are allowed');
     const common = ['server','code','release-url','release-key'];
-    const value = args(others, command==='setup' ? [...common,'name'] : [...common,'capacity','maintenance-root','codex-sandbox']);
+    const value = args(rest, command==='setup' ? [...common,'name'] : [...common,'capacity','maintenance-root','codex-sandbox']);
     if ((value['release-url'] !== undefined) !== (value['release-key'] !== undefined)) throw new Error('Computer release URL and key file must be specified together');
     if (value['release-url'] === '' || value['release-key'] === '') throw new Error('Computer release URL and key file must not be empty');
     if (!value.server || !value.code) throw new Error(`${command} requires --server and --code`);
     const enrollment={server:value.server,code:value.code,
-      ...(value['release-url']?{releaseUrl:value['release-url'],releaseKey:value['release-key']}:{}),
-      ...(developmentRoots.length?{developmentRoots}:{})};
+      ...(value['release-url']?{releaseUrl:value['release-url'],releaseKey:value['release-key']}:{})};
     if(command==='setup'){
       if(!value.name)throw Error('setup requires --name');
       return {command,...enrollment,name:value.name};

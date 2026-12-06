@@ -161,7 +161,7 @@ export function startDevelopmentRelay(options:RelayOptions):{close():void;notice
       try { message=serverMessage.parse(JSON.parse(raw.toString())); }
       catch { return; }
       if (message.type === 'challenge' && phase === 'challenge') {
-        const signed=`luoshu:development-relay:v1:${message.nonce}:${deviceId}:${bindingId}:${publicKey}`;
+        const signed=`luoshu:development-relay:v2:${message.nonce}:${deviceId}:${bindingId}:${publicKey}`;
         const signature=sign(null,encoder.encode(signed),options.devicePrivateKey).toString('base64url');
         phase='ready';
         send(connection,{type:'auth',device_id:deviceId,binding_id:bindingId,public_key:publicKey,signature});

@@ -1,14 +1,15 @@
 import { expect, test } from 'vitest';
 import * as protocol from '../../src/protocol/index.js';
 
-const open = { action: 'open', session_id: 'session_1', agent: 'codex', cwd: '/tmp/project', mode: 'new', cols: 100, rows: 30 };
+const open = { action: 'open', session_id: 'session_1', agent: 'codex', cwd: '/tmp/project', mode: 'resume', engine_session_id: 'saved_1', cols: 100, rows: 30 };
 const sessions = { action: 'sessions', path: '/tmp/project' };
 const activeSessions = { action: 'active_sessions' };
 
 test('exports a strict development command contract with no arbitrary startup fields', () => {
   expect(protocol).toHaveProperty('developmentCommandSchema');
   expect(protocol.developmentCommandSchema.parse(open)).toEqual(open);
-  expect(protocol.developmentCommandSchema.safeParse({ ...open, mode: 'resume' }).success).toBe(false);
+  expect(protocol.developmentCommandSchema.safeParse({ ...open, mode: 'new' }).success).toBe(false);
+  expect(protocol.developmentCommandSchema.safeParse({ ...open, engine_session_id: undefined }).success).toBe(false);
   for (const forbidden of ['argv', 'env', 'command', 'executable']) {
     expect(protocol.developmentCommandSchema.safeParse({ ...open, [forbidden]: 'sh' }).success).toBe(false);
   }
@@ -20,11 +21,11 @@ test('exports a strict development command contract with no arbitrary startup fi
 test('Engine transport rejects native development command and response envelopes', () => {
   const request = { type: 'development_request', request_id: 'r1', command: open };
   expect(protocol.serverMessageSchema.safeParse(request).success).toBe(false);
-  const response = { type: 'development_response', request_id: 'r1', result: { action: 'roots', roots: ['/tmp'] } };
+  const response = { type: 'development_response', request_id: 'r1', result: { action: 'list', path: '/tmp', entries: [], truncated: false } };
   expect(protocol.workerMessageSchema.safeParse(response).success).toBe(false);
   expect(protocol.workerMessageSchema.safeParse({ ...response, error: 'bad' }).success).toBe(false);
   expect(protocol.workerMessageSchema.safeParse({ type: 'development_response', request_id: 'r1', error: 'bad' }).success).toBe(false);
-  expect(protocol.workerMessageSchema.safeParse({ ...response, result: { action: 'roots', roots: ['/tmp'], extra: true } }).success).toBe(false);
+  expect(protocol.workerMessageSchema.safeParse({ ...response, result: { ...response.result, extra: true } }).success).toBe(false);
 });
 
 test('validates bounded directory session summaries without output data', () => {
@@ -71,24 +72,24 @@ test('owner-native HTTP history contracts remain valid without Engine envelopes'
 });
 
 test('Engine transport rejects native terminal output envelopes', () => {
-  const output = { type: 'development_output', session_id: 'session_1', sequence: 1, data: '中文\n', session: { id: 'session_1', agent: 'codex', cwd: '/tmp/project', mode: 'new', status: 'running' } };
+  const output = { type: 'development_output', session_id: 'session_1', sequence: 1, data: '中文\n', session: { id: 'session_1', agent: 'codex', cwd: '/tmp/project', mode: 'resume', engine_session_id:'saved_1', status: 'running' } };
   expect(protocol.workerMessageSchema.safeParse(output).success).toBe(false);
   expect(protocol.workerMessageSchema.safeParse({ ...output, sequence: 0 }).success).toBe(false);
   expect(protocol.workerMessageSchema.safeParse({ ...output, data: 'x'.repeat(512 * 1024 + 1) }).success).toBe(false);
   expect(protocol.workerMessageSchema.safeParse({ ...output, extra: true }).success).toBe(false);
 });
 
-test('v11 rejects the retired independent configuration write paths',()=>{
- for(const command of [{action:'roots_update',roots:[],revision:'11111111-1111-4111-8111-111111111111'}, {action:'codex_settings_update',mode:'danger-full-access',expected_revision:'r'}]) expect(protocol.developmentCommandSchema.safeParse(command).success).toBe(false);
+test('v12 rejects the retired independent configuration write paths',()=>{
+ for(const command of [{action:'roots'},{action:'roots_state'},{action:'roots_update',roots:[],revision:'11111111-1111-4111-8111-111111111111'}, {action:'codex_settings_update',mode:'danger-full-access',expected_revision:'r'}]) expect(protocol.developmentCommandSchema.safeParse(command).success).toBe(false);
  expect(protocol.serverMessageSchema.safeParse({type:'worker_config_read',request_id:'old'}).success).toBe(false);
 });
 
-test('v11 configuration separates desired and actual applied revisions',()=>{
- const config={name:'专用 Codex',capacity:4,agent_paths:{codex:'/opt/codex'},development_policy:{mode:'custom',roots:['/srv/code']},maintenance_roots:[],codex_sandbox:'danger-full-access'};
+test('v12 configuration separates desired and actual applied revisions',()=>{
+ const config={name:'专用 Codex',capacity:4,agent_paths:{codex:'/opt/codex'},maintenance_roots:[],codex_sandbox:'danger-full-access'};
  const request={type:'device_configuration_request',request_id:'config_1',device_id:'device',connection_generation:2,expected_revision:'original',desired_revision:'next',config};
  expect(protocol.serverMessageSchema.safeParse(request).success).toBe(true);
  const state={desired_revision:'next',applied_revision:'next',desired:config,applied:config,status:'applied',error:null};
  expect(protocol.deviceConfigurationStateSchema.safeParse(state).success).toBe(true);
  for(const change of [{applied_revision:null},{applied:null},{applied_revision:'previous'},{applied:{...config,capacity:1}}])expect(protocol.deviceConfigurationStateSchema.safeParse({...state,...change}).success).toBe(false);
- for(const field of ['owner_id','url','private_key','state_dir','development_roots']) expect(protocol.serverMessageSchema.safeParse({...request,config:{...config,[field]:'secret'}}).success).toBe(false);
+ for(const field of ['owner_id','url','private_key','state_dir','development_roots','development_policy']) expect(protocol.serverMessageSchema.safeParse({...request,config:{...config,[field]:'secret'}}).success).toBe(false);
 });

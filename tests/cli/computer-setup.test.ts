@@ -25,7 +25,7 @@ test('setup registers, discards the code, installs a user service, and starts it
   const files = new Map<string, string>();
   const result = await connectTaskService({
     server: 'https://luoshu.test', code: 'single-use',  maintenanceRoot:'/home/alice/src/luoshu',paths,
-    pair: async input => { expect(input).toMatchObject({code:'single-use',maintenanceRoots:['/home/alice/src/luoshu']}); expect(input.developmentRoots).toBeUndefined();return { workerId: 'worker_1', status: 'active' }; },
+    pair: async input => { expect(input).toMatchObject({code:'single-use',maintenanceRoots:['/home/alice/src/luoshu']});return { workerId: 'worker_1', status: 'active' }; },
     writeFile: async (path, value) => { files.set(path, value); },
     mkdir: async () => undefined,
     chmod: async () => undefined,
@@ -47,12 +47,6 @@ test('setup passes the configured concurrency capacity to pairing', async () => 
     writeFile: async () => undefined, mkdir: async () => undefined, chmod: async () => undefined,
     rename: async () => undefined, run: async () => undefined,
   });
-});
-
-test('setup keeps development and maintenance directories independent',async()=>{
- await connectTaskService({server:'https://luoshu.test',code:'single-use',paths,developmentRoots:['/code','/projects'],maintenanceRoot:'/maintenance',
- pair:async input=>{expect(input).toMatchObject({developmentRoots:['/code','/projects'],maintenanceRoots:['/maintenance']});return{workerId:'worker_1',status:'active'};},
- writeFile:async()=>undefined,mkdir:async()=>undefined,chmod:async()=>undefined,rename:async()=>undefined,run:async()=>undefined});
 });
 
 test('setup forwards explicit full access to the Worker registration',async()=>{

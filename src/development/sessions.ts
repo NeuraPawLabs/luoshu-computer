@@ -1,9 +1,9 @@
 import {PtyOutputBuffer} from './output-buffer.js';
 import type {CodexPermissions} from '../runtime/codex-permissions.js';
 import * as pty from 'node-pty';
-import type {DevelopmentRootPolicy} from './root-policy.js';
+import {accessibleDirectory} from '../shared/local-path.js';
 import { access } from 'node:fs/promises';
-import { constants,realpathSync } from 'node:fs';
+import { constants } from 'node:fs';
 import {resolve} from 'node:path';
 import {DevelopmentEnvironmentError,findLocalExecutable} from './local-environment.js';
 import {DevelopmentAgentSessions,type DevelopmentAgentSessionOptions} from './agent-sessions.js';
@@ -18,13 +18,13 @@ const LEASE_MS = 120_000;
 const STOP_GRACE_MS = 2_000;
 const SESSION_LIST_LIMIT = 100;
 type OpenCommand = Extract<import('../protocol/index.js').DevelopmentCommand, { action: 'open' }>;
+type ResumedSession = DevelopmentSession & {mode:'resume';engine_session_id:string};
 
-interface SessionRecord { spec: OpenCommand; session: DevelopmentSession; child: pty.IPty; output:PtyOutputBuffer; pendingOutput:string; readers:Set<()=>void>; flushTimer?:ReturnType<typeof setTimeout>; timer?:ReturnType<typeof setTimeout>; termination?:Promise<void>; exited:Promise<void>; createdAt: number; updatedAt: number; release: () => void; history:DevelopmentAgentSessions; historyLink?:Awaited<ReturnType<typeof linkDevelopmentHistory>> }
-export interface DevelopmentSessionOptions extends DevelopmentAgentSessionOptions { codexPermissions?:CodexPermissions; roots?: string[]; rootPolicy?: DevelopmentRootPolicy; agentPaths?: Partial<Record<AgentId, string>>; maxSessions?: number; gitSshCommand?: string; leaseMs?: number | null; activeCount?: () => number; onOutput?: (event: DevelopmentOutput) => void; notices?:DevelopmentNotices; acquireTerminalWriter?:(session:DevelopmentSession)=>()=>void; }
+interface SessionRecord { spec: OpenCommand; session: ResumedSession; child: pty.IPty; output:PtyOutputBuffer; pendingOutput:string; readers:Set<()=>void>; flushTimer?:ReturnType<typeof setTimeout>; timer?:ReturnType<typeof setTimeout>; termination?:Promise<void>; exited:Promise<void>; createdAt: number; updatedAt: number; release: () => void; history:DevelopmentAgentSessions }
+export interface DevelopmentSessionOptions extends DevelopmentAgentSessionOptions { codexPermissions?:CodexPermissions; agentPaths?: Partial<Record<AgentId, string>>; maxSessions?: number; gitSshCommand?: string; leaseMs?: number | null; activeCount?: () => number; onOutput?: (event: DevelopmentOutput) => void; notices?:DevelopmentNotices; acquireTerminalWriter?:(session:DevelopmentSession)=>()=>void; }
 
 export class DevelopmentSessions {
   private readonly codexPermissions?:CodexPermissions;
-  private readonly rootPolicy?: DevelopmentRootPolicy;
   private readonly opening=new Map<string,{spec:OpenCommand;promise:Promise<Extract<DevelopmentResult,{action:'open'}>>}>();
   private closing=false;
   private readonly records = new Map<string, SessionRecord>();
@@ -35,7 +35,7 @@ export class DevelopmentSessions {
   private readonly leaseMs: number | null;
   private activeCount: () => number;
   private onOutput?: (event: DevelopmentOutput) => void;
-  constructor(private readonly options: DevelopmentSessionOptions = {}) { this.codexPermissions=options.codexPermissions; this.rootPolicy=options.rootPolicy; this.gitSshCommand=options.gitSshCommand; this.paths = {...options.agentPaths}; this.maxSessions = options.maxSessions ?? 16; this.leaseMs = options.leaseMs === null ? null : options.leaseMs ?? LEASE_MS; this.activeCount = options.activeCount ?? (() => 0); this.onOutput = options.onOutput; }
+  constructor(private readonly options: DevelopmentSessionOptions = {}) { this.codexPermissions=options.codexPermissions; this.gitSshCommand=options.gitSshCommand; this.paths = {...options.agentPaths}; this.maxSessions = options.maxSessions ?? 16; this.leaseMs = options.leaseMs === null ? null : options.leaseMs ?? LEASE_MS; this.activeCount = options.activeCount ?? (() => 0); this.onOutput = options.onOutput; }
   setOutputSink(sink: (event: DevelopmentOutput) => void): void { this.onOutput = sink; }
   setExternalOccupancy(count:()=>number):void { this.activeCount=count; }
   updateConfig(agentPaths: Partial<Record<AgentId,string>>, maxSessions: number, sandboxMode?:CodexSandboxMode): void { this.paths = {...agentPaths}; this.maxSessions = maxSessions; this.sandboxMode=sandboxMode; }
@@ -55,16 +55,16 @@ export class DevelopmentSessions {
     agentIdSchema.parse(command.agent);
     const paths={...this.paths},sandboxMode=this.sandboxMode;
     const executable = await resolveDevelopmentAgent(command.agent, paths, command.cwd, environment);
-    if (command.mode === 'resume' && !command.engine_session_id) throw new Error('A native Agent session is required to resume');
-    const args = command.mode === 'resume' ? command.agent === 'codex' ? ['resume', command.engine_session_id!] : ['--session', command.engine_session_id!] : [];
+    const args = command.agent === 'codex' ? ['resume', command.engine_session_id] : ['--session', command.engine_session_id];
     if(command.agent==='codex'&&(this.codexPermissions||sandboxMode)){const mode=sandboxMode??await this.codexPermissions!.mode();args.push('--sandbox',mode);if(mode==='danger-full-access')args.push('-c','approval_policy="never"');}
     const gitEnv=this.gitSshCommand?{GIT_SSH_COMMAND:this.gitSshCommand,GIT_SSH_VARIANT:'ssh'}:{};
     if(command.agent==='codex'&&this.gitSshCommand)args.push('-c','sandbox_workspace_write.network_access=true',...Object.entries(gitEnv).flatMap(([key,value])=>['-c',`shell_environment_policy.set.${key}=${JSON.stringify(value)}`]));
     const history=new DevelopmentAgentSessions({...this.options,cwd:command.cwd,environment});
-    const session: DevelopmentSession = { id: command.session_id, agent: command.agent, cwd: command.cwd, mode: command.mode, status: 'running', ...(command.engine_session_id ? { engine_session_id: command.engine_session_id } : {}) };
+    await history.assertResumable(command.agent,command.cwd,command.engine_session_id);
+    const session: ResumedSession = {id:command.session_id, agent:command.agent, cwd:command.cwd, mode:'resume', status:'running', engine_session_id:command.engine_session_id};
     const tracking=this.options.notices?.track(command.session_id,command.agent,command.engine_session_id,id=>{session.engine_session_id=id;});
     const openCode=tracking&&command.agent==='opencode'?new OpenCodeNoticeEvents(tracking):undefined;
-    const historyLink=command.mode==='new'||openCode?await linkDevelopmentHistory(command.agent,environment,openCode&&{
+    const historyLink=openCode?await linkDevelopmentHistory(command.agent,environment,{
       initial:command.engine_session_id,receive:event=>openCode.receive(event),
     }).catch(()=>undefined):undefined;
     let bridge:Awaited<ReturnType<typeof openCodexNoticeBridge>>;
@@ -72,34 +72,28 @@ export class DevelopmentSessions {
       await Promise.allSettled([historyLink?.dispose?.(),bridge?.dispose()]);
       tracking?.close();
     };
-    let releaseRoots=()=>{},releaseWriter=()=>{};
-    const release=()=>{releaseWriter();releaseRoots();};
-    const assertDirectory=()=>{
-      if (this.options.acquireTerminalWriter&&realpathSync(command.cwd)!==command.cwd) throw Error('The development directory changed during preparation.');
-      this.rootPolicy?.assert(command.cwd);
+    let release=()=>{};
+    const assertDirectory=async()=>{
+      if (await accessibleDirectory(command.cwd)!==command.cwd) throw Error('The development directory changed during preparation.');
     };
     let child: pty.IPty;
     try {
+      await assertDirectory();
       authorize();
-      assertDirectory();
-      releaseWriter=this.options.acquireTerminalWriter?.(session)??releaseWriter;
-      releaseRoots=this.rootPolicy?.acquire(`session:${command.session_id}`,'session',[command.cwd],async()=>{
-        await this.opening.get(command.session_id)?.promise.catch(()=>undefined);
-        if (this.records.has(command.session_id)) await this.stop(command.session_id,'directory-access-removed');
-      })??releaseRoots;
+      release=this.options.acquireTerminalWriter?.(session)??release;
       const env={...(historyLink?.environment??environment),LANG:environment.LANG||'C.UTF-8',TERM:'xterm-256color',...gitEnv};
       if(tracking&&command.agent==='codex'){
         const config=args.flatMap((argument,index)=>argument==='-c'?['-c',args[index+1]!]:[]);
         bridge=await openCodexNoticeBridge(executable,command.cwd,env,config,new CodexNoticeEvents(tracking)).catch(()=>undefined);
       }
+      await assertDirectory();
       authorize();
-      assertDirectory();
       child=pty.spawn(executable,[...args,...(bridge?.flags??historyLink?.flags??[])],{name:'xterm-256color',cols:command.cols,rows:command.rows,cwd:command.cwd,env:env as Record<string,string>});
     } catch (error) {try {await dispose();} finally {release();}throw error;}
     const now = Date.now();
     let exited!:()=>void;
     const exit=new Promise<void>(resolve=>{exited=resolve;});
-    const record:SessionRecord = { spec: command, session, child, output:new PtyOutputBuffer(),pendingOutput:'',readers:new Set(),exited:exit,createdAt: now, updatedAt: now, release,history,historyLink };
+    const record:SessionRecord = { spec: command, session, child, output:new PtyOutputBuffer(),pendingOutput:'',readers:new Set(),exited:exit,createdAt: now, updatedAt: now, release,history };
     if(this.leaseMs !== null) record.timer = setTimeout(() => { void this.stop(command.session_id, 'lease-expired'); }, this.leaseMs);
     this.records.set(command.session_id, record);
     child.onData(data => {record.updatedAt=Date.now();record.pendingOutput+=data;if(record.pendingOutput.length>=4096)this.flush(record);else if(!record.flushTimer)record.flushTimer=setTimeout(()=>this.flush(record),8);});
@@ -113,13 +107,10 @@ export class DevelopmentSessions {
     const record=this.require(id);this.flush(record);return{action:'read',session:record.session,...record.output.read(after)};
   }
 
-  async historySource(id:string,cwd:string,agent:AgentId) {
+  historySource(id:string,cwd:string,agent:AgentId) {
     const record=this.require(id);
     if (cwd!==record.session.cwd||agent!==record.session.agent) throw Error('Development session does not match this project or Agent');
-    const {session,history,historyLink}=record;
-    const nativeId=session.engine_session_id??await historyLink?.resolve(history,cwd);
-    if (nativeId) session.engine_session_id=nativeId;
-    return {store:history,nativeId};
+    return {store:record.history,nativeId:record.session.engine_session_id};
   }
 
   async readWhenReady(id:string,after:number,waitMs:number):Promise<Extract<DevelopmentResult,{action:'read'}>> {
@@ -155,7 +146,7 @@ export class DevelopmentSessions {
         created_at: record.createdAt,
         updated_at: record.updatedAt,
         status: 'running' as const,
-        ...(record.session.engine_session_id ? {engine_session_id:record.session.engine_session_id} : {}),
+        engine_session_id:record.session.engine_session_id,
       })),
       truncated: matching.length > SESSION_LIST_LIMIT,
     };

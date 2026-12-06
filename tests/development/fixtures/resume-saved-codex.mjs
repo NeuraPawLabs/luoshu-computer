@@ -8,7 +8,6 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {fileURLToPath} from 'node:url';
 import {promisify} from 'node:util';
 import {DevelopmentChat} from '../../../dist/lib/development/development-chat.js';
-import {DevelopmentRootPolicy} from '../../../dist/lib/development/root-policy.js';
 
 // Run after npm run build on Linux with Codex and systemd user services available.
 const execFile=promisify(execFileCallback);
@@ -65,7 +64,7 @@ stream_max_retries=0
   assert.match(started.thread_id,/^[a-zA-Z0-9_-]+$/u);
   assert.equal(requests.length,1);
 
-  worker=new DevelopmentChat({stateDir:join(fixture,'worker'),binding:randomUUID(),policy:new DevelopmentRootPolicy({roots:[cwd]}),
+  worker=new DevelopmentChat({stateDir:join(fixture,'worker'),binding:randomUUID(),
     loadEnvironment:async()=>environment});
   const catalog=await worker.handle({action:'chat_saved_catalog'});
   assert.equal(catalog.sessions[0]?.id,started.thread_id);

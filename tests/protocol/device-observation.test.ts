@@ -1,16 +1,15 @@
 import { expect, test } from 'vitest';
 import vectors from './fixtures/device-observation.json' with { type: 'json' };
-import { deviceObservationSchema, deviceServiceReportSchema, requiredDeviceEngineFeatures, developmentPolicySchema, deviceConfigurationResponseSchema, interactionViewSchema, PROTOCOL_VERSION } from '../../src/protocol/index.js';
+import { deviceObservationSchema, deviceServiceReportSchema, requiredDeviceEngineFeatures, deviceConfigurationResponseSchema, interactionViewSchema, PROTOCOL_VERSION } from '../../src/protocol/index.js';
 
-test('v11 observation rejects control fields and obsolete support flags', () => {
+test('v12 observation rejects control fields and obsolete support flags', () => {
   const observation = vectors[0];
-  expect(PROTOCOL_VERSION).toBe(11);
+  expect(PROTOCOL_VERSION).toBe(12);
   expect(deviceObservationSchema.safeParse(observation).success).toBe(true);
   for (const extra of [{development:true},{approved_agents:['codex']},{name:'rewrite'}, {tools:{'luoshu.worker_config':'1'}}]) {
     expect(deviceObservationSchema.safeParse({...observation,...extra}).success).toBe(false);
   }
   expect(deviceObservationSchema.safeParse({...observation,protocol_version:9}).success).toBe(false);
-  expect(developmentPolicySchema.safeParse({mode:'custom',roots:[]}).success).toBe(false);
 });
 
 test('the shared vectors have identical strict parsing semantics', () => {
@@ -34,7 +33,7 @@ test('unknown services carry only bounded diagnostics', () => {
 });
 
 test('configuration responses bind outer status and revision to the actual state', () => {
-  const config = {name:'fixture',capacity:2,agent_paths:{codex:'/opt/codex'},development_policy:{mode:'home',roots:[] as []},maintenance_roots:[],codex_sandbox:'workspace-write' as const};
+  const config = {name:'fixture',capacity:2,agent_paths:{codex:'/opt/codex'},maintenance_roots:[],codex_sandbox:'workspace-write' as const};
   const base = {type:'device_configuration_response' as const,request_id:'r1',device_id:'d1',connection_generation:1,requested_revision:'desired-1'};
   const applied = {desired_revision:'desired-1',applied_revision:'desired-1',desired:config,applied:config,status:'applied' as const,error:null};
   expect(deviceConfigurationResponseSchema.safeParse({...base,status:'applied',state:applied}).success).toBe(true);

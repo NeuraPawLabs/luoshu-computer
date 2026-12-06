@@ -6,7 +6,7 @@ import { buildEnvironmentReport, createIdentity, loadIdentity, loadWorkerConfig,
 import { WorkerState } from './state.js';
 import { idSchema, maintenanceResultSchema, deviceObservationSchema, serverMessageSchema, MAX_WIRE_BYTES, PROTOCOL_VERSION, type Assignment, type MaintenanceRequest, type MaintenanceResult, type ServerMessage, type WorkerMessage, type DeviceObservation, type AgentId, type CodebasePrepareRequest, type CodebasePrepareResult, type DeviceServiceReport } from '../protocol/index.js';
 import { LocalGitCredentialStore } from './git-credentials.js';
-import { validateDevelopmentRoots } from '../development/root-policy.js';
+import {validateMaintenanceRoots} from '../maintenance/roots.js';
 import type {RecoveryCommand,RecoveryResponse,ImportedAck} from '../protocol/index.js';
 import {WorkerConfigController} from './config-controller.js';
 
@@ -62,7 +62,7 @@ export class WorkerClient {
   constructor(options: WorkerClientOptions) {
     this.stateDir = options.stateDir; this.config = options.config; this.suppliedConfig=options.config; this.suppliedReport=options.report;
     this.state = new WorkerState(`${options.stateDir}/worker.db`); this.configController = options.configController;this.serviceReports=options.serviceReports;
-    this.unsubscribeConfig=this.configController?.onApplied(config=>{if(this.config){this.config={...this.config,name:config.name,capacity:config.capacity,agent_paths:config.agent_paths,maintenance_roots:config.maintenance_roots,codex_sandbox:config.codex_sandbox,development_roots:config.development_policy.mode==='home'?undefined:config.development_policy.mode==='custom'?[...config.development_policy.roots]:[]};}});
+    this.unsubscribeConfig=this.configController?.onApplied(config=>{if(this.config){this.config={...this.config,name:config.name,capacity:config.capacity,agent_paths:config.agent_paths,maintenance_roots:config.maintenance_roots,codex_sandbox:config.codex_sandbox};}});
     this.wsFactory = options.wsFactory ?? (url => new WebSocket(url,{maxPayload:MAX_WIRE_BYTES}));
     this.reconnectMinMs = options.reconnectMinMs ?? 1000; this.reconnectMaxMs = options.reconnectMaxMs ?? 30000;
     this.maintenance=options.maintenance;this.codebasePreparation=options.codebasePreparation;
@@ -225,13 +225,12 @@ export class WorkerClient {
   }
 }
 
-export async function pairWorker(options:{stateDir:string;url:string;code:string;capacity:number;codexPath?:string;opencodePath?:string;developmentRoots?:string[];maintenanceRoots?:string[];codexSandbox?:CodexSandboxMode;releaseUrl?:string;releaseRepository?:string;releasePublicKey?:string;fetchImpl?:typeof fetch}):Promise<{workerId:string;status:string}>{
+export async function pairWorker(options:{stateDir:string;url:string;code:string;capacity:number;codexPath?:string;opencodePath?:string;maintenanceRoots?:string[];codexSandbox?:CodexSandboxMode;releaseUrl?:string;releaseRepository?:string;releasePublicKey?:string;fetchImpl?:typeof fetch}):Promise<{workerId:string;status:string}>{
  assertSecureUrl(options.url);
  validateComputerReleaseSource({release_url:options.releaseUrl,release_repository:options.releaseRepository,release_public_key:options.releasePublicKey});
  if(!Number.isInteger(options.capacity)||options.capacity<1||options.capacity>16)throw new Error('Capacity must be an integer from 1 to 16');
  const codexSandbox=codexSandboxModeSchema.parse(options.codexSandbox??'workspace-write');
- const developmentRoots=options.developmentRoots===undefined?undefined:validateDevelopmentRoots(options.developmentRoots);
- const maintenanceRoots=validateDevelopmentRoots(options.maintenanceRoots??[]);
+ const maintenanceRoots=await validateMaintenanceRoots(options.maintenanceRoots??[]);
  const paths=await resolveAgentPaths({agentPaths:{...(options.codexPath?{codex:options.codexPath}:{}),...(options.opencodePath?{opencode:options.opencodePath}:{})}});
  const identity=await createIdentity(options.stateDir);
  const response=await (options.fetchImpl??fetch)(`${options.url.replace(/\/$/,'')}/api/devices/task-join`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({code:options.code,public_key:identity.publicKey}),redirect:'error',signal:AbortSignal.timeout(15_000)});
@@ -241,7 +240,7 @@ export async function pairWorker(options:{stateDir:string;url:string;code:string
  await saveWorkerConfig(options.stateDir,{worker_id:body.device_id,url:options.url,name:body.name,capacity:options.capacity,agent_paths:paths,
   ...(options.releaseUrl===undefined?{}:{release_url:options.releaseUrl,release_public_key:options.releasePublicKey}),
   ...(options.releaseRepository===undefined?{}:{release_repository:options.releaseRepository,release_public_key:options.releasePublicKey}),
-  ...(developmentRoots===undefined?{}:{development_roots:developmentRoots}),maintenance_roots:maintenanceRoots,codex_sandbox:codexSandbox});
+  maintenance_roots:maintenanceRoots,codex_sandbox:codexSandbox});
  return{workerId:body.device_id,status:'active'};
 }
 

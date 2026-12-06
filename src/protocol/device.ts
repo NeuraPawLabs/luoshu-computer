@@ -6,13 +6,6 @@ import { requiredDeviceEngineFeatures } from './assistant-engine.js';
 const nonEmpty = z.string().trim().min(1);
 const absolutePath = z.string().min(1).max(4096).startsWith('/').refine(v => !/[\x00-\x1f\x7f]/.test(v));
 
-export const developmentPolicySchema = z.discriminatedUnion('mode', [
-  z.object({ mode: z.literal('home'), roots: z.tuple([]) }).strict(),
-  z.object({ mode: z.literal('custom'), roots: z.tuple([absolutePath]).rest(absolutePath) }).strict(),
-  z.object({ mode: z.literal('disabled'), roots: z.tuple([]) }).strict(),
-]);
-export type DevelopmentPolicy = z.infer<typeof developmentPolicySchema>;
-
 export const deviceAgentReportSchema = z.object({
   id: agentIdSchema,
   version: z.string().max(120).nullable(),
@@ -109,7 +102,6 @@ export const deviceMutableConfigurationSchema = z.object({
   name: z.string().trim().min(1).max(100),
   capacity: z.number().int().min(1).max(16),
   agent_paths: z.object({ codex: absolutePath.optional(), opencode: absolutePath.optional() }).strict(),
-  development_policy: developmentPolicySchema,
   maintenance_roots: z.array(absolutePath).max(32),
   codex_sandbox: z.enum(['workspace-write', 'danger-full-access']),
 }).strict();

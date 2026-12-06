@@ -37,7 +37,7 @@ test('scoped subtree edits produce committed delivery across successive steps wi
  await writeFile(join(repo,'src','main.txt'),'initial');await writeFile(join(repo,'private.txt'),'outside scope');await command('git',['add','.'],{cwd:repo});await command('git',['commit','-m','initial'],{cwd:repo});
  const base=(await command('git',['rev-parse','HEAD'],{cwd:repo})).stdout.trim();let edits=0;
  const scoped:Assignment={...assignment,permission_scope:'task_workspace',attempt_id:'subtree-step-1',run_id:'same-run',codebases:[{id:'11111111-1111-4111-8111-111111111111',alias:'code',access_mode:'write',source:{kind:'local',path:repo},root_path:'src',default_branch:'main',base_commit:base,branch:'luoshu/feature/subtree'}]};
- const executor=new Executor({state,stateDir:dir,developmentRoots:[dir],emit:event=>state.appendEvent(event),taskWorkspace:async input=>{
+ const executor=new Executor({state,stateDir:dir,emit:event=>state.appendEvent(event),taskWorkspace:async input=>{
   const root=input.write.find(path=>path.endsWith('/src'))!;expect(root).toBeTruthy();expect(input.write).not.toContain(root.slice(0,-4));
   await writeFile(join(root,'main.txt'),'edit-'+(++edits));await writeFile(join(root,'中文.txt'),'中文报告 '+edits);return{exitCode:0,summary:'edited',checks:[],events:[],argv:[]};
  }});
@@ -59,7 +59,7 @@ test('scoped repository collection ignores model-controlled Git metadata and nev
  const base=(await command('git',['rev-parse','HEAD'],{cwd:repo})).stdout.trim();
  const scoped:Assignment={...assignment,permission_scope:'task_workspace',attempt_id:'whole-repository',run_id:'whole-run',codebases:[{id:'11111111-1111-4111-8111-111111111111',alias:'code',access_mode:'write',source:{kind:'local',path:repo},root_path:'.',default_branch:'main',base_commit:base,branch:'luoshu/feature/root'}]};
  state.recordStart(scoped.attempt_id,1,scoped);
- const executor=new Executor({state,stateDir:dir,developmentRoots:[dir],emit:event=>state.appendEvent(event),taskWorkspace:async input=>{
+ const executor=new Executor({state,stateDir:dir,emit:event=>state.appendEvent(event),taskWorkspace:async input=>{
   const root=input.write.find(path=>path.endsWith('/code'))!;expect(root).toBeTruthy();
   // The real object database is outside every model write root. Replacing
   // the visible marker must never redirect host postprocessing into this one.
@@ -154,7 +154,7 @@ test.each([false,true,'codebase'] as const)('executes pinned write and read Code
  const web=await repository('web-source'),api=await repository('api-source');let prompt='';
  const codeAssignment:Assignment={...assignment,attempt_id:'execution_codebases',run_id:'run_1',codebases:[{id:'11111111-1111-4111-8111-111111111111',alias:'web',access_mode:'write',source:{kind:'local',path:web.path},root_path:'.',default_branch:'main',base_commit:web.commit,branch:'luoshu/feature/web'},{id:'22222222-2222-4222-8222-222222222222',alias:'api',access_mode:'read',source:{kind:'local',path:api.path},root_path:'.',default_branch:'main',base_commit:api.commit,branch:null}]};
  let calls=0;
- const executor=new Executor({state,stateDir:dir,developmentRoots:[dir],emit:event=>state.appendEvent(event),agents:{codex:async input=>{calls++;prompt=input.prompt;const target=join(input.cwd,'web');await writeFile(join(target,'index.txt'),'changed');await command('git',['add','.'],{cwd:target});await command('git',['-c','user.name=Worker Test','-c','user.email=worker@test','commit','-m','change'],{cwd:target});if(failCollection==='codebase'){const{rename}=await import('node:fs/promises');await rename(join(target,'.git'),join(target,'.git-held'));}else if(failCollection){const{symlink}=await import('node:fs/promises');await symlink('missing',join(dir,'workspaces',codeAssignment.attempt_id,'outputs','bad'));}return{exitCode:0,summary:'changed',checks:[],events:[],argv:[]};}}});
+ const executor=new Executor({state,stateDir:dir,emit:event=>state.appendEvent(event),agents:{codex:async input=>{calls++;prompt=input.prompt;const target=join(input.cwd,'web');await writeFile(join(target,'index.txt'),'changed');await command('git',['add','.'],{cwd:target});await command('git',['-c','user.name=Worker Test','-c','user.email=worker@test','commit','-m','change'],{cwd:target});if(failCollection==='codebase'){const{rename}=await import('node:fs/promises');await rename(join(target,'.git'),join(target,'.git-held'));}else if(failCollection){const{symlink}=await import('node:fs/promises');await symlink('missing',join(dir,'workspaces',codeAssignment.attempt_id,'outputs','bad'));}return{exitCode:0,summary:'changed',checks:[],events:[],argv:[]};}}});
  state.recordStart(codeAssignment.attempt_id,1,codeAssignment);
  let result=await executor.runAttempt(codeAssignment,5000);
  if(failCollection){

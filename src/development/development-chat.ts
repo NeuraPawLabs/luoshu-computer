@@ -1,7 +1,6 @@
-import {access,realpath} from 'node:fs/promises';
-import {constants} from 'node:fs';
-import {arch,platform} from 'node:os';
-import {join,resolve} from 'node:path';
+import {realpath} from 'node:fs/promises';
+import {arch,platform,userInfo} from 'node:os';
+import {join} from 'node:path';
 import {z} from 'zod';
 import {COMPUTER_VERSION} from '../cli/version.js';
 import {assertSystemdUserAvailable} from '../engines/native-systemd-supervisor.js';
@@ -12,7 +11,8 @@ import {DevelopmentAgentSessions,SESSION_LIST_LIMIT} from './agent-sessions.js';
 import {activeTurn,ChatJournal,ChatRequestError,type CapturedChatFile} from './chat-journal.js';
 import {chatFileCandidates,collectChatFiles,fileDigest} from './chat-files.js';
 import {DevelopmentFiles} from './files.js';
-import {containsDirectory,DevelopmentWriterConflict,overlapsDirectory,type DevelopmentRootPolicy} from './root-policy.js';
+import {containsDirectory} from '../shared/local-path.js';
+import {DevelopmentWriterConflict,overlapsDirectory} from './workspace-writer.js';
 import {resolveDevelopmentAgent} from './sessions.js';
 import {runCodexChat} from './chat-codex.js';
 import {listOpenCodeCommands,runOpenCodeChat} from './chat-opencode.js';
@@ -21,7 +21,6 @@ import {chatText,UnknownChatOutcome,type ChatAgentContext,type ChatNativeAgent} 
 interface ChatOptions {
   stateDir:string;
   binding:string;
-  policy:DevelopmentRootPolicy;
   agentPaths?:Partial<Record<ChatAgent,string>>;
   loadEnvironment:(cwd:string)=>Promise<NodeJS.ProcessEnv>;
   assertAuthorized?:()=>void;
@@ -47,7 +46,7 @@ const nativeAgent=(context:ChatAgentContext)=>context.agent==='codex'?runCodexCh
 
 export class DevelopmentChat {
   private readonly journal:ChatJournal;
-  private readonly files:DevelopmentFiles;
+  private readonly files=new DevelopmentFiles();
   private readonly active=new Map<string,Active>();
   private readonly threads=new Map<string,Active>();
   private readonly terminalWriters=new Map<DevelopmentSession,string|undefined>();
@@ -55,7 +54,6 @@ export class DevelopmentChat {
   private authorizationEpoch=0;
   private closing=false;
   constructor(private readonly options:ChatOptions) {
-    this.files=new DevelopmentFiles({rootPolicy:options.policy});
     this.journal=new ChatJournal(options.stateDir,z.uuid().parse(options.binding));
     if (options.assertAuthorized) {
       this.authorizationTimer=setInterval(()=>{
@@ -91,12 +89,12 @@ export class DevelopmentChat {
     const command=parsed.data;
     switch (command.action) {
       case 'chat_worker_info': {
-        const {default_root:cwd}=this.options.policy.state();
+        const cwd=userInfo().homedir;
         const environment=await this.environment(cwd).catch(()=>process.env);
         assertRequest();
         const agents=await this.detectAgents(cwd,environment);
         assertRequest();
-        return {workspace:{roots:this.options.policy.roots(),agents,
+        return {workspace:{agents,
           platform:{os:platform(),arch:arch(),computer_version:COMPUTER_VERSION}}};
       }
       case 'chat_project_check': {
@@ -107,7 +105,8 @@ export class DevelopmentChat {
         if (!supervised) return {path,agents:[]};
         const agents=await this.detectAgents(path,environment);
         assertRequest();
-        this.options.policy.assert(path);
+        await this.canonicalProject(path);
+        assertRequest();
         return {path,agents};
       }
       case 'chat_turn_start': return {turn:await this.start(command,assertRequest)};
@@ -116,16 +115,13 @@ export class DevelopmentChat {
       case 'chat_saved_history': {
         const path=await this.canonicalProject(command.path);
         assertRequest();
-        this.options.policy.assert(path);
         const environment=await this.environment(path);
         assertRequest();
-        this.options.policy.assert(path);
         const store=new DevelopmentAgentSessions({cwd:path,environment});
         const {messages,truncated}=await store.savedHistory(command.agent,path,command.native_session_id)
           .catch(()=>{throw new ChatRequestError('The saved session history is unavailable for this directory.');});
         await this.canonicalProject(path);
         assertRequest();
-        this.options.policy.assert(path);
         return {messages,truncated};
       }
       case 'chat_turn_read': return {turn:this.journal.read(command.turn_id)};
@@ -141,38 +137,35 @@ export class DevelopmentChat {
     }
   }
   private async savedCatalog(assertRequest:()=>void):Promise<ChatSavedCatalog> {
-    const roots=this.files.roots;
-    if (!roots.length) return {sessions:[],truncated:false};
-    const cwd=this.options.policy.state().default_root;
+    const cwd=userInfo().homedir;
     const environment=await this.options.loadEnvironment(cwd).catch(()=>undefined);
     assertRequest();
     const store=new DevelopmentAgentSessions({cwd,environment});
     // Leave room for historical entries whose directories were removed or replaced.
     // Include managed native threads too: Engine uses their native thread ID
     // to refresh the persisted Luoshu chat title in place.
-    const catalog=await store.catalog(roots,undefined,2*SESSION_LIST_LIMIT);
+    const catalog=await store.catalog(2*SESSION_LIST_LIMIT);
     const directories=[...new Set(catalog.sessions.map(session=>session.cwd))];
     const checked=await Promise.all(directories.map(path=>this.canonicalProject(path).then(()=>path,()=>undefined)));
     assertRequest();
-    const available=new Set(checked.filter(path=>{
-      if (path===undefined) return false;
-      try {this.options.policy.assert(path);return true;}
-      catch {return false;}
-    }));
+    const available=new Set(checked);
     const sessions=catalog.sessions.filter(session=>available.has(session.cwd));
     return {sessions:sessions.slice(0,SESSION_LIST_LIMIT),truncated:catalog.truncated||sessions.length>SESSION_LIST_LIMIT};
   }
   private async commands(command:ChatCommandList,assertRequest:()=>void):Promise<{commands:Array<{name:string;description:string}>}> {
     const cwd=await this.canonicalProject(command.path);
-    assertRequest();this.options.policy.assert(cwd);
+    assertRequest();
     if(command.agent==='codex')return {commands:[]};
     const environment=await this.environment(cwd);
-    assertRequest();this.options.policy.assert(cwd);
+    assertRequest();
     const executable=await resolveDevelopmentAgent(command.agent,this.options.agentPaths??{},cwd,environment);
     const lease=await this.journal.units.acquire(command.chat_id);
     try {
+      await this.canonicalProject(cwd);
+      assertRequest();
       const commands=await listOpenCodeCommands({cwd,executable,environment,lease});
-      assertRequest();this.options.policy.assert(cwd);
+      await this.canonicalProject(cwd);
+      assertRequest();
       return {commands};
     } finally {lease.released();}
   }
@@ -183,12 +176,8 @@ export class DevelopmentChat {
   }
   private async directory(path:string):Promise<string> {
     try {
-      const checked=await this.files.directory(path);
-      await access(checked,constants.R_OK|constants.X_OK);
-      const canonical=await realpath(checked);
-      if (checked!==canonical) throw Error('Project path changed during validation.');
-      const state=resolve(this.options.stateDir);
-      if (containsDirectory(canonical,state)||containsDirectory(state,canonical)) throw Error('Choose a project directory outside the Worker state.');
+      const [canonical,state] = await Promise.all([this.files.directory(path),realpath(this.options.stateDir)]);
+      if (containsDirectory(state,canonical)) throw Error('Choose a project directory outside the Worker state.');
       return canonical;
     } catch (error) { throw new ChatRequestError(errorText(error)); }
   }
@@ -218,7 +207,6 @@ export class DevelopmentChat {
     if (command.native_session_id&&!this.journal.hasThread(command.chat_id)) {
       savedEnvironment=await this.environment(cwd);
       assertRequest();
-      this.options.policy.assert(cwd);
       const store=new DevelopmentAgentSessions({cwd,environment:savedEnvironment});
       if (!await store.hasSavedSession(command.agent,cwd,command.native_session_id)) {
         throw new ChatRequestError('The saved native session is unavailable for this project and Agent.');
@@ -231,7 +219,6 @@ export class DevelopmentChat {
     if (queuedReplay) return queuedReplay;
     if (this.active.size>=(this.options.maxTurns??16)) throw new ChatRequestError('Development chat capacity is full.');
     const prior=this.threads.get(command.chat_id);
-    const release=this.options.policy.acquire(`chat:${command.turn_id}`,'session',[cwd],async()=>{await this.cancel(command.turn_id);});
     let admission:ReturnType<ChatJournal['admit']>;
     try {
       admission=this.journal.admit(command,verifiedSessionId,nativeSessionId=>{
@@ -241,11 +228,10 @@ export class DevelopmentChat {
         }
       });
     } catch (error) {
-      release();
       if (error instanceof DevelopmentWriterConflict) throw new ChatRequestError(error.message);
       throw error;
     }
-    if (!admission.created) {release();return admission.turn;}
+    if (!admission.created) return admission.turn;
     const active:Active={turn:admission.turn,controller:new AbortController(),interactions:new Map(),responses:new Map(),attempted:new Set(),done:Promise.resolve()};
     this.active.set(command.turn_id,active);
     this.threads.set(command.chat_id,active);
@@ -253,7 +239,6 @@ export class DevelopmentChat {
       if (prior) await prior.done;
       await this.execute(active,command,savedEnvironment);
     }).finally(()=>{
-      release();
       this.active.delete(command.turn_id);
       if (this.threads.get(command.chat_id)===active) this.threads.delete(command.chat_id);
     });
@@ -284,7 +269,6 @@ export class DevelopmentChat {
     const assertCurrent=()=>{
       active.controller.signal.throwIfAborted();
       this.authorize();
-      this.options.policy.assert(command.path);
     };
     const resolved=(id:string)=>{if (active.interactions.delete(id)) save({});};
     active.resolved=resolved;

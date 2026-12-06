@@ -13,7 +13,12 @@ const origin=owner.issuer;
 async function fixture(options?:(root:string)=>Promise<Partial<OwnerServerOptions>>){
  const root=await mkdtemp(join(tmpdir(),'native-server-'));const access=new OwnerAccess(root);
  const agent=join(root,'agent');await writeFile(agent,'#!/usr/bin/env node\nprocess.stdin.setEncoding("utf8");process.stdin.on("data",d=>process.stdout.write("echo:"+d));\n',{mode:0o700});
- const server=await startOwnerDevelopmentServer({stateDir:root,roots:[root],agentPaths:{codex:agent},...await options?.(root)});
+ const codexHome=join(root,'owner-codex');await mkdir(codexHome);
+ const db=new Database(join(codexHome,'state_1.sqlite'));
+ db.exec('CREATE TABLE threads (id TEXT, cwd TEXT, rollout_path TEXT, archived INTEGER)');
+ db.prepare('INSERT INTO threads VALUES (?, ?, NULL, 0)').run('native-owner',root);db.close();
+ const server=await startOwnerDevelopmentServer({stateDir:root,agentPaths:{codex:agent},shell:'/bin/bash',
+  environment:{HOME:root,CODEX_HOME:codexHome,PATH:'/usr/bin:/bin'},...await options?.(root)});
  const request=(path:string,body:unknown,credential?:string,requestOrigin=origin)=>fetch(server.url+path,{method:'POST',headers:{'Content-Type':'application/json',Origin:requestOrigin,...(credential?{Authorization:`Bearer ${credential}`}:{})},body:JSON.stringify(body)});
  const device=randomUUID();
  const authorize=(subject=owner.subject)=>{
@@ -54,7 +59,7 @@ test('the owner workbench uses the same Shell environment, Agent profiles and hi
    opencode.exec('CREATE TABLE session (id TEXT, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER, time_archived INTEGER)');
    opencode.prepare('INSERT INTO session VALUES (?,?,?,1,2,NULL)').run('local-opencode',cwd,'Local OpenCode');
    opencode.prepare('INSERT INTO session VALUES (?,?,?,1,5,NULL)').run('second-opencode',second,'Other project');
-   opencode.prepare('INSERT INTO session VALUES (?,?,?,1,8,NULL)').run('outside-opencode',tmpdir(),'Outside allowed directory');
+   opencode.prepare('INSERT INTO session VALUES (?,?,?,1,8,NULL)').run('outside-opencode',tmpdir(),'Outside project directory');
    opencode.prepare('INSERT INTO session VALUES (?,?,?,1,9,NULL)').run('linked-opencode',linked,'Disallowed symbolic link');
   } finally {opencode.close();}
   await writeFile(join(home,'.bashrc'),`echo 'interactive banner'\nexport PATH="${bin}:$PATH"\nexport CODEX_HOME="${codexHome}"\nexport XDG_DATA_HOME="${join(home,'custom-data')}"\nexport XDG_CONFIG_HOME="${join(home,'custom-config')}"\nexport GIT_SSH_COMMAND='ssh -F local-config'\n`);
@@ -77,14 +82,14 @@ test('the owner workbench uses the same Shell environment, Agent profiles and hi
   const listed=await call({action:'sessions',path:cwd});
   expect(listed.sessions.map((item:{id:string})=>item.id)).toEqual(['local-codex','local-opencode']);
   const catalog=await call({action:'session_catalog',recent_paths:[]});
-  expect(catalog.sessions.map((item:{id:string})=>item.id)).toEqual(['local-codex','second-opencode','local-opencode']);
+  expect(catalog.sessions.map((item:{id:string})=>item.id)).toEqual(['local-codex','outside-opencode','second-opencode','local-opencode']);
   const withProject=await call({action:'session_catalog',recent_paths:[join(f.root,'custom-project'),join(f.root,'linked-project'),tmpdir()]});
-  expect(withProject.sessions.map((item:{id:string})=>item.id)).toEqual(['custom-codex','local-codex','second-opencode','local-opencode']);
+  expect(withProject.sessions.map((item:{id:string})=>item.id)).toEqual(['custom-codex','local-codex','outside-opencode','second-opencode','local-opencode']);
   expect((await call({action:'history',path:cwd,agent:'codex',engine_session_id:'local-codex'})).messages).toMatchObject([{role:'user',text:'original local conversation'}]);
   expect(await call({action:'agents',path:f.root})).toMatchObject({agents:[]});
   expect(await call({action:'agents',path:cwd})).toMatchObject({agents:['codex','opencode']});
-  for(const [agent,mode,args] of [['codex','resume','resume local-codex'],['opencode','new','']] as const){
-   await call({action:'open',session_id:agent,agent,cwd,mode,cols:80,rows:24,...(mode==='resume'?{engine_session_id:'local-codex'}:{})});
+  for(const [agent,id,args] of [['codex','local-codex','resume local-codex'],['opencode','local-opencode','--session local-opencode']] as const){
+   await call({action:'open',session_id:agent,agent,cwd,mode:'resume',engine_session_id:id,cols:80,rows:24});
    await expect.poll(async()=>JSON.stringify(await call({action:'read',session_id:agent,after:0}))).toContain(
     [cwd,join(f.root,'codex-profile'),join(f.root,'custom-config'),join(f.root,'custom-data'),'ssh -F local-config','loaded',args].join('|'));
   }
@@ -93,12 +98,12 @@ test('the owner workbench uses the same Shell environment, Agent profiles and hi
 
 test('all native reads and writes require the dedicated owner credential and the bound relay origin',async()=>{
  const f=await fixture();try{
-  for(const body of [{action:'roots'},{action:'list',path:f.root},{action:'session_catalog',recent_paths:[]},{action:'active_sessions'},{action:'read',session_id:'leaked',after:0},{action:'input',session_id:'leaked',data:'secret'},{action:'stop',session_id:'leaked'}]){
+  for(const body of [{action:'list'},{action:'list',path:f.root},{action:'session_catalog',recent_paths:[]},{action:'active_sessions'},{action:'read',session_id:'leaked',after:0},{action:'input',session_id:'leaked',data:'secret'},{action:'stop',session_id:'leaked'}]){
    const denied=await f.request('/native/v1/commands',body,'engine-token');expect(denied.status).toBe(401);expect(await denied.json()).toEqual({error:'Unauthorized'});
   }
-  const paired=f.authorize();const result=await f.request('/native/v1/commands',{action:'roots'},paired.credential);
-  expect(result.headers.get('Cache-Control')).toBe('no-store');expect(await result.json()).toEqual({action:'roots',roots:[f.root]});
-  const denied=await f.request('/native/v1/commands',{action:'roots'},paired.credential,'https://evil.test');expect(denied.status).toBe(403);expect(denied.headers.get('Access-Control-Allow-Origin')).toBeNull();
+  const paired=f.authorize();const result=await f.request('/native/v1/commands',{action:'list',path:f.root},paired.credential);
+  expect(result.headers.get('Cache-Control')).toBe('no-store');expect(await result.json()).toMatchObject({action:'list',path:f.root});
+  const denied=await f.request('/native/v1/commands',{action:'list',path:f.root},paired.credential,'https://evil.test');expect(denied.status).toBe(403);expect(denied.headers.get('Access-Control-Allow-Origin')).toBeNull();
   expect(new URL(f.server.url).hostname).toBe('127.0.0.1');
   expect((await f.request('/native/v1/pair',{proof:'obsolete'})).status).toBe(404);
  }finally{await f.close();}
@@ -108,7 +113,7 @@ test('terminal survives a disconnected client, rejects revoked reads and input, 
  const f=await fixture();try{
   const paired=f.authorize();
   const call=async(body:unknown)=>{const response=await f.request('/native/v1/commands',body,paired.credential);expect(response.status).toBe(200);return response.json();};
-  expect(await call({action:'open',session_id:'local',agent:'codex',cwd:f.root,mode:'new',cols:80,rows:24})).toMatchObject({action:'open',session:{id:'local',status:'running'}});
+  expect(await call({action:'open',session_id:'local',agent:'codex',cwd:f.root,mode:'resume',engine_session_id:'native-owner',cols:80,rows:24})).toMatchObject({action:'open',session:{id:'local',status:'running'}});
   await call({action:'input',session_id:'local',data:'hello\n'});
   await expect.poll(async()=>JSON.stringify(await call({action:'read',session_id:'local',after:0}))).toContain('echo:hello');
   f.access.revoke(paired.credential_id);
@@ -121,7 +126,7 @@ test('a pending terminal read returns new PTY output without waiting for its dea
  const f=await fixture();try{
   const {credential}=f.authorize();
   const command=(body:unknown)=>f.request('/native/v1/commands',body,credential);
-  expect((await command({action:'open',session_id:'live',agent:'codex',cwd:f.root,mode:'new',cols:80,rows:24})).status).toBe(200);
+  expect((await command({action:'open',session_id:'live',agent:'codex',cwd:f.root,mode:'resume',engine_session_id:'native-owner',cols:80,rows:24})).status).toBe(200);
   let returned=false;
   const output=command({action:'read',session_id:'live',after:0,wait_ms:2000}).then(response=>{returned=true;return response;});
   await new Promise(resolve=>setTimeout(resolve,50));
@@ -140,7 +145,7 @@ test('a pending terminal read returns new PTY output without waiting for its dea
 
 test('rebinding isolates the previous native process catalog and rejects old sessions',async()=>{
  const f=await fixture();try{
-  const paired=f.authorize();await f.request('/native/v1/commands',{action:'open',session_id:'old',agent:'codex',cwd:f.root,mode:'new',cols:80,rows:24},paired.credential);
+  const paired=f.authorize();await f.request('/native/v1/commands',{action:'open',session_id:'old',agent:'codex',cwd:f.root,mode:'resume',engine_session_id:'native-owner',cols:80,rows:24},paired.credential);
   f.access.unbind();const next=f.authorize('new-owner');
   expect(next.generation).not.toBe(paired.generation);
   expect(await (await f.request('/native/v1/commands',{action:'active_sessions'},next.credential)).json()).toMatchObject({sessions:[]});
@@ -155,7 +160,7 @@ test('an old owner request delayed while sending its body cannot tear down the n
   const response=new Promise<number>((resolve,reject)=>{delayed.on('response',res=>{res.resume();resolve(res.statusCode!);});delayed.on('error',reject);});
   delayed.write(body.slice(0,1));await new Promise(resolve=>setTimeout(resolve,20));
   f.access.unbind();const next=f.authorize('new-owner');
-  await f.request('/native/v1/commands',{action:'open',session_id:'new-process',agent:'codex',cwd:f.root,mode:'new',cols:80,rows:24},next.credential);
+  await f.request('/native/v1/commands',{action:'open',session_id:'new-process',agent:'codex',cwd:f.root,mode:'resume',engine_session_id:'native-owner',cols:80,rows:24},next.credential);
   delayed.end(body.slice(1));expect(await response).toBe(401);
   expect(await (await f.request('/native/v1/commands',{action:'active_sessions'},next.credential)).json()).toMatchObject({sessions:[{id:'new-process',status:'running'}]});
  }finally{await f.close();}

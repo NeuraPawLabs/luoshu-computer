@@ -1,6 +1,6 @@
 # Release procedure
 
-Computer versions are independent of Engine. Computer `v0.3.0` uses device protocol **v11** and targets Linux x64 with systemd 254+ and cgroup v2. Computer `v0.2.0` uses v10.
+Computer versions are independent of Engine. Current Computer builds use device protocol **v12** and target Linux x64 with systemd 254+ and cgroup v2. The earlier Computer releases `v0.3.0` and `v0.2.0` use v11 and v10 respectively.
 
 ## One-time signing configuration
 
@@ -49,16 +49,9 @@ The installer needs Linux x64, curl, OpenSSL with Ed25519 support, Python 3, tar
 
 The installer saves the verified repository and public key in local `release-source.json`. Setup copies them into the device's local configuration. CLI and daemon updates use GitHub's latest formal release and repeat signature and archive checks. Downloads accept only HTTPS redirects to official GitHub release-asset domains. Unsigned releases are rejected, and active work defers updates.
 
-Existing devices on an earlier protocol must use the v11 installer. The old `luoshu-computer update` rejects a different protocol. After upgrading Engine to v11, let active work finish, then install under the same OS user and restart the existing service.
+Use the installer from the matching signed v12 release when upgrading across protocol versions. Let active work finish, then install under the same OS user. The installer preserves the device identity and local state.
 
-```sh
-RELEASE_TAG='v0.3.0'
-curl -fsSL "https://github.com/NeuraPawLabs/luoshu-computer/releases/download/${RELEASE_TAG}/install.sh" | LUOSHU_RELEASE_TAG="$RELEASE_TAG" sh
-systemctl --user restart luoshu-computer.service
-luoshu-computer status
-```
-
-Skip `setup` for an already paired device. The installer replaces the executable and preserves its local `state` directory, including the pairing identity and configuration.
+Before starting the v12 services, remove the obsolete `roots` property from `development-state/development.json` and any `development_roots` and `development_roots_revision` properties from `state/config.json`. These paths are under the Computer data directory. Keep the enrollment and identity files in place. Restart the service with `luoshu-computer restart` and check `luoshu-computer status`.
 
 Custom static HTTPS feeds remain supported via `setup --release-url URL --release-key /trusted/public.pem`. A public key downloaded beside a release does not establish trust; the local pinned key is authoritative. Key rotation requires an explicit local change to that trust setting, rather than a manifest instructing clients to trust a different key.
 

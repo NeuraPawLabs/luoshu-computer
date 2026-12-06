@@ -1,6 +1,7 @@
 import {generateKeyPairSync, randomBytes, randomUUID, sign, verify, webcrypto} from 'node:crypto';
 import {createServer} from 'node:http';
-import {mkdtemp, rm, writeFile} from 'node:fs/promises';
+import Database from 'better-sqlite3';
+import {mkdir, mkdtemp, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {WebSocketServer, type WebSocket} from 'ws';
@@ -56,8 +57,12 @@ test('relays encrypted owner operations and resumes the same running PTY after t
   access.close();
   const program = join(root,'agent');
   await writeFile(program, '#!/bin/sh\nprintf "prepared\\n"\nwhile IFS= read -r line; do printf "received %s\\n" "$line"; done\n', {mode:0o700});
-  const native = await startOwnerDevelopmentServer({stateDir:root,roots:[root],agentPaths:{codex:program,opencode:'/missing'},
-    shell:'/bin/bash',environment:{HOME:root,PATH:'/usr/bin:/bin'}});
+  const codexHome=join(root,'codex');await mkdir(codexHome);
+  const db=new Database(join(codexHome,'state_1.sqlite'));
+  db.exec('CREATE TABLE threads (id TEXT, cwd TEXT, title TEXT, created_at INTEGER, updated_at INTEGER, rollout_path TEXT, archived INTEGER)');
+  db.prepare('INSERT INTO threads VALUES (?, ?, ?, 1, 1, NULL, 0)').run('saved-demo',root,'Saved demo');db.close();
+  const native = await startOwnerDevelopmentServer({stateDir:root,agentPaths:{codex:program,opencode:'/missing'},
+    shell:'/bin/bash',environment:{HOME:root,CODEX_HOME:codexHome,XDG_DATA_HOME:join(root,'data'),PATH:'/usr/bin:/bin'}});
   const authenticated: { socket: WebSocket; public_key: string; signature: string; nonce: string; device_id: string; binding_id: string }[] = [];
   const received = new Map<string,Reply>();
   const noticeFrames: Array<{type:string;revision:string}> = [];
@@ -79,7 +84,7 @@ test('relays encrypted owner operations and resumes the same running PTY after t
     await expect.poll(() => authenticated.length).toBe(1);
     const [{public_key: remoteKey, signature, nonce, device_id, binding_id}] = authenticated;
     expect({device_id,binding_id}).toEqual({device_id:deviceId,binding_id:bindingId});
-    const signed = `luoshu:development-relay:v1:${nonce}:${deviceId}:${bindingId}:${remoteKey}`;
+    const signed = `luoshu:development-relay:v2:${nonce}:${deviceId}:${bindingId}:${remoteKey}`;
     expect(verify(null,Buffer.from(signed),device.publicKey,Buffer.from(signature,'base64url'))).toBe(true);
     relay.noticesChanged();
     await expect.poll(()=>noticeFrames.length).toBe(1);
@@ -102,8 +107,8 @@ test('relays encrypted owner operations and resumes the same running PTY after t
     const bearer = `Bearer ${exchange.body.credential}`;
     expect(JSON.stringify(authReply)).not.toContain(exchange.body.credential);
     const catalog = await browser('commands',{action:'session_catalog',recent_paths:[]},bearer);
-    expect(await catalog.open(await send(authenticated[0],catalog))).toMatchObject({status:200,body:{sessions:[],truncated:false}});
-    const open = await browser('commands',{action:'open',agent:'codex',session_id:'native-demo',mode:'new',cwd:root,cols:80,rows:24},bearer);
+    expect(await catalog.open(await send(authenticated[0],catalog))).toMatchObject({status:200,body:{sessions:[{id:'saved-demo',cwd:root}],truncated:false}});
+    const open = await browser('commands',{action:'open',agent:'codex',session_id:'native-demo',mode:'resume',engine_session_id:'saved-demo',cwd:root,cols:80,rows:24},bearer);
     expect(await open.open(await send(authenticated[0],open))).toMatchObject({status:200,body:{session:{status:'running'}}});
     const input = await browser('commands',{action:'input',session_id:'native-demo',data:'hello relay\n'},bearer);
     expect(await input.open(await send(authenticated[0],input))).toMatchObject({status:200});
@@ -112,7 +117,7 @@ test('relays encrypted owner operations and resumes the same running PTY after t
     await expect.poll(()=>noticeFrames).toEqual([noticeFrames[0],noticeFrames[0]]);
     expect(authenticated[1].public_key).toBe(remoteKey);
     expect(await send(authenticated[1],input)).toMatchObject({type:'error'});
-    const malformed = await browser('commands',{action:'roots'},bearer);
+    const malformed = await browser('commands',{action:'list',path:root},bearer);
     malformed.wire.envelope.iv = randomBytes(12).toString('base64url');
     expect(await send(authenticated[1],malformed)).toMatchObject({type:'error'});
     const attached = await browser('commands',{action:'active_sessions'},bearer);

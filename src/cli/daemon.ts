@@ -8,7 +8,7 @@ import { applyComputerUpdate, confirmComputerUpdate } from './update.js';
 import { execFile } from 'node:child_process';
 import type { ComputerPaths } from './paths.js';
 import {runtimeMaintenance} from '../runtime/config-maintenance.js';
-import {runtimeDevelopmentRoots,applyRuntimeDevelopmentRoots,codebasePreparation as createCodebasePreparation} from '../development/runtime-roots.js';
+import {codebasePreparation as createCodebasePreparation} from '../runtime/codebase-workspace.js';
 import {CheckpointStore} from '../runtime/checkpoints.js';
 import {WorkerDeliveryService} from '../runtime/delivery.js';
 import {WorkerConfigController} from '../runtime/config-controller.js';
@@ -22,9 +22,8 @@ export async function runComputerDaemon(options: { paths: ComputerPaths }): Prom
   process.env.PATH = agentEnvironmentPath(agentPaths);
   const codexPermissions=new CodexPermissions(options.paths.state);
   const configController=new WorkerConfigController(options.paths.state);
-  const rootPolicy = runtimeDevelopmentRoots(options.paths.state, config);
   const maintenance=runtimeMaintenance(options.paths.state,configController);
-  const ssh=gitSshCommand(options.paths.state);const codebasePreparation=createCodebasePreparation(options.paths.state,rootPolicy,ssh);
+  const ssh=gitSshCommand(options.paths.state);const codebasePreparation=createCodebasePreparation(options.paths.state,ssh);
   const client:WorkerClient = new WorkerClient({ stateDir:options.paths.state, configController, codebasePreparation, serviceReports:()=>[executor.describe()], maintenance });
   const checkpoints=new CheckpointStore(client.state.db);
   const delivery=new WorkerDeliveryService({state:client.state,checkpoints,stateDir:options.paths.state,isExecutionActive:id=>client.state.activeAttemptIds().includes(id)});
@@ -34,12 +33,11 @@ export async function runComputerDaemon(options: { paths: ComputerPaths }): Prom
     codexPermissions, gitSshCommand: ssh,
     state: client.state,
     stateDir: options.paths.state,
-    rootPolicy,
     agentPaths,checkpoints,delivery,
     emitLive: (id,epoch,text) => client.sendLiveProgress(id,epoch,text),
     emit: async event => { client.state.appendEvent(event); await client.send(event).catch(() => undefined); },
   });
-  configController.onApplied((config,revision)=>{applyRuntimeDevelopmentRoots(rootPolicy,config,revision);executor.updateConfig(config.agent_paths,config.codex_sandbox);});
+  configController.onApplied(config=>executor.updateConfig(config.agent_paths,config.codex_sandbox));
   client.onRecovery=command=>delivery.handle(command);
   client.onImported=ack=>delivery.markImported(ack.execution_id,ack.delivery_id,ack.package_sha256);
   client.onOffer = () => true;

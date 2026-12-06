@@ -43,7 +43,7 @@ test('reads paginated Codex messages with roles and returns only the changed suf
   const db=new Database(join(codexHome,'thread_history_1.sqlite'));
   db.exec('CREATE TABLE thread_items (thread_id TEXT, item_id TEXT, item_type TEXT, rollout_ordinal INTEGER, created_at_ms INTEGER, item_json TEXT)');
   const item=db.prepare('INSERT INTO thread_items VALUES (?, ?, ?, ?, ?, ?)');
-  const service=new DevelopmentService({roots:[root],codexHome,opencodeDataDir});
+  const service=new DevelopmentService({codexHome,opencodeDataDir});
   const command={action:'history',path:root,agent:'codex',engine_session_id:'native-1'};
   try {
     item.run('native-1','u1','userMessage',1,1000,JSON.stringify({type:'userMessage',content:[{type:'text',text:'示例\n\nCodex\n这里仍是用户正文'}]}));
@@ -80,61 +80,6 @@ test('reads OpenCode text parts in conversation order and scopes them to the sav
   await expect(sessions.history('opencode', '/other', 'ses-1')).rejects.toThrow(/session/i);
 });
 
-test.each(['codex','opencode'] as const)('links two newly started %s terminals to their own history in the same directory',async agent=>{
-  const {root,codexHome,opencodeDataDir}=await fixture();
-  const state=join(codexHome,'state_1.sqlite');
-  const openCode=join(opencodeDataDir,'opencode.db');
-  const schema=new Database(agent==='codex'?state:openCode);
-  try {
-    if (agent==='codex')schema.exec('ALTER TABLE threads ADD COLUMN originator TEXT; ALTER TABLE threads ADD COLUMN created_at INTEGER; ALTER TABLE threads ADD COLUMN source TEXT');
-    else schema.exec('CREATE TABLE session(id TEXT,directory TEXT,time_archived INTEGER); CREATE TABLE message(id TEXT,session_id TEXT,time_created INTEGER,data TEXT); CREATE TABLE part(id TEXT,message_id TEXT,session_id TEXT,time_created INTEGER,data TEXT)');
-  } finally {schema.close();}
-  const program=join(root,'agent');
-  const database=import.meta.resolve('better-sqlite3');
-  await writeFile(program,`#!${process.execPath}
-    (async()=>{
-      const {default:Database}=await import(${JSON.stringify(database)});
-      const fs=await import('node:fs');
-      process.stdin.setRawMode(true);
-      process.stdin.on('data',async bytes=>{
-        const id=bytes.toString().trim();
-        const cwd=process.cwd();
-        const db=new Database(${JSON.stringify(agent==='codex'?state:openCode)});
-        try {
-          if (${JSON.stringify(agent)}==='codex') {
-            const rollout=cwd+'/'+id+'.jsonl';
-            fs.writeFileSync(rollout,JSON.stringify({type:'response_item',payload:{type:'message',role:'assistant',content:[{type:'output_text',text:id}]}}));
-            db.prepare('INSERT INTO threads VALUES (?,?,?,0,?,1,?)').run(id,cwd,rollout,process.env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE,'cli');
-          } else {
-            db.prepare('INSERT INTO session VALUES (?,?,NULL)').run(id,cwd);
-            db.prepare('INSERT INTO message VALUES (?,?,1,?)').run('m-'+id,id,JSON.stringify({role:'assistant'}));
-            db.prepare('INSERT INTO part VALUES (?,?,?,1,?)').run('p-'+id,'m-'+id,id,JSON.stringify({type:'text',text:id}));
-            const [module,options]=JSON.parse(process.env.OPENCODE_CONFIG_CONTENT).plugin.at(-1);
-            const {LuoshuSession}=await import(module);
-            const plugin=await LuoshuSession({directory:cwd},options);
-            await plugin.event({event:{type:'session.created',properties:{info:{id:'child',directory:cwd,parentID:id}}}});
-            await plugin.event({event:{type:'session.created',properties:{info:{id,directory:cwd}}}});
-          }
-        } finally {db.close();}
-      });
-      process.stdout.write('pty ready');
-    })();`,{mode:0o700});
-  const service=new DevelopmentService({roots:[root],codexHome,opencodeDataDir,agentPaths:{[agent]:program}});
-  const history=(process_id:string)=>service.handle({action:'history',path:root,agent,process_id});
-  try {
-    for (const id of ['pty-a','pty-b']) {
-      await service.handle({action:'open',agent,session_id:id,cwd:root,mode:'new',cols:80,rows:24});
-      await expect.poll(()=>service.sessions.read(id,0).chunks.map(chunk=>chunk.data).join('')).toContain('pty ready');
-      await expect(history(id)).resolves.toMatchObject({messages:[]});
-    }
-    await service.handle({action:'input',session_id:'pty-b',data:'native-b\r'});
-    await expect.poll(()=>history('pty-b')).toMatchObject({engine_session_id:'native-b',messages:[{text:'native-b'}]});
-    await expect(history('pty-a')).resolves.toMatchObject({messages:[]});
-    await service.handle({action:'input',session_id:'pty-a',data:'native-a\r'});
-    await expect.poll(()=>history('pty-a')).toMatchObject({engine_session_id:'native-a',messages:[{text:'native-a'}]});
-  } finally {await service.stopAll();}
-});
-
 test('bounds history while retaining the latest reply and removing terminal escape controls', async () => {
   const { root, rollout, sessions } = await fixture();
   await writeFile(rollout, [message('user', '早'.repeat(300_000)), message('assistant', '最新回复\x1b[2J\x1b]52;c;clipboard\x07')].join('\n'));
@@ -148,11 +93,11 @@ test('bounds history while retaining the latest reply and removing terminal esca
   expect(developmentResultSchema.safeParse(result).success).toBe(true);
 });
 
-test('history commands enforce allowed roots without consuming a development slot', async () => {
+test('history commands verify the saved project without consuming a development slot', async () => {
   const { root, codexHome, opencodeDataDir, rollout } = await fixture();
   await writeFile(rollout, message('assistant', '已保存的回复'));
-  const service = new DevelopmentService({ roots: [root], codexHome, opencodeDataDir, maxSessions: 0 });
+  const service = new DevelopmentService({ codexHome, opencodeDataDir, maxSessions: 0 });
   await expect(service.handle({ action: 'history', agent: 'codex', path: root, engine_session_id: 'native-1' })).resolves.toMatchObject({messages:[{role:'assistant',text:'已保存的回复'}]});
   expect(service.active()).toBe(0);
-  await expect(service.handle({ action: 'history', agent: 'codex', path: '/outside', engine_session_id: 'native-1' })).rejects.toThrow(/outside an allowed root/);
+  await expect(service.handle({ action: 'history', agent: 'codex', path: codexHome, engine_session_id: 'native-1' })).rejects.toThrow(/session/i);
 });

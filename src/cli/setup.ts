@@ -8,7 +8,7 @@ import { installUserService, type ServiceFileOps } from './service.js';
 
 export interface SetupResult { workerId: string; status: string; service: 'started' }
 export interface SetupOptions {
-  server: string; code: string; capacity?: number; releaseUrl?: string; releaseKey?: string; maintenanceRoot?:string; developmentRoots?:string[]; codexSandbox?:CodexSandboxMode; paths: ComputerPaths;
+  server: string; code: string; capacity?: number; releaseUrl?: string; releaseKey?: string; maintenanceRoot?:string; codexSandbox?:CodexSandboxMode; paths: ComputerPaths;
   pair?: typeof pairWorker;
   writeFile?: typeof writeFile; mkdir?: typeof mkdir; chmod?: typeof chmod; rename?: typeof rename;
   run?: (command: string, args: string[]) => Promise<void> | void;
@@ -27,7 +27,7 @@ export async function connectTaskService(options: SetupOptions): Promise<SetupRe
   if (!Number.isInteger(capacity) || capacity < 1 || capacity > 16) throw new Error('Capacity must be an integer from 1 to 16');
   const pair = options.pair ?? pairWorker;
   const result = await pair({ stateDir: options.paths.state, url: options.server, code: options.code, capacity,
-    releaseUrl, releaseRepository, releasePublicKey, codexSandbox:options.codexSandbox, developmentRoots: options.developmentRoots, maintenanceRoots: options.maintenanceRoot ? [options.maintenanceRoot] : [] });
+    releaseUrl, releaseRepository, releasePublicKey, codexSandbox:options.codexSandbox, maintenanceRoots: options.maintenanceRoot ? [options.maintenanceRoot] : [] });
   await (options.mkdir ?? mkdir)(options.paths.state, { recursive: true, mode: 0o700 });
   const io: ServiceFileOps = { writeFile: options.writeFile, mkdir: options.mkdir, chmod: options.chmod, rename: options.rename };
   await installUserService(options.paths, options.run, io);

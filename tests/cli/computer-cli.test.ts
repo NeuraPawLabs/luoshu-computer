@@ -40,14 +40,6 @@ test('parses stable product commands and rejects removed local authorization fla
   expect(() => parseComputerCommand(['stop', '--purge'])).toThrow(/Unknown/);
 });
 
-test('setup supports multiple development roots independently from maintenance roots', () => {
-  expect(parseComputerCommand(['connect-tasks','--server','https://luoshu.test','--code','secret',
-    '--development-root','/home/alice/code','--development-root','/srv/projects','--maintenance-root','/srv/luoshu'])).toMatchObject({
-      developmentRoots: ['/home/alice/code','/srv/projects'], maintenanceRoot: '/srv/luoshu',
-    });
-  expect(()=>parseComputerCommand(['setup','--server','https://luoshu.test','--code','secret','--name','desk','--development-root','../code'])).toThrow(/absolute/);
-});
-
 test('task connection accepts an explicit Codex permission mode and rejects unsupported modes',()=>{
  const base=['connect-tasks','--server','https://luoshu.test','--code','secret'];
  expect(parseComputerCommand([...base,'--codex-sandbox','danger-full-access'])).toMatchObject({codexSandbox:'danger-full-access'});

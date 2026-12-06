@@ -1,6 +1,7 @@
 import {realpath} from 'node:fs/promises';
 import {isAbsolute} from 'node:path';
 import {z} from 'zod';
+import {COMPUTER_VERSION} from '../cli/version.js';
 import {CodexAppServerClient} from '../engines/codex-rpc.js';
 import {CodexInteractions} from '../engines/codex-interactions.js';
 import {CodexTurnProjection} from '../engines/codex-events.js';
@@ -14,7 +15,7 @@ const changedFiles=z.object({type:z.literal('fileChange'),status:z.literal('comp
   kind:z.object({type:z.enum(['add','delete','update']),move_path:z.string().nullish()})}))});
 const completion=z.object({id:z.string(),items:z.array(z.unknown()).optional()});
 const nativeId=z.string().uuid();
-const clientInfo={name:'luoshu-development',version:'0.3.0'};
+const clientInfo={name:'luoshu-development',version:COMPUTER_VERSION};
 
 export function runCodexChat(context:ChatAgentContext):ChatNativeAgent {
   const done=chatLatch();

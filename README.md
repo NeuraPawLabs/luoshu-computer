@@ -1,6 +1,6 @@
 # Luoshu Computer
 
-Engine and Computer must use device protocol v11. Install the matching Computer release and reconnect the device before using native Agents.
+Engine and Computer must use device protocol v12. Install the matching Computer release and reconnect the device before using native Agents.
 
 MIT-licensed local execution client for [Luoshu](https://github.com/NeuraPawLabs/luoshu). This repository contains the device runtime, wire protocol, and local tests. The main Luoshu repository contains Engine and Console. Dependencies retain their own licenses.
 
@@ -62,7 +62,7 @@ src/
   engines/      Native Agent sessions and supervised processes
   development/  Directory access and interactive development sessions
   maintenance/  Authorized repository maintenance
-  protocol/     Engine/device wire schemas, protocol v11
+  protocol/     Engine/device wire schemas, protocol v12
   shared/       Security, execution budgets and release validation
 tests/         Behavioral suites grouped by module
 scripts/       Runtime packaging, signing, publishing and installers
@@ -81,6 +81,6 @@ Open the registered device's **Device settings → Worker configuration** in Con
 luoshu-computer connect-tasks --server https://console.example --code '<task-connection-code>'
 ```
 
-The task service and development service use the same device ID and their own credentials, connections and state. Tasks run with the service account’s filesystem permissions. A shared machine uses the same enrollment flow. The device owner grants task execution to the team in Console. Configure Agent permissions and capacity from the registered device's settings. See [device development](docs/owner-native-development.md) for development roots and service commands.
+The task service and development service use the same device ID and their own credentials, connections and state. Tasks run with the service account’s filesystem permissions. A shared machine uses the same enrollment flow. The device owner grants task execution to the team in Console. Configure Agent permissions and capacity from the registered device's settings. See [device development](docs/owner-native-development.md) for directory browsing, terminal resume and service commands.
 
 `luoshu-computer uninstall` removes the installed user services and launcher for the current Linux account. Add `--purge true` to remove its local Computer state.

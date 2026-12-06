@@ -9,21 +9,19 @@ import Database from 'better-sqlite3';
 import {DevelopmentAgentSessions} from '../../src/development/agent-sessions.js';
 import {DevelopmentChat} from '../../src/development/development-chat.js';
 import type {ChatAgentContext} from '../../src/development/chat-native.js';
-import {DevelopmentRootPolicy} from '../../src/development/root-policy.js';
 
 async function fixture(options:{assertAuthorized?:()=>void}={}) {
   const root = await mkdtemp(join(tmpdir(), 'development-chat-'));
   const path = join(root, 'project');
   const alternate=join(root,'alternate');
   await Promise.all([mkdir(path),mkdir(alternate)]);
-  const policy = new DevelopmentRootPolicy({roots:[root]});
   const codexHome=join(root,'codex-home'),opencodeDataDir=join(root,'opencode-data');
   const binding = randomUUID();
   const contexts: ChatAgentContext[] = [];
   const finish: Array<()=>void> = [];
   const respond = vi.fn(async () => {});
   const stop = vi.fn(async () => {});
-  const connect = () => new DevelopmentChat({stateDir:join(root,'state'), binding, policy, agentPaths:{codex:'/usr/bin/true',opencode:'/missing'},
+  const connect = () => new DevelopmentChat({stateDir:join(root,'state'), binding, agentPaths:{codex:'/usr/bin/true',opencode:'/missing'},
     loadEnvironment:async () => ({PATH:'/usr/bin:/bin',CODEX_HOME:codexHome,OPENCODE_DATA_DIR:opencodeDataDir}),
     assertAuthorized:options.assertAuthorized,native:context=>{
       contexts.push(context);
@@ -34,7 +32,7 @@ async function fixture(options:{assertAuthorized?:()=>void}={}) {
     }});
   const chat = connect();
   const start = {action:'chat_turn_start',turn_id:randomUUID(),chat_id:randomUUID(),path,agent:'codex',text:'Hello'} as const;
-  return {root,path,alternate,chat,start,connect,contexts,respond,stop,finish,binding,policy,codexHome,opencodeDataDir};
+  return {root,path,alternate,chat,start,connect,contexts,respond,stop,finish,binding,codexHome,opencodeDataDir};
 }
 
 async function nativeSessions(f:Awaited<ReturnType<typeof fixture>>) {
@@ -116,11 +114,11 @@ test('adopts an indexed native session once across separate journal connections'
     await expect.poll(()=>contexts.map(context=>context.nativeSessionId)).toEqual(['saved-codex']);
     expect(await chat.handle(winners[0].command)).toEqual(winners[0].result.value);
     await expect(chat.handle({...winners[0].command,native_session_id:'other'})).rejects.toThrow('different input');
-    expect(await chat.handle({action:'chat_saved_catalog'})).toMatchObject({sessions:[{id:'ses_saved'},{id:'ses_foreign'}]});
+    expect(await chat.handle({action:'chat_saved_catalog'})).toMatchObject({sessions:[{id:'saved-codex'},{id:'ses_saved'},{id:'ses_foreign'}]});
   } finally {await Promise.all([chat.close(),other.close()]);await rm(f.root,{recursive:true,force:true});}
 });
 
-test('fills the bounded native catalog after excluding a managed session',async()=>{
+test('includes managed sessions in the bounded native catalog',async()=>{
   const f=await fixture();
   try {
     await nativeSessions(f);
@@ -134,13 +132,13 @@ test('fills the bounded native catalog after excluding a managed session',async(
       if (!('sessions' in catalog)) throw Error('Expected a native session catalog');
       expect(catalog.truncated).toBe(true);
       expect(catalog.sessions).toHaveLength(100);
-      expect(catalog.sessions.map(session=>session.id)).not.toContain('saved-codex');
-      expect(catalog.sessions[0].id).toBe('legacy-98');
+      expect(catalog.sessions[0].id).toBe('saved-codex');
+      expect(catalog.sessions[1].id).toBe('legacy-98');
     } finally {db.close();}
   } finally {await f.chat.close();await rm(f.root,{recursive:true,force:true});}
 });
 
-test.each(['authorization','roots'] as const)('rechecks %s after reading the saved transcript',async changed=>{
+test('rechecks authorization after reading the saved transcript',async()=>{
   let release!:()=>void,entered!:()=>void;
   const ready=new Promise<void>(resolve=>{entered=resolve;});
   const wait=new Promise<void>(resolve=>{release=resolve;});
@@ -156,10 +154,9 @@ test.each(['authorization','roots'] as const)('rechecks %s after reading the sav
   try {
     await nativeSessions(f);
     const request=f.chat.handle({action:'chat_saved_history',path:f.path,agent:'codex',native_session_id:'saved-codex'});
-    const rejected=expect(request).rejects.toThrow(changed==='authorization'?/no longer authorized/:/outside an allowed root/);
+    const rejected=expect(request).rejects.toThrow(/no longer authorized/);
     await Promise.race([ready,rejected]);
-    if (changed==='authorization') authorized=false;
-    else f.policy.setApplied([],'history-disallowed');
+    authorized=false;
     release();
     await rejected;
   } finally {release();read.mockRestore();await f.chat.close();await rm(f.root,{recursive:true,force:true});}
@@ -192,13 +189,15 @@ test('imports only the verified OpenCode conversation into its private database 
   } finally {db.close();await f.chat.close();await rm(f.root,{recursive:true,force:true});}
 });
 
-test('checks a canonical permitted project and rejects symlink paths', async () => {
+test('checks a project by its canonical path and keeps private state out of chat', async () => {
   const {root,path,chat}=await fixture();
   try {
     const link=join(root,'link');
     await symlink(path,link);
     await expect(chat.handle({action:'chat_project_check',path:`${path}/.`})).resolves.toEqual({path,agents:['codex']});
-    await expect(chat.handle({action:'chat_project_check',path:link})).rejects.toThrow('Symbolic links');
+    await expect(chat.handle({action:'chat_project_check',path:link})).resolves.toEqual({path,agents:['codex']});
+    await expect(chat.handle({action:'chat_project_check',path:root})).resolves.toMatchObject({path:root});
+    await expect(chat.handle({action:'chat_project_check',path:join(root,'state')})).rejects.toThrow(/Worker state/);
   } finally {await chat.close();await rm(root,{recursive:true,force:true});}
 });
 

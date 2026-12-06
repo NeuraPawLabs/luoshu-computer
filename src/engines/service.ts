@@ -15,13 +15,12 @@ import type {NativeCodebases,PreparedNativeCodebases} from './native-codebases.j
 import type {NativeCodebaseReceipt} from '../protocol/index.js';
 import type {NativePolicy} from './codex-policy.js';
 import {nativePermissions} from './native-permissions.js';
-import {containsDirectory,type DevelopmentRootPolicy} from '../development/root-policy.js';
 import {nativeCommandReceipt} from './native-command-receipt.js';
 import {NativeCheckWindow} from './native-check-window.js';
 import {fingerprintNativeTree} from './native-check-snapshot.js';
 import {parseNativeCheckTool,sameCheckTargets,type NativeCheckTarget,type NativeDeliveredCheck} from '../protocol/index.js';
 
-interface Options {workspacePath:(id:string,session?:string)=>Promise<string|null>;recoverClient?:(workerId:string)=>Promise<CodexAppServerClient>|CodexAppServerClient;unloadIdle?:()=>Promise<boolean>;quiesce?:()=>Promise<void>;files?:NativeRunFiles;codebases?:NativeCodebases;cleanupOwned?:(session:string,current:()=>void)=>Promise<void>;finalizeCleanup?:(session:string)=>void;rootPolicy?:DevelopmentRootPolicy;generation?:()=>number;emit?:(event:EngineWireEvent)=>void|Promise<void>;authorized?:()=>boolean;capacity?:()=>number;otherActiveCount?:()=>number;sandboxMode?:()=>Promise<CodexSandboxMode>|CodexSandboxMode}
+interface Options {workspacePath:(id:string,session?:string)=>Promise<string|null>;recoverClient?:(workerId:string)=>Promise<CodexAppServerClient>|CodexAppServerClient;unloadIdle?:()=>Promise<boolean>;quiesce?:()=>Promise<void>;files?:NativeRunFiles;codebases?:NativeCodebases;cleanupOwned?:(session:string,current:()=>void)=>Promise<void>;finalizeCleanup?:(session:string)=>void;generation?:()=>number;emit?:(event:EngineWireEvent)=>void|Promise<void>;authorized?:()=>boolean;capacity?:()=>number;otherActiveCount?:()=>number;sandboxMode?:()=>Promise<CodexSandboxMode>|CodexSandboxMode}
 interface ActiveTurn {submission:EngineSubmission;threadId:string;turnId:string|null;acknowledged:Promise<void>;releaseAcknowledgement:()=>void;projection:CodexTurnProjection|null;interactions:CodexInteractions|null;taskTools?:CodexTaskTools;titleTools?:CodexTitleTools;knowledgeTools?:CodexKnowledgeTools;checks?:NativeCheckWindow;early:{method:string;params:unknown}[];generation:number;deadline:number;leaseTimer?:ReturnType<typeof setTimeout>;stopped:boolean}
 
 /** Worker-side allowlisted adapter. It is not a generic App Server proxy. */
@@ -34,9 +33,6 @@ export class CodexEngineService {
  private readonly sessionPreparations=new Map<string,Set<Promise<unknown>>>();
  private readonly preparations=new Map<string,Set<Promise<unknown>>>();
  private readonly preparationTimers=new Map<string,ReturnType<typeof setTimeout>>();
- private readonly rootActivities=new Map<string,()=>void>();
- private readonly rootSubmissions=new Map<string,EngineSubmission>();
- private readonly unsubscribeRoots:()=>void;
  private readonly sessions:CodexSessionService;
  private readonly active=new Map<string,ActiveTurn>();
  private readonly terminalControls=new Map<string,Promise<unknown>>();
@@ -48,7 +44,7 @@ export class CodexEngineService {
  private cleanupQueue:Promise<void>=Promise.resolve();
  private cleanupRequests=0;
  private clearIdleTimer(){if(this.idleTimer)clearTimeout(this.idleTimer);this.idleTimer=undefined;}
- private idleEligible(){return !this.closing&&!this.closed&&!this.requests.size&&!this.active.size&&!this.terminalControls.size&&!this.sessionPreparations.size&&!this.rootActivities.size&&!this.preparationTimers.size&&this.store.canUnload()&&!(this.options.files?.pending().length);}
+ private idleEligible(){return !this.closing&&!this.closed&&!this.requests.size&&!this.active.size&&!this.terminalControls.size&&!this.sessionPreparations.size&&!this.preparationTimers.size&&this.store.canUnload()&&!(this.options.files?.pending().length);}
  private scheduleIdle(){
   this.clearIdleTimer();if(!this.options.unloadIdle||this.idleRelease||!this.sessions.hasClients||!this.idleEligible())return;
   this.idleTimer=setTimeout(()=>{this.idleTimer=undefined;void this.releaseIdle().catch(()=>{/* Failed release fences further admission. */});},60000);this.idleTimer.unref();
@@ -77,18 +73,13 @@ export class CodexEngineService {
    store.finishResult(row.session_key,row.submission_id,{status:state.state as 'completed'|'failed'|'cancelled',replies:final?[final]:[],reason:state.reason},(turn.items??[]).flatMap(item=>{const receipt=nativeCommandReceipt(row.native_thread_id!,row.turn_id!,item);return receipt?[receipt]:[];}));
    const active=this.active.get(row.native_thread_id!);active?.checks?.close();active?.interactions?.close();active?.taskTools?.close();active?.titleTools?.close();active?.knowledgeTools?.close();if(active?.leaseTimer)clearTimeout(active.leaseTimer);this.active.delete(row.native_thread_id!);
   }});
-  this.unsubscribeRoots=options.rootPolicy?.subscribe(()=>{
-   const roots=options.rootPolicy!.roots();
-   for(const s of this.rootSubmissions.values())if(s.codebases?.some(c=>c.source.kind==='local'&&!roots.some(r=>containsDirectory(r,c.source.kind==='local'?c.source.path:''))))this.stopRevokedRoots(s);
-  })??(()=>{});
   this.store.rejectInterruptedPreparations();
   const cleanup:Promise<void>[]=[];
   for(const identity of options.files?.pending()??[]){
    const s=this.store.metadata(identity.engine_session_id,identity.submission_id);
    if(this.store.notDispatched(identity.submission_id)){cleanup.push(options.files!.cancelPreparation(identity));continue;}
-   this.reserveRoots(s,true);
    if(!this.store.submission(s.submission_id)){
-    if(this.store.preparationState(s)==='cancelling')this.stopRevokedRoots(s);
+    if(this.store.preparationState(s)==='cancelling')this.queueStopSubmissionWork(s);
     else{const deadline=this.store.preparationDeadline(s.submission_id);if(deadline!==null)this.armPreparationLease(s,deadline);}
    }
   }
@@ -97,7 +88,7 @@ export class CodexEngineService {
  private clearPreparationLease(id:string){const timer=this.preparationTimers.get(id);if(timer)clearTimeout(timer);this.preparationTimers.delete(id);}
  private armPreparationLease(s:EngineSubmission,deadline:number){
   this.clearPreparationLease(s.submission_id);
-  const expire=()=>{this.clearPreparationLease(s.submission_id);if(!this.store.submission(s.submission_id))this.stopRevokedRoots(s);};
+  const expire=()=>{this.clearPreparationLease(s.submission_id);if(!this.store.submission(s.submission_id))this.queueStopSubmissionWork(s);};
   if(Date.now()>=deadline){expire();return;}
   const timer=setTimeout(expire,deadline-Date.now());timer.unref();this.preparationTimers.set(s.submission_id,timer);
  }
@@ -105,16 +96,7 @@ export class CodexEngineService {
   this.store.assertPreparationAllowed(id);if(this.store.submission(id))return;
   const deadline=this.store.preparationDeadline(id);if(deadline!==null&&Date.now()>=deadline)throw Error('Native preparation lease expired');
  }
- private stopRevokedRoots(s:EngineSubmission){const work=this.stopRootWork(s);this.requests.add(work);void work.catch(()=>{/* Unknown execution remains locked. */}).finally(()=>this.requests.delete(work));}
- private reserveRoots(submission:EngineSubmission,restoring=false){
-  if(!this.options.rootPolicy||!submission.codebases?.length||this.rootActivities.has(submission.submission_id))return;
-  const paths=submission.codebases.flatMap(c=>c.source.kind==='local'?[c.source.path]:[]);
-  const method=restoring?'retainUnresolved':'acquire';
-  const release=this.options.rootPolicy[method]('native:'+submission.submission_id,'preparation',paths,()=>this.stopRootWork(submission));
-  this.rootActivities.set(submission.submission_id,release);this.rootSubmissions.set(submission.submission_id,submission);
-  if(restoring&&paths.some(p=>!this.options.rootPolicy!.roots().some(r=>containsDirectory(r,p))))this.stopRevokedRoots(submission);
- }
- private releaseRoots(id:string){this.rootActivities.get(id)?.();this.rootActivities.delete(id);this.rootSubmissions.delete(id);}
+ private queueStopSubmissionWork(s:EngineSubmission){const work=this.stopSubmissionWork(s);this.requests.add(work);void work.catch(()=>{/* Unknown execution remains locked. */}).finally(()=>this.requests.delete(work));}
  async sweepTransferCaches(now=Date.now()):Promise<void>{
   await this.startup;
   if(this.closing||this.closed||this.cleanupBarrier||!this.options.files)return;
@@ -122,18 +104,16 @@ export class CodexEngineService {
   const sweep=this.options.files.sweepTransferCaches(now,{
    canExpire:async identity=>{
     if(this.closing||this.closed)return false;
-    if(!this.rootActivities.has(identity.submission_id))return true;
     try{
+     const submission=this.store.metadata(identity.engine_session_id,identity.submission_id);
+     if(!submission.codebases?.length||this.options.files?.cached(identity.engine_session_id,identity.run_id,identity.submission_id))return true;
      await this.sessions.assertQuiescent(identity.engine_session_id,identity.submission_id,()=>{
       if(this.closing||this.closed)throw Error('Codex engine is closing');
      });
      return true;
     }catch{return false;}
    },
-   onExpired:identity=>{
-    this.releaseRoots(identity.submission_id);
-    expired=true;
-   },
+   onExpired:()=>{expired=true;},
   });
   this.requests.add(sweep);
   try{await sweep;}finally{
@@ -141,7 +121,7 @@ export class CodexEngineService {
    if(expired)this.scheduleIdle();
   }
  }
- private async stopRootWork(submission:EngineSubmission){
+ private async stopSubmissionWork(submission:EngineSubmission){
   const row=this.store.submission(submission.submission_id);
   if(!row){
    this.clearPreparationLease(submission.submission_id);
@@ -149,7 +129,7 @@ export class CodexEngineService {
    if(submission.codebases?.length)await this.options.codebases?.cancel({engine_session_id:submission.engine_session_id,run_id:submission.run_id,submission_id:submission.submission_id});
    await Promise.allSettled([...(this.preparations.get(submission.submission_id)??[])]);
    await this.options.files?.cancelPreparation({engine_session_id:submission.engine_session_id,run_id:submission.run_id,submission_id:submission.submission_id});
-   this.releaseRoots(submission.submission_id);return;
+   return;
   }
   const active=row.native_thread_id?this.active.get(row.native_thread_id):undefined;
   if(active&&active.submission.submission_id===submission.submission_id)await this.stop(active);
@@ -200,7 +180,7 @@ export class CodexEngineService {
     };
     if(this.options.cleanupOwned){
      if(!this.options.quiesce)throw Error('Native cleanup quiescence is unavailable');
-     if(this.cleanupBarrier||this.requests.size>this.cleanupRequests||this.active.size||this.sessionPreparations.size||this.rootActivities.size||this.preparationTimers.size||!this.store.canUnload(true)||this.options.files?.pending().length)throw Error('Native cleanup quiescence is pending; shared process is busy');
+     if(this.cleanupBarrier||this.requests.size>this.cleanupRequests||this.active.size||this.sessionPreparations.size||this.preparationTimers.size||!this.store.canUnload(true)||this.options.files?.pending().length)throw Error('Native cleanup quiescence is pending; shared process is busy');
      const work=Promise.resolve().then(async()=>{
       try{await this.options.quiesce!();this.sessions.releaseClients();this.cleanupFailure=undefined;}
       catch(error){this.cleanupFailure=error;throw error;}
@@ -234,7 +214,6 @@ export class CodexEngineService {
    await this.options.codebases?.cancel({engine_session_id:s.engine_session_id,run_id:s.run_id,submission_id:s.submission_id});
    await Promise.allSettled([...(this.preparations.get(s.submission_id)??[])]);assertCurrent();
    await this.options.files?.cancelPreparation({engine_session_id:s.engine_session_id,run_id:s.run_id,submission_id:s.submission_id});
-   this.releaseRoots(s.submission_id);
    const session=this.store.session(s.engine_session_id);
    return{action:'workspace_cancel',request_id:request.request_id,engine_session_id:s.engine_session_id,run_id:s.run_id,submission_id:s.submission_id,authorization_revision:s.binding.authorization_revision,session_state:session?.native_status??'missing',native:session?.native_thread_id?{native_thread_id:session.native_thread_id,session_tree_id:session.session_tree_id}:null};
   }
@@ -254,7 +233,6 @@ export class CodexEngineService {
    this.store.ensure({...binding,engine:binding.engine},s.engine_session_id,cwd,request.developer_instructions);
    this.store.registerSubmission(s);
    if(!this.store.submission(s.submission_id))this.armPreparationLease(s,this.store.renewPreparation(s,request.lease_ms));
-   if(!this.store.result(s.engine_session_id,s.submission_id)&&!this.options.files.cached(s.engine_session_id,s.run_id,s.submission_id))this.reserveRoots(s);
    const identity={engine_session_id:s.engine_session_id,run_id:s.run_id,submission_id:s.submission_id};
    let prepared:PreparedNativeCodebases;
    if(this.store.submission(s.submission_id))prepared=await this.options.codebases.prepared(identity,assertCurrent);
@@ -309,7 +287,7 @@ export class CodexEngineService {
      assertCurrent();this.assertPreparationAuthority(identity.submission_id);
     }catch(error){
      if(!this.store.submission(identity.submission_id)){
-      await this.stopRootWork(request.submission);
+      await this.stopSubmissionWork(request.submission);
       throw Object.assign(Error('Native input verification failed before the turn started',{cause:error}),{code:'DEVICE_AGENT_NOT_DISPATCHED'});
      }
      throw error;
@@ -337,7 +315,6 @@ export class CodexEngineService {
     state.stopped=true;state.releaseAcknowledgement();if(this.active.get(state.threadId)===state){if(state.leaseTimer)clearTimeout(state.leaseTimer);this.active.delete(state.threadId);}
     if(this.store.notDispatched(submissionId)){
      await this.options.files?.cancelPreparation({engine_session_id:request.submission.engine_session_id,run_id:request.submission.run_id,submission_id:submissionId});
-     this.releaseRoots(submissionId);
     }
     throw error;
    }
@@ -407,7 +384,7 @@ export class CodexEngineService {
     assertCurrent();
     const delivery=await this.options.files!.collect(request.engine_session_id,request.run_id,request.submission_id,assertCurrent,
      ()=>this.sessions.assertQuiescent(request.engine_session_id,request.submission_id,assertCurrent));
-    assertCurrent();this.releaseRoots(request.submission_id);return{...request,delivery};
+    assertCurrent();return{...request,delivery};
    });
   }
   if(request.action==='output_chunk'){
@@ -585,12 +562,12 @@ export class CodexEngineService {
  async disconnect():Promise<void>{
   if(this.closed)return;this.epoch++;
   const preparing=(this.options.files?.pending()??[]).filter(i=>!this.store.submission(i.submission_id)).map(i=>this.store.metadata(i.engine_session_id,i.submission_id));
-  await Promise.all([...this.active.values()].map(state=>this.stop(state)).concat(preparing.map(s=>this.stopRootWork(s))));
+  await Promise.all([...this.active.values()].map(state=>this.stop(state)).concat(preparing.map(s=>this.stopSubmissionWork(s))));
  }
  close():Promise<void>{
   if(this.closePromise)return this.closePromise;
-  this.closing=true;this.clearIdleTimer();this.unsubscribeRoots();for(const id of this.preparationTimers.keys())this.clearPreparationLease(id);
-  this.closePromise=(async()=>{await this.startup;await this.idleRelease?.catch(()=>{});await this.disconnect();await Promise.allSettled([...this.requests,...this.terminalControls.values()]);this.nativeConnectionLost();for(const id of this.rootActivities.keys())this.releaseRoots(id);this.closed=true;})();
+  this.closing=true;this.clearIdleTimer();for(const id of this.preparationTimers.keys())this.clearPreparationLease(id);
+  this.closePromise=(async()=>{await this.startup;await this.idleRelease?.catch(()=>{});await this.disconnect();await Promise.allSettled([...this.requests,...this.terminalControls.values()]);this.nativeConnectionLost();this.closed=true;})();
   return this.closePromise;
  }
  private async stop(state:ActiveTurn):Promise<void>{

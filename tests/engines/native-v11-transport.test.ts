@@ -11,7 +11,7 @@ test('v11 chunks survive replay and restart, deliver large immutable snapshots a
  const cwd=await mkdtemp(join(tmpdir(),'native-v11-')),db=new Database(':memory:');db.exec('CREATE TABLE codex_native_submissions(submission_id TEXT,status TEXT)');
  const identity={engine_session_id:'session',run_id:'run',submission_id:'submission'},bytes=Buffer.alloc(12*1024*1024+17,0x5d),manifest=[{file_key:'file_0',name:'input.bin',mime_type:'application/octet-stream',size_bytes:bytes.length,sha256:sha(bytes)}];
  try{
-  expect(PROTOCOL_VERSION).toBe(11);let files=new NativeRunFiles(db,()=>true);const input={cwd,...identity,input_files:manifest};files.plan(input);
+  expect(PROTOCOL_VERSION).toBe(12);let files=new NativeRunFiles(db,()=>true);const input={cwd,...identity,input_files:manifest};files.plan(input);
   for(let offset=0;offset<bytes.length;offset+=NATIVE_CHUNK_BYTES){const content=bytes.subarray(offset,offset+NATIVE_CHUNK_BYTES);await files.writeInput(input,'file_0',offset,content,()=>{});await files.writeInput(input,'file_0',offset,content,()=>{});}
   await expect(files.writeInput(input,'file_0',0,Buffer.from('bad'),()=>{})).rejects.toThrow();
   files=new NativeRunFiles(db,()=>true);const paths=await files.prepare(input);expect(sha(await readFile(join(paths.inputs,'input.bin')))).toBe(sha(bytes));await writeFile(join(paths.outputs,'output.bin'),bytes);

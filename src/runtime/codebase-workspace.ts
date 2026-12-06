@@ -1,8 +1,8 @@
 import {chmod, lstat, mkdir, readdir, realpath,readFile,writeFile} from 'node:fs/promises';
 import {relative, resolve, sep} from 'node:path';
 import {runGitCommand} from './git-command.js';
-import {codebaseAssignmentSchema, codebaseExecutionResultSchema, type CodebaseAssignment, type CodebaseExecutionResult, type CodebasePrepareSpec} from '../protocol/index.js';
-import {homedir} from 'node:os';
+import {codebaseAssignmentSchema, codebaseExecutionResultSchema, type CodebaseAssignment, type CodebaseExecutionResult, type CodebasePrepareRequest, type CodebasePrepareSpec, type DeviceServiceReport} from '../protocol/index.js';
+import {accessibleDirectory} from '../shared/local-path.js';
 import {withOutputRoot,removeOwnedWorkspace} from './files.js';
 
 const workspaceId = /^[A-Za-z0-9_-]{1,100}$/;
@@ -33,22 +33,13 @@ async function git(args: string[], cwd?: string, gitSshCommand?: string,signal?:
   return runGitCommand(args,{cwd,gitSshCommand,signal});
 }
 
-async function localSource(path: string, allowedRoots: string[]): Promise<string> {
-  const actual = await realpath(path);
-  const info = await lstat(actual);
-  if (!info.isDirectory() || info.isSymbolicLink()) throw new Error('Local Codebase must be a real directory');
-  const roots = await Promise.all(allowedRoots.map(root => realpath(root)));
-  if (!roots.some(root => contained(root, actual))) throw new Error('Local Codebase is outside an allowed root');
-  return actual;
-}
-
-export async function resolveCodebaseAssignments(options:{codebases:CodebasePrepareSpec[];allowedRoots?:string[];gitSshCommand?:string;signal?:AbortSignal}):Promise<CodebaseAssignment[]> {
+export async function resolveCodebaseAssignments(options:{codebases:CodebasePrepareSpec[];gitSshCommand?:string;signal?:AbortSignal}):Promise<CodebaseAssignment[]> {
   const results:CodebaseAssignment[]=[];
   for(const codebase of options.codebases){
     options.signal?.throwIfAborted();
     let baseCommit:string;
     if(codebase.source.kind==='local'){
-      const source=await localSource(codebase.source.path,options.allowedRoots??[homedir()]);
+      const source=await accessibleDirectory(codebase.source.path);
       baseCommit=await git(['rev-parse',codebase.default_branch],source,options.gitSshCommand,options.signal);
     }else{
       const output=await git(['ls-remote','--heads',codebase.source.repository_url,`refs/heads/${codebase.default_branch}`],undefined,options.gitSshCommand,options.signal);
@@ -98,7 +89,6 @@ export async function prepareCodebaseWorkspace(options: {
   stateDir: string;
   workspaceId: string;
   codebases: CodebaseAssignment[];
-  allowedRoots?: string[];
   gitSshCommand?: string;
   signal?:AbortSignal;
   /** The caller has already reserved and pinned the exact Run root in its
@@ -140,7 +130,7 @@ export async function prepareCodebaseWorkspace(options: {
       options.signal?.throwIfAborted();
       const destination = resolve(codebase.access_mode === 'write' ? targets : references, codebase.alias);
       const source = codebase.source.kind === 'local'
-        ? await localSource(codebase.source.path, options.allowedRoots ?? [homedir()])
+        ? await accessibleDirectory(codebase.source.path)
         : codebase.source.repository_url;
       await git(['clone', '--no-checkout', ...(codebase.source.kind === 'local' ? ['--no-local'] : []), '--', source, destination], undefined, options.gitSshCommand,options.signal);
       if (codebase.access_mode === 'write') await git(['switch', '-C', codebase.branch!, codebase.base_commit], destination, options.gitSshCommand,options.signal);
@@ -160,6 +150,23 @@ export async function prepareCodebaseWorkspace(options: {
     // Keep partial preparation; never erase potential task work to retry.
     throw error;
   }
+}
+
+export function codebasePreparation(stateDir: string, gitSshCommand?: string) {
+  const activeRequests = new Set<string>();
+  return {
+    describe: (): DeviceServiceReport => ({id:'codebase-preparation',type:'codebase_preparation',version:'1',agent_id:null,status:'ready',reason:null,features:['codebase_preparation']}),
+    prepare: async (request: CodebasePrepareRequest) => {
+      if (activeRequests.has(request.request_id)) throw Error('Codebase preparation request is already active');
+      activeRequests.add(request.request_id);
+      try {
+        const assignments = await resolveCodebaseAssignments({codebases:request.codebases,gitSshCommand});
+        const workspace = await prepareCodebaseWorkspace({stateDir,workspaceId:request.run_id,codebases:assignments,gitSshCommand});
+        return workspace.codebases.map(item => ({codebase_id:item.id,base_commit:item.base_commit,branch:item.branch,checkout_path:item.checkout_path,
+          ...(item.read_isolation ? {read_isolation:item.read_isolation} : {})}));
+      } finally { activeRequests.delete(request.request_id); }
+    },
+  };
 }
 
 function paths(output: string): string[] {

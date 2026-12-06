@@ -17,7 +17,7 @@ const args = ['setup', '--server', 'https://console.example.test', '--code', 'on
 
 test('setup and task attachment use different commands', () => {
   expect(parseComputerCommand(args)).toMatchObject({command:'setup'});
-  expect(parseComputerCommand([...args, '--development-root', '/work'])).toMatchObject({developmentRoots:['/work']});
+  expect(() => parseComputerCommand([...args, '--development-root', '/work'])).toThrow(/Unknown/);
   expect(() => parseComputerCommand([...args, '--capacity', '4'])).toThrow(/Unknown/);
   expect(() => parseComputerCommand([...args, '--maintenance-root', '/work'])).toThrow(/Unknown/);
   expect(parseComputerCommand(['connect-tasks','--server','https://console.example.test','--code','one-use','--capacity','4'])).toMatchObject({command:'connect-tasks',capacity:4});
@@ -65,7 +65,7 @@ test('enrolls and starts the development service with no stored registration cod
     expect((await stat(join(f.paths.state, 'development.json'))).mode & 0o777).toBe(0o600);
     expect((await stat(join(f.paths.state, 'identity.json'))).mode & 0o777).toBe(0o600);
     const config = await loadDevelopmentConfig(f.paths.state);
-    expect(config).toMatchObject({device_id:f.deviceId, issuer:f.issuer, roots:[f.home], name:'Home PC'});
+    expect(config).toMatchObject({device_id:f.deviceId, issuer:f.issuer, name:'Home PC'});
     const access = new OwnerAccess(f.paths.state);
     try { expect(access.developmentBinding()).toMatchObject({issuer:f.issuer, origin:f.issuer, subject:f.ownerId, device_id:f.deviceId, binding_id:config.binding_id}); }
     finally { access.close(); }
@@ -109,13 +109,10 @@ test('the same account can configure both services with separate identities',asy
 test('after service startup failure, setup retries without consuming a second code', async () => {
   const f = await fixture();
   try {
-    const work = join(f.home, 'repos');
-    await mkdir(work);
-    const options = {...f.options, developmentRoots:[work]};
+    const options = f.options;
     await expect(setupDevelopmentComputer({...options, run: () => { throw new Error('systemd unavailable'); }})).rejects.toThrow('systemd unavailable');
     await expect(setupDevelopmentComputer(options)).resolves.toMatchObject({workerId:f.deviceId, service:'started'});
     expect(f.requests).toHaveLength(1);
-    expect((await loadDevelopmentConfig(f.paths.state)).roots).toEqual([work]);
   } finally { await f.close(); }
 });
 

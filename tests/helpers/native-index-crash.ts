@@ -24,4 +24,4 @@ syncBuiltinESMExports();
 const {default:Database}=await import('better-sqlite3');
 const {NativeCodebases}=await import('../../src/engines/native-codebases.js');
 const db=new Database(options.db);
-try{await new NativeCodebases(db,{stateDir:options.state,allowedRoots:()=>[options.source]}).collect(options.input,true);throw Error('Expected crash boundary was not reached');}finally{db.close();}
+try{await new NativeCodebases(db,{stateDir:options.state}).collect(options.input,true);throw Error('Expected crash boundary was not reached');}finally{db.close();}

@@ -16,7 +16,7 @@ async function fixture(){
  const git=async(args:string[],cwd=source)=>(await exec('git',args,{cwd})).stdout.trim();
  await git(['init','-b','main']);await git(['config','user.name','Fixture']);await git(['config','user.email','fixture@example.invalid']);
  await writeFile(join(source,'index.txt'),'base');await git(['add','.']);await git(['commit','-m','initial']);const base=await git(['rev-parse','HEAD']);
- const db=new Database(':memory:'),service=new NativeCodebases(db,{stateDir:state,allowedRoots:()=>[source]});
+ const db=new Database(':memory:'),service=new NativeCodebases(db,{stateDir:state});
  const spec={id:'11111111-1111-4111-8111-111111111111',alias:'app',access_mode:'write' as const,source:{kind:'local' as const,path:source},root_path:'.',default_branch:'main'};
  const input={engine_session_id:'session',run_id:'run',submission_id:'submission',codebases:[spec]};
  return{root,source,state,git,base,db,service,spec,input,close:async()=>{db.close();await workspaceHelpers.removeCodebaseWorkspace(join(state,'runs','run','references','app'));await rm(root,{recursive:true,force:true});}};
@@ -27,7 +27,7 @@ test('native Codebase journal pins real source commit and coalesces repeat prepa
   expect(first.assignments[0]).toMatchObject({base_commit:f.base,branch:'luoshu/feature/run-app'});
   expect(first.workspace.path).toBe(join(f.state,'runs','run'));expect(first.write).toEqual([join(f.state,'runs','run','targets','app')]);expect(first.read).toEqual([]);
   await writeFile(join(f.source,'index.txt'),'new branch head');await f.git(['add','.']);await f.git(['commit','-m','next']);
-  const reopened=new NativeCodebases(f.db,{stateDir:f.state,allowedRoots:()=>[f.source]});
+  const reopened=new NativeCodebases(f.db,{stateDir:f.state});
   expect(await reopened.prepare(f.input)).toEqual(first);expect(await readFile(join(first.write[0],'index.txt'),'utf8')).toBe('base');
   expect(f.db.prepare('SELECT COUNT(*) AS n FROM assistant_native_codebases').get()).toEqual({n:1});
  }finally{await f.close();}
@@ -36,7 +36,7 @@ test('native Codebase cancellation stops an in-flight real Git SSH operation wit
  const f=await fixture(),helper=join(f.root,'ssh'),pidFile=join(f.root,'helper-pid');let work:Promise<unknown>|undefined;
  try{
   await writeFile(helper,`#!${process.execPath}\nrequire('node:fs').writeFileSync(${JSON.stringify(pidFile)},String(process.pid));process.on('SIGTERM',()=>{});setInterval(()=>{},1000);\n`,{mode:0o700});
-  const service=new NativeCodebases(f.db,{stateDir:f.state,allowedRoots:()=>[],gitSshCommand:helper}),input={...f.input,codebases:[{...f.spec,source:{kind:'git' as const,repository_url:'ssh://fixture.invalid/project.git'}}]};
+  const service=new NativeCodebases(f.db,{stateDir:f.state,gitSshCommand:helper}),input={...f.input,codebases:[{...f.spec,source:{kind:'git' as const,repository_url:'ssh://fixture.invalid/project.git'}}]};
   work=service.prepare(input);void work.catch(()=>{});
   await expect.poll(()=>readFile(pidFile,'utf8').catch(()=>null),{timeout:5000}).not.toBeNull();
   await expect(service.cancel({...input,engine_session_id:'foreign'})).rejects.toThrow(/identity/i);
@@ -54,7 +54,7 @@ test('cancelling real Git clone retains its pinned commit and partial Run direct
  try{
   const advertisement=f.base+' refs/heads/main\0symref=HEAD:refs/heads/main\n',packet=(Buffer.byteLength(advertisement)+4).toString(16).padStart(4,'0')+advertisement+'0000';
   await writeFile(helper,`#!${process.execPath}\nconst fs=require('node:fs');if(!fs.existsSync(${JSON.stringify(marker)})){fs.writeFileSync(${JSON.stringify(marker)},'resolved');process.stdout.write(${JSON.stringify(packet)});}else{fs.writeFileSync(${JSON.stringify(pidFile)},String(process.pid));process.on('SIGTERM',()=>{});setInterval(()=>{},1000);}\n`,{mode:0o700});
-  const service=new NativeCodebases(f.db,{stateDir:f.state,allowedRoots:()=>[],gitSshCommand:helper}),input={...f.input,codebases:[{...f.spec,source:{kind:'git' as const,repository_url:'ssh://fixture.invalid/project.git'}}]};
+  const service=new NativeCodebases(f.db,{stateDir:f.state,gitSshCommand:helper}),input={...f.input,codebases:[{...f.spec,source:{kind:'git' as const,repository_url:'ssh://fixture.invalid/project.git'}}]};
   work=service.prepare(input);void work.catch(()=>{});
   await expect.poll(()=>readFile(pidFile,'utf8').catch(()=>null),{timeout:5000}).not.toBeNull();
   const row=f.db.prepare('SELECT state,assignments_json FROM assistant_native_codebases').get() as {state:string;assignments_json:string};
@@ -88,7 +88,7 @@ test('native preparation saves pin before checkout failure and never follows cha
 });
 test('cancellation identity alone cannot authorize deletion of an unowned partial directory',async()=>{
  const f=await fixture();try{
-  const service=new NativeCodebases(f.db,{stateDir:f.state,allowedRoots:()=>[]}),input={...f.input,codebases:[{...f.spec,source:{kind:'git' as const,repository_url:'ssh://fixture.invalid/project.git'}}]};new CodexSessionStore(f.db);
+  const service=new NativeCodebases(f.db,{stateDir:f.state}),input={...f.input,codebases:[{...f.spec,source:{kind:'git' as const,repository_url:'ssh://fixture.invalid/project.git'}}]};new CodexSessionStore(f.db);
   f.db.prepare("INSERT INTO assistant_native_codebases VALUES(?,?,?,?,NULL,'resolving')").run(input.run_id,input.engine_session_id,input.submission_id,JSON.stringify(input.codebases));f.db.prepare('INSERT INTO codex_cancelled_preparations VALUES(?,?)').run(input.submission_id,JSON.stringify(input));
   await mkdir(join(f.state,'runs',input.run_id,'targets','app'),{recursive:true});await writeFile(join(f.state,'runs',input.run_id,'targets','app','partial.txt'),'partial');
   await expect(service.cleanupSession('session')).rejects.toThrow(/settled|ownership/);expect((await lstat(join(f.state,'runs','run','targets'))).isDirectory()).toBe(true);expect(await readFile(join(f.state,'runs','run','targets','app','partial.txt'),'utf8')).toBe('partial');expect(()=>f.db.transaction(()=>service.purgeSessionData('session'))()).toThrow(/settled|ownership/);
@@ -98,7 +98,7 @@ test('failed uncancelled partial preparation remains for recovery and cleanup re
  const f=await fixture(),helper=join(f.root,'failed-ssh'),pidFile=join(f.root,'failed-pid');let work:Promise<unknown>|undefined;
  try{
   await writeFile(helper,`#!${process.execPath}\nrequire('node:fs').writeFileSync(${JSON.stringify(pidFile)},String(process.pid));process.exit(9);\n`,{mode:0o700});
-  const service=new NativeCodebases(f.db,{stateDir:f.state,allowedRoots:()=>[],gitSshCommand:helper}),input={...f.input,codebases:[{...f.spec,source:{kind:'git' as const,repository_url:'ssh://fixture.invalid/project.git'}}]};
+  const service=new NativeCodebases(f.db,{stateDir:f.state,gitSshCommand:helper}),input={...f.input,codebases:[{...f.spec,source:{kind:'git' as const,repository_url:'ssh://fixture.invalid/project.git'}}]};
   await expect(service.prepare(input)).rejects.toThrow();expect(f.db.prepare('SELECT state FROM assistant_native_codebases').get()).toEqual({state:'resolving'});
   await expect(service.cleanupSession('session')).rejects.toThrow(/settled/);expect(f.db.prepare('SELECT COUNT(*) AS n FROM assistant_native_codebases').get()).toEqual({n:1});
  }finally{await work?.catch(()=>{});await f.close();}
@@ -107,7 +107,7 @@ test('cancelled creator-owned partial Run can be cleaned after preparation has d
  const f=await fixture();try{
   const prepared=await f.service.prepare(f.input);await writeFile(join(prepared.workspace.path,'partial-marker'),'retain until cleanup');
   f.db.prepare("UPDATE assistant_native_codebases SET state='pinned' WHERE run_id=?").run(f.input.run_id);
-  const cancelled=new NativeCodebases(f.db,{stateDir:f.state,allowedRoots:()=>[f.source],isPreparationCancelled:identity=>identity.run_id===f.input.run_id});
+  const cancelled=new NativeCodebases(f.db,{stateDir:f.state,isPreparationCancelled:identity=>identity.run_id===f.input.run_id});
   await cancelled.cleanupSession(f.input.engine_session_id);await expect(lstat(prepared.workspace.path)).rejects.toMatchObject({code:'ENOENT'});
   f.db.transaction(()=>cancelled.purgeSessionData(f.input.engine_session_id))();expect(f.db.prepare('SELECT * FROM native_codebase_workspace_owners').all()).toEqual([]);
  }finally{await f.close();}
@@ -119,16 +119,16 @@ test('foreign Git index lock blocks Codebase cleanup and preserves the checkout'
   expect(await readFile(lock,'utf8')).toBe('foreign lock');await rm(lock);await f.service.cleanupSession(f.input.engine_session_id);await expect(lstat(prepared.workspace.path)).rejects.toMatchObject({code:'ENOENT'});
  }finally{await f.close();}
 });
-test('local root authorization and partial workspace survive rejection',async()=>{
+test('an existing partial workspace survives rejection',async()=>{
  const f=await fixture();try{
-  const denied=new NativeCodebases(f.db,{stateDir:f.state,allowedRoots:()=>[]});await expect(denied.prepare(f.input)).rejects.toThrow(/root|authorized/i);
+  const denied=new NativeCodebases(f.db,{stateDir:f.state});await expect(denied.prepare(f.input)).rejects.toThrow(/root|authorized/i);
   const partial=join(f.state,'runs','run');await mkdir(partial,{recursive:true});await writeFile(join(partial,'preserve.txt'),'unfinished work');
   await expect(f.service.prepare(f.input)).rejects.toThrow(/partial|identity|complete/i);expect(await readFile(join(partial,'preserve.txt'),'utf8')).toBe('unfinished work');
  }finally{await f.close();}
 });
 test('native preparation rejects aliased state directories and unsafe repository protocols',async()=>{
  const f=await fixture();try{
-  const linked=join(f.root,'linked');await symlink(f.state,linked);const service=new NativeCodebases(f.db,{stateDir:linked,allowedRoots:()=>[f.source]});
+  const linked=join(f.root,'linked');await symlink(f.state,linked);const service=new NativeCodebases(f.db,{stateDir:linked});
   await expect(service.prepare(f.input)).rejects.toThrow(/canonical|symbolic|path/);
   await expect(f.service.prepare({...f.input,run_id:'other',submission_id:'other',codebases:[{...f.spec,source:{kind:'git',repository_url:'ext::sh -c unsafe'}}]})).rejects.toThrow(/source|protocol|repository/i);
  }finally{await f.close();}
@@ -157,14 +157,6 @@ test('ready workspace identity is revalidated and cannot redirect a replay to an
   saved.workspace.codebases[0].checkout_path=f.source;await writeFile(identityPath,JSON.stringify(saved));
   await expect(f.service.prepare(f.input)).rejects.toThrow(/identity|path/);
   await expect(f.service.collect(f.input,true)).rejects.toThrow(/identity|path/);
- }finally{await f.close();}
-});
-test('revoked local roots prevent reusing or collecting a prepared native Codebase',async()=>{
- const f=await fixture();try{
-  let roots=[f.source];const service=new NativeCodebases(f.db,{stateDir:f.state,allowedRoots:()=>roots});
-  await service.prepare(f.input);roots=[];
-  await expect(service.prepare(f.input)).rejects.toThrow(/authorized roots/);
-  await expect(service.collect(f.input,true)).rejects.toThrow(/authorized roots/);
  }finally{await f.close();}
 });
 test.each(['../outside','a/../../outside','a//b','a\\b','/absolute'])('unsafe native Codebase root %s is rejected before Git work',async root_path=>{

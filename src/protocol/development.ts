@@ -5,12 +5,6 @@ const agentIdSchema = z.enum(['codex', 'opencode']);
 const pathValue = z.string().min(1).max(4096);
 const dimensions = z.number().int().min(1).max(1000);
 const sessionId = idSchema;
-export const developmentRootsSchema = z.array(z.string().min(1).max(4096).startsWith('/').refine(value => !/[\x00-\x1f\x7f]/.test(value))).max(32).nullable();
-export const developmentRootStateSchema = z.object({ roots: z.array(pathValue).max(32), configured_roots: developmentRootsSchema,
-  revision: z.string().max(100), default_root: pathValue }).strict();
-export const developmentRootBlockerSchema = z.object({ id: z.string().min(1).max(200), kind: z.enum(['session','task','preparation']), path: pathValue, stoppable: z.boolean() }).strict();
-export type DevelopmentRootState = z.infer<typeof developmentRootStateSchema>;
-export type DevelopmentRootBlocker = z.infer<typeof developmentRootBlockerSchema>;
 export const codexSandboxModeSchema = z.enum(['workspace-write', 'danger-full-access']);
 export type CodexSandboxMode = z.infer<typeof codexSandboxModeSchema>;
 export const codexSettingsStateSchema = z.object({mode:codexSandboxModeSchema, revision:z.string().max(100)}).strict();
@@ -56,16 +50,12 @@ export type DevelopmentNotice = z.infer<typeof developmentNoticeSchema>;
 
 const openCommandSchema = z.object({
   action: z.literal('open'), session_id: sessionId, agent: agentIdSchema,
-  engine_session_id: sessionId.optional(), cwd: pathValue, mode: z.enum(['new', 'resume']), cols: dimensions, rows: dimensions,
-}).strict().superRefine((value, context) => {
-  if (value.mode === 'resume' && !value.engine_session_id) context.addIssue({ code: 'custom', path: ['engine_session_id'], message: 'A native Agent session is required to resume' });
-});
+  engine_session_id: sessionId, cwd: pathValue, mode: z.literal('resume'), cols: dimensions, rows: dimensions,
+}).strict();
 
 export const developmentCommandSchema = z.discriminatedUnion('action', [
   z.object({action:z.literal('codex_settings')}).strict(),
-  z.object({ action: z.literal('roots') }).strict(),
-  z.object({ action: z.literal('roots_state') }).strict(),
-  z.object({ action: z.literal('list'), path: pathValue }).strict(),
+  z.object({ action: z.literal('list'), path: pathValue.optional() }).strict(),
   z.object({ action: z.literal('repository'), path: pathValue }).strict(),
   z.object({ action: z.literal('agents'), path: pathValue }).strict(),
   z.object({ action: z.literal('sessions'), path: pathValue }).strict(),
@@ -87,8 +77,6 @@ export type DevelopmentCommand = z.infer<typeof developmentCommandSchema>;
 
 export const developmentResultSchema = z.discriminatedUnion('action', [
   z.object({action:z.literal('codex_settings'),state:codexSettingsStateSchema}).strict(),
-  z.object({ action: z.literal('roots'), roots: z.array(pathValue).max(32) }).strict(),
-  z.object({ action: z.literal('roots_state'), state: developmentRootStateSchema }).strict(),
   z.object({
     action: z.literal('repository'), path: pathValue, repository_path: pathValue,
     root_path: z.string().min(1).max(500), default_branch: z.string().min(1).max(200),

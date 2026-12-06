@@ -4,7 +4,7 @@ import {chmodSync, mkdirSync, readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import type {ChatAgent, ChatFile, ChatRespond, ChatStart, ChatTurn} from '../protocol/development-chat.js';
 import {NativeUnitRegistry} from '../engines/native-unit-registry.js';
-import {DevelopmentWriterConflict,overlapsDirectory} from './root-policy.js';
+import {DevelopmentWriterConflict,overlapsDirectory} from './workspace-writer.js';
 
 interface TurnRow {id:string;chat_id:string;fingerprint:string;owner:string;status:ChatTurn['status'];snapshot:string}
 interface ThreadRow {path:string;agent:string;native_session_id:string|null}

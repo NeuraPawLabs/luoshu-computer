@@ -16,7 +16,7 @@ test('inspects a repository and subdirectory for registration without starting a
   await mkdir(join(root, 'src'));
   await writeFile(join(root, 'src', 'app.txt'), 'saved');
   git(['add', '.']); git(['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-m', 'initial']);
-  const service = new DevelopmentService({ roots: [root], maxSessions: 0 });
+  const service = new DevelopmentService({maxSessions: 0});
   const result = await service.handle({ action: 'repository', path: join(root, 'src') });
   expect(result).toEqual({ action: 'repository', path: join(root, 'src'), repository_path: root, root_path: 'src', default_branch: 'dev', current_branch: 'dev' });
   expect(developmentResultSchema.safeParse(result).success).toBe(true);
@@ -29,14 +29,12 @@ test('inspects a repository and subdirectory for registration without starting a
   expect(detached).toMatchObject({ root_path: '.', default_branch: 'HEAD', current_branch: null });
   expect(developmentResultSchema.safeParse(detached).success).toBe(true);
   await symlink(join(root, 'src'), join(root, 'linked'));
-  await expect(service.handle({ action: 'repository', path: join(root, 'linked') })).rejects.toThrow(/Symbolic/);
-  const confined = new DevelopmentService({ roots: [join(root, 'src')] });
-  await expect(confined.handle({ action: 'repository', path: join(root, 'src') })).rejects.toThrow(/outside/);
+  await expect(service.handle({action:'repository',path:join(root,'linked')})).resolves.toMatchObject({path:join(root,'src'),repository_path:root});
 });
 
 test('rejects ordinary folders and repositories without a commit before registration', async () => {
   const root = await mkdtemp(join(tmpdir(), 'development-no-repository-')); roots.push(root);
-  const service = new DevelopmentService({ roots: [root] });
+  const service = new DevelopmentService();
   await expect(service.handle({ action: 'repository', path: root })).rejects.toThrow(/Git/);
   execFileSync('git', ['init', '-b', 'main'], { cwd: root });
   await expect(service.handle({ action: 'repository', path: root })).rejects.toThrow(/提交/);

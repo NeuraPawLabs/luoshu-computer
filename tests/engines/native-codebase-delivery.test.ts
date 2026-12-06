@@ -18,7 +18,7 @@ test('native immutable packet freezes actual Codebase commits with files and nev
   await git(['init','-b','main']);await git(['config','user.name','Fixture']);await git(['config','user.email','fixture@example.invalid']);
   await writeFile(join(source,'file.txt'),'base');await git(['add','.']);await git(['commit','-m','initial']);const base=await git(['rev-parse','HEAD']);
   const assignment:CodebaseAssignment={id:'11111111-1111-4111-8111-111111111111',alias:'app',access_mode:'write',source:{kind:'local',path:source},root_path:'.',default_branch:'main',base_commit:base,branch:'luoshu/feature/receipt'};
-  const workspace=await prepareCodebaseWorkspace({stateDir:state,workspaceId:'run',codebases:[assignment],allowedRoots:[root]}),target=workspace.codebases[0].repository_path;
+  const workspace=await prepareCodebaseWorkspace({stateDir:state,workspaceId:'run',codebases:[assignment]}),target=workspace.codebases[0].repository_path;
   await writeFile(join(target,'file.txt'),'changed');await git(['add','.'],target);await git(['-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-m','change'],target);
   const head=await git(['rev-parse','HEAD'],target);let collections=0;
   const files=new NativeRunFiles(db,()=>true,async identity=>{collections++;expect(identity).toEqual({engine_session_id:'session',run_id:'run',submission_id:'submission'});return(await collectCodebaseResults(workspace,[assignment])).map(r=>({...r,base_commit:base}));});
