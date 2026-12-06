@@ -25,6 +25,7 @@ const response = z.discriminatedUnion('kind',[
     .refine(answers=>Object.keys(answers).length<=16)}),
 ]);
 export const developmentChatCommand = z.discriminatedUnion('action',[
+  z.strictObject({action:z.literal('chat_worker_info')}),
   z.strictObject({action:z.literal('chat_project_check'),path}),
   z.strictObject({action:z.literal('chat_saved_catalog')}),
   z.strictObject({action:z.literal('chat_saved_history'),path,agent:chatAgentSchema,native_session_id:nativeId}),
@@ -57,5 +58,8 @@ export interface ChatTurn {
 }
 export interface ChatSavedCatalog {sessions:DevelopmentAgentSessionSummary[];truncated:boolean}
 export interface ChatSavedHistory {messages:DevelopmentHistoryMessage[];truncated:boolean}
+export interface ChatWorkerInfo {
+  workspace:{roots:string[];agents:ChatAgent[];platform:{os:string;arch:string;computer_version:string}};
+}
 export type ChatResult = {path:string;agents:ChatAgent[]} | {commands:Array<{name:string;description:string}>} | {turn:ChatTurn|null} | {file:ChatFile&{content_base64:string}} |
-  ChatSavedCatalog | ChatSavedHistory;
+  ChatSavedCatalog | ChatSavedHistory | ChatWorkerInfo;

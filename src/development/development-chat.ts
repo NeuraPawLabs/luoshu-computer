@@ -1,15 +1,18 @@
 import {access,realpath} from 'node:fs/promises';
 import {constants} from 'node:fs';
+import {arch,platform} from 'node:os';
 import {join,resolve} from 'node:path';
 import {z} from 'zod';
+import {COMPUTER_VERSION} from '../cli/version.js';
 import {assertSystemdUserAvailable} from '../engines/native-systemd-supervisor.js';
+import type {DevelopmentSession} from '../protocol/development.js';
 import {chatAgentSchema,chatInteractionSchema,developmentChatCommand,type ChatAgent,type ChatInteraction,type ChatOutputBatch,type ChatRespond,type ChatResponse,
   type ChatCommandList,type ChatResult,type ChatSavedCatalog,type ChatStart,type ChatTurn} from '../protocol/development-chat.js';
 import {DevelopmentAgentSessions,SESSION_LIST_LIMIT} from './agent-sessions.js';
 import {activeTurn,ChatJournal,ChatRequestError,type CapturedChatFile} from './chat-journal.js';
 import {chatFileCandidates,collectChatFiles,fileDigest} from './chat-files.js';
 import {DevelopmentFiles} from './files.js';
-import {containsDirectory,type DevelopmentRootPolicy} from './root-policy.js';
+import {containsDirectory,DevelopmentWriterConflict,overlapsDirectory,type DevelopmentRootPolicy} from './root-policy.js';
 import {resolveDevelopmentAgent} from './sessions.js';
 import {runCodexChat} from './chat-codex.js';
 import {listOpenCodeCommands,runOpenCodeChat} from './chat-opencode.js';
@@ -47,6 +50,7 @@ export class DevelopmentChat {
   private readonly files:DevelopmentFiles;
   private readonly active=new Map<string,Active>();
   private readonly threads=new Map<string,Active>();
+  private readonly terminalWriters=new Map<DevelopmentSession,string|undefined>();
   private readonly authorizationTimer?:ReturnType<typeof setInterval>;
   private authorizationEpoch=0;
   private closing=false;
@@ -61,6 +65,20 @@ export class DevelopmentChat {
       this.authorizationTimer.unref();
     }
   }
+  acquireTerminalWriter(session:DevelopmentSession):()=>void {
+    if (this.closing) throw new ChatRequestError('The development Worker is shutting down.');
+    const {cwd,agent,engine_session_id:id}=session;
+    this.journal.assertWriterAvailable(cwd,agent,id);
+    if (id&&this.hasTerminalWriter(agent,id)) {
+      throw new DevelopmentWriterConflict('An owner terminal already owns this native session.');
+    }
+    this.terminalWriters.set(session,id);
+    return ()=>{this.terminalWriters.delete(session);};
+  }
+  private hasTerminalWriter(agent:ChatAgent,nativeSessionId:string):boolean {
+    return [...this.terminalWriters].some(([session,initialId])=>
+      session.agent===agent&&(initialId===nativeSessionId||session.engine_session_id===nativeSessionId));
+  }
   async handle(raw:unknown):Promise<ChatResult> {
     const epoch=this.authorizationEpoch;
     const assertRequest=()=>{
@@ -72,21 +90,25 @@ export class DevelopmentChat {
     if (!parsed.success) throw new ChatRequestError('Invalid development chat command.');
     const command=parsed.data;
     switch (command.action) {
+      case 'chat_worker_info': {
+        const {default_root:cwd}=this.options.policy.state();
+        const environment=await this.environment(cwd).catch(()=>process.env);
+        assertRequest();
+        const agents=await this.detectAgents(cwd,environment);
+        assertRequest();
+        return {workspace:{roots:this.options.policy.roots(),agents,
+          platform:{os:platform(),arch:arch(),computer_version:COMPUTER_VERSION}}};
+      }
       case 'chat_project_check': {
         const path=await this.directory(command.path);
         const [environment,supervised]=await Promise.all([this.environment(path),
           this.options.native?true:assertSystemdUserAvailable().then(()=>true,()=>false)]);
         assertRequest();
         if (!supervised) return {path,agents:[]};
-        const available=await Promise.all(chatAgentSchema.options.map(async agent=>{
-          try {
-            await resolveDevelopmentAgent(agent,this.options.agentPaths??{},path,environment);
-            return agent;
-          } catch {return undefined;}
-        }));
+        const agents=await this.detectAgents(path,environment);
         assertRequest();
         this.options.policy.assert(path);
-        return {path,agents:available.filter(agent=>agent!==undefined)};
+        return {path,agents};
       }
       case 'chat_turn_start': return {turn:await this.start(command,assertRequest)};
       case 'chat_saved_catalog': return this.savedCatalog(assertRequest);
@@ -178,6 +200,15 @@ export class DevelopmentChat {
     try { return await this.options.loadEnvironment(path); }
     catch (error) { throw new ChatRequestError(errorText(error)); }
   }
+  private async detectAgents(cwd:string,environment:NodeJS.ProcessEnv):Promise<ChatAgent[]> {
+    const agents=await Promise.all(chatAgentSchema.options.map(async agent=>{
+      try {
+        await resolveDevelopmentAgent(agent,this.options.agentPaths??{},cwd,environment);
+        return agent;
+      } catch {return undefined;}
+    }));
+    return agents.filter(agent=>agent!==undefined);
+  }
   private async start(command:ChatStart,assertRequest:()=>void):Promise<ChatTurn> {
     const replay=this.journal.replay(command);
     if (replay) return replay;
@@ -202,8 +233,18 @@ export class DevelopmentChat {
     const prior=this.threads.get(command.chat_id);
     const release=this.options.policy.acquire(`chat:${command.turn_id}`,'session',[cwd],async()=>{await this.cancel(command.turn_id);});
     let admission:ReturnType<ChatJournal['admit']>;
-    try { admission=this.journal.admit(command,verifiedSessionId); }
-    catch (error) { release();throw error; }
+    try {
+      admission=this.journal.admit(command,verifiedSessionId,nativeSessionId=>{
+        if ([...this.terminalWriters.keys()].some(session=>overlapsDirectory(cwd,session.cwd))||
+          (nativeSessionId&&this.hasTerminalWriter(command.agent,nativeSessionId))) {
+          throw new DevelopmentWriterConflict('An owner terminal still owns this project or native session.');
+        }
+      });
+    } catch (error) {
+      release();
+      if (error instanceof DevelopmentWriterConflict) throw new ChatRequestError(error.message);
+      throw error;
+    }
     if (!admission.created) {release();return admission.turn;}
     const active:Active={turn:admission.turn,controller:new AbortController(),interactions:new Map(),responses:new Map(),attempted:new Set(),done:Promise.resolve()};
     this.active.set(command.turn_id,active);

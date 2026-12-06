@@ -9,7 +9,6 @@ import { LocalGitCredentialStore } from './git-credentials.js';
 import { validateDevelopmentRoots } from '../development/root-policy.js';
 import type {RecoveryCommand,RecoveryResponse,ImportedAck} from '../protocol/index.js';
 import {WorkerConfigController} from './config-controller.js';
-import {engineWireResponseSchema,type EngineWireRequest,type EngineWireResponse} from '../protocol/index.js';
 
 export interface WorkerClientOptions {
   stateDir: string;
@@ -21,8 +20,6 @@ export interface WorkerClientOptions {
   maintenance?: {execute:(request:MaintenanceRequest,signal:AbortSignal)=>Promise<MaintenanceResult>;describe?:()=>DeviceServiceReport};
   codebasePreparation?: {prepare:(request:CodebasePrepareRequest)=>Promise<CodebasePrepareResult[]>;describe?:()=>DeviceServiceReport};
   configController?: WorkerConfigController;
-  onAssistantEngineRequest?: (request:EngineWireRequest)=>Promise<EngineWireResponse>;
-  nativeAudit?:()=>Promise<'ready'|'login_required'|'permissions_unavailable'|'protocol_unsupported'>;
   serviceReports?:()=>DeviceServiceReport[];
 }
 
@@ -46,12 +43,7 @@ export class WorkerClient {
   private readonly maintenance?: WorkerClientOptions['maintenance'];
   private readonly codebasePreparation?:WorkerClientOptions['codebasePreparation'];
   private readonly configController?: WorkerConfigController;
-  private readonly nativeAudit?:WorkerClientOptions['nativeAudit'];
   private readonly serviceReports?:WorkerClientOptions['serviceReports'];
-  onAssistantEngineRequest?: WorkerClientOptions['onAssistantEngineRequest'];
-  onAssistantEngineDisconnected?:()=>Promise<void>|void;
-  assistantEngineActiveCount:()=>number=()=>0;
-  get assistantEngineConnection(){return{authenticated:this.authenticated&&!this.stopped,generation:this.generation};}
   private readonly unsubscribeConfig?:()=>void;
   private readonly maintenanceControllers=new Map<string,AbortController>();
   private reconnectTimer?: ReturnType<typeof setTimeout>;
@@ -69,16 +61,15 @@ export class WorkerClient {
 
   constructor(options: WorkerClientOptions) {
     this.stateDir = options.stateDir; this.config = options.config; this.suppliedConfig=options.config; this.suppliedReport=options.report;
-    this.state = new WorkerState(`${options.stateDir}/worker.db`); this.configController = options.configController;this.nativeAudit=options.nativeAudit;this.serviceReports=options.serviceReports;
+    this.state = new WorkerState(`${options.stateDir}/worker.db`); this.configController = options.configController;this.serviceReports=options.serviceReports;
     this.unsubscribeConfig=this.configController?.onApplied(config=>{if(this.config){this.config={...this.config,name:config.name,capacity:config.capacity,agent_paths:config.agent_paths,maintenance_roots:config.maintenance_roots,codex_sandbox:config.codex_sandbox,development_roots:config.development_policy.mode==='home'?undefined:config.development_policy.mode==='custom'?[...config.development_policy.roots]:[]};}});
     this.wsFactory = options.wsFactory ?? (url => new WebSocket(url,{maxPayload:MAX_WIRE_BYTES}));
     this.reconnectMinMs = options.reconnectMinMs ?? 1000; this.reconnectMaxMs = options.reconnectMaxMs ?? 30000;
-    this.maintenance=options.maintenance;this.codebasePreparation=options.codebasePreparation;this.onAssistantEngineRequest=options.onAssistantEngineRequest;
-
+    this.maintenance=options.maintenance;this.codebasePreparation=options.codebasePreparation;
   }
 
   async connect(url?: string): Promise<void> {
-    if(this.authenticated){this.authenticated=false;for(const controller of this.maintenanceControllers.values())controller.abort('connection-lost');await this.onAssistantEngineDisconnected?.();}
+    if(this.authenticated){this.authenticated=false;for(const controller of this.maintenanceControllers.values())controller.abort('connection-lost');}
     this.config=validateWorkerConfig(this.suppliedConfig??await loadWorkerConfig(this.stateDir));
     url ??= this.config.url;
     if (!url) throw new Error('Worker URL is required');
@@ -86,13 +77,13 @@ export class WorkerClient {
     this.stopped = false;
     if(this.configController)await this.configController.state();
     const identity = await loadIdentity(this.stateDir); const config = this.config;
-    const report = this.suppliedReport ?? await buildEnvironmentReport({name:config.name,capacity:config.capacity,agentPaths:config.agent_paths,nativeAudit:this.nativeAudit,services:this.describeServices(),gitCredentials:await new LocalGitCredentialStore(this.stateDir).status()});
+    const report = this.suppliedReport ?? await buildEnvironmentReport({name:config.name,capacity:config.capacity,agentPaths:config.agent_paths,services:this.describeServices(),gitCredentials:await new LocalGitCredentialStore(this.stateDir).status()});
     this.report=deviceObservationSchema.parse({...report,git_credentials:await new LocalGitCredentialStore(this.stateDir).status(),services:this.suppliedReport?.services??this.describeServices()});
     this.authenticated=false;this.authSent=false;this.liveProgressSupported=false;this.assignments.clear();this.accepted.clear();
     const ws = this.wsFactory(url.replace(/^http/i, 'ws').replace(/\/$/, '') + '/ws/worker'); this.ws = ws;
     const welcomed=new Promise<void>((resolve,reject)=>{const timer=setTimeout(()=>{ws.close();reject(new Error('Worker authentication timed out'));},15_000);timer.unref();this.welcomeResolver=()=>{clearTimeout(timer);resolve();};ws.once('close',()=>{clearTimeout(timer);reject(new Error('Worker connection closed before authentication'));});});
     ws.on('message', raw => { const text=raw.toString();if(Buffer.byteLength(text)>MAX_WIRE_BYTES)return; if(this.ws===ws)void this.handleMessage(text, identity.privateKey, config).catch(()=>undefined); });
-    ws.on('close', () => { if(this.ws!==ws)return;this.authenticated=false;void Promise.resolve(this.onAssistantEngineDisconnected?.()).catch(()=>undefined);for(const controller of this.maintenanceControllers.values())controller.abort('connection-lost'); if (this.heartbeatTimer) clearInterval(this.heartbeatTimer); if (!this.stopped) this.scheduleReconnect(url); }); ws.on('error', () => undefined);
+    ws.on('close', () => { if(this.ws!==ws)return;this.authenticated=false;for(const controller of this.maintenanceControllers.values())controller.abort('connection-lost'); if (this.heartbeatTimer) clearInterval(this.heartbeatTimer); if (!this.stopped) this.scheduleReconnect(url); }); ws.on('error', () => undefined);
     await welcomed;
   }
 
@@ -101,13 +92,12 @@ export class WorkerClient {
   async send(message: WorkerMessage): Promise<void> { if (!this.ws || this.ws.readyState !== WebSocket.OPEN) throw new Error('Worker is offline'); const payload=JSON.stringify(message);if(Buffer.byteLength(payload)>MAX_WIRE_BYTES)throw new Error('Worker message exceeds wire limit'); this.ws.send(payload); }
   pendingAssignmentCount(): number { return this.assignments.size; }
   get executionCapacity(): number { return this.config?.capacity ?? this.suppliedConfig?.capacity ?? 1; }
-  executionLoad(exclude?:'native'): number {
+  executionLoad(): number {
     const ids=new Set<string>();
     // An offered assignment and its started execution are one reservation.
     for(const id of this.state.activeAttemptIds())ids.add(`execution:${id}`);
     for(const id of this.assignments.keys())ids.add(`execution:${id}`);
     for(const id of this.maintenanceControllers.keys())ids.add(`maintenance:${id}`);
-    if(exclude!=='native')for(let i=0;i<this.assistantEngineActiveCount();i++)ids.add(`native:${i}`);
     return ids.size;
   }
   async sendLiveProgress(attemptId:string,leaseEpoch:number,text:string):Promise<void>{
@@ -117,19 +107,9 @@ export class WorkerClient {
   }
   private async handleMessage(text: string, privateKeyPem: string, config: WorkerConfig): Promise<void> {
     let message:ServerMessage;try{message=serverMessageSchema.parse(JSON.parse(text));}catch{this.ws?.close(1008,`Invalid protocol v${PROTOCOL_VERSION} message`);return;}
+    // Older coordinators may still send this during the DevelopmentChat rollout.
+    if(message.type==='assistant_engine_request')return;
     this.onMessage?.(message);
-    if(message.type==='assistant_engine_request'){
-      if(!this.authenticated||!this.onAssistantEngineRequest)return;
-      const generation=this.generation,socket=this.ws;
-      try{const response=engineWireResponseSchema.parse(await this.onAssistantEngineRequest(message.request));if(this.authenticated&&this.generation===generation&&this.ws===socket)await this.send({type:'assistant_engine_response',response});}
-      catch(error){
-       const code=(error as {code?:unknown})?.code;
-       const capacity=message.request.action==='submit'&&code==='DEVICE_AGENT_CAPACITY_UNAVAILABLE'&&(error as {retryable?:unknown})?.retryable===true;
-       const rejected=message.request.action==='submit'&&code==='DEVICE_AGENT_NOT_DISPATCHED';
-       if(this.authenticated&&this.generation===generation&&this.ws===socket)await this.send({type:'assistant_engine_error',request_id:message.request.request_id,code:capacity||rejected?String(code):'ENGINE_REQUEST_FAILED',message:String(error instanceof Error?error.message:error).slice(0,2000),retryable:capacity});
-      }
-      return;
-    }
     if(message.type==='execution_recovery_request'){
       if(!this.authenticated||message.connection_generation!==this.generation||!this.onRecovery)return;
       const generation=this.generation;

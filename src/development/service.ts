@@ -1,14 +1,14 @@
 import type {CodexPermissions} from '../runtime/codex-permissions.js';
 import {DevelopmentEnvironmentError} from './local-environment.js';
 import { DevelopmentFiles } from './files.js';
-import { DevelopmentSessions,resolveDevelopmentAgent,type DevelopmentOutput } from './sessions.js';
+import { DevelopmentSessions,resolveDevelopmentAgent,type DevelopmentOutput,type DevelopmentSessionOptions } from './sessions.js';
 import { AgentHistory,DevelopmentAgentSessions, SESSION_LIST_LIMIT, type DevelopmentAgentSessionOptions } from './agent-sessions.js';
 import { developmentCommandSchema, type DevelopmentCommand, type DevelopmentResult } from '../protocol/index.js';
 import {agentIdSchema,type AgentId,type DeviceMutableConfiguration} from '../protocol/index.js';
 import { DevelopmentRootPolicy } from './root-policy.js';
 import {DevelopmentNotices} from './session-notices.js';
 
-export interface DevelopmentServiceOptions extends DevelopmentAgentSessionOptions { managedConfig?:boolean; codexPermissions?:CodexPermissions; roots?: string[]; rootPolicy?: DevelopmentRootPolicy; agentPaths?: Partial<Record<AgentId, string>>; activeCount?: () => number; maxSessions?: number; leaseMs?: number | null; loadEnvironment?: (cwd:string)=>Promise<NodeJS.ProcessEnv>; gitSshCommand?: string; onOutput?: (event: DevelopmentOutput) => void; onNoticesChanged?:()=>void; }
+export interface DevelopmentServiceOptions extends DevelopmentAgentSessionOptions, Pick<DevelopmentSessionOptions,'acquireTerminalWriter'> { managedConfig?:boolean; codexPermissions?:CodexPermissions; roots?: string[]; rootPolicy?: DevelopmentRootPolicy; agentPaths?: Partial<Record<AgentId, string>>; activeCount?: () => number; maxSessions?: number; leaseMs?: number | null; loadEnvironment?: (cwd:string)=>Promise<NodeJS.ProcessEnv>; gitSshCommand?: string; onOutput?: (event: DevelopmentOutput) => void; onNoticesChanged?:()=>void; }
 
 export class DevelopmentService {
   private readonly managedConfig:boolean;

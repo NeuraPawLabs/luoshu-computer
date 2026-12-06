@@ -1,17 +1,19 @@
 import {createServer as createHttpServer, type IncomingMessage, type ServerResponse} from 'node:http';
-import {validateDevelopmentRoots} from './root-policy.js';
+import {DevelopmentRootPolicy,DevelopmentWriterConflict} from './root-policy.js';
 import type {AgentId} from '../protocol/index.js';
 import {OwnerAccess} from './owner-access.js';
 import {DevelopmentService} from './service.js';
 import {DevelopmentKeyUnavailable, DevelopmentTicketVerifier} from './development-ticket.js';
 import {DevelopmentEnvironmentError,readDevelopmentEnvironment} from './local-environment.js';
+import type {DevelopmentSessionOptions} from './sessions.js';
 
-export interface OwnerServerOptions {
- stateDir:string; roots:string[];
+export type OwnerServerOptions = Pick<DevelopmentSessionOptions,'acquireTerminalWriter'> & ({roots:string[]; rootPolicy?:DevelopmentRootPolicy} |
+ {roots?:string[]; rootPolicy:DevelopmentRootPolicy}) & {
+ stateDir:string;
  agentPaths?:Partial<Record<AgentId,string>>; maxSessions?:number;
  shell?:string; environment?:NodeJS.ProcessEnv;
  onNoticesChanged?:()=>void;
-}
+};
 class HttpFailure extends Error {constructor(readonly status:number,message:string){super(message);}}
 const unauthorized=()=>new HttpFailure(401,'Unauthorized');
 async function jsonBody(request:IncomingMessage):Promise<any> {
@@ -21,7 +23,7 @@ async function jsonBody(request:IncomingMessage):Promise<any> {
  try{return JSON.parse(Buffer.concat(chunks).toString('utf8'));}catch{throw new HttpFailure(400,'Invalid JSON');}
 }
 export async function startOwnerDevelopmentServer(options:OwnerServerOptions):Promise<{url:string;close:()=>Promise<void>}> {
- const roots=validateDevelopmentRoots(options.roots);
+ const rootPolicy=options.rootPolicy??new DevelopmentRootPolicy({roots:options.roots});
  const access=new OwnerAccess(options.stateDir);
  const ticketVerifier = new DevelopmentTicketVerifier();
  const services=new Map<string,Promise<DevelopmentService>>();
@@ -38,7 +40,8 @@ export async function startOwnerDevelopmentServer(options:OwnerServerOptions):Pr
     services.delete(previous);
    }
    if(access.binding()?.generation!==generation)throw unauthorized();
-   return new DevelopmentService({roots,agentPaths:options.agentPaths,maxSessions:options.maxSessions,leaseMs:null,onNoticesChanged:options.onNoticesChanged,
+   return new DevelopmentService({rootPolicy,acquireTerminalWriter:options.acquireTerminalWriter,
+    agentPaths:options.agentPaths,maxSessions:options.maxSessions,leaseMs:null,onNoticesChanged:options.onNoticesChanged,
     loadEnvironment:cwd=>readDevelopmentEnvironment(cwd,options)});
   });transitions=service;services.set(generation,service);}
   return service;
@@ -82,7 +85,12 @@ export async function startOwnerDevelopmentServer(options:OwnerServerOptions):Pr
    // Re-check after body reads and async setup: local revocation wins before dispatch.
    try{access.authenticate(match[1]);}catch{throw unauthorized();}
    let result;
-   try{result=await service.handle(body,()=>{try{access.authenticate(match[1]);}catch{throw unauthorized();}});}catch(error){if(error instanceof HttpFailure)throw error;if(error instanceof DevelopmentEnvironmentError)throw new HttpFailure(422,error.message);throw new HttpFailure(400,'Native development command failed');}
+   try{result=await service.handle(body,()=>{try{access.authenticate(match[1]);}catch{throw unauthorized();}});}catch(error){
+    if(error instanceof HttpFailure)throw error;
+    if(error instanceof DevelopmentWriterConflict)throw new HttpFailure(409,error.message);
+    if(error instanceof DevelopmentEnvironmentError)throw new HttpFailure(422,error.message);
+    throw new HttpFailure(400,'Native development command failed');
+   }
    // Do not release asynchronous directory/history/output results after revocation.
    try{access.authenticate(match[1]);}catch{throw unauthorized();}
    send(response,200,result);

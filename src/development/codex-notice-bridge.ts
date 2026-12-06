@@ -20,8 +20,9 @@ export async function openCodexNoticeBridge(executable:string,cwd:string,env:Nod
   const upstream=join(directory,'agent.sock'),frontend=join(directory,'tui.sock');
   const child=spawn(executable,['app-server','--listen',`unix://${upstream}`,...config],{cwd,env,stdio:'ignore'});
   let stopped=false,closed=false;
-  child.on('error',()=>{stopped=true;});
+  child.on('error',()=>{if(child.pid===undefined)stopped=true;});
   child.once('exit',()=>{stopped=true;});
+  const exited=new Promise<void>(resolve=>child.once('close',()=>resolve()));
   const server=createServer((_request,response)=>{response.statusCode=404;response.end();});
   const sockets=new WebSocketServer({server,maxPayload:maxFrame,perMessageDeflate:false});
   const dispose=async()=>{
@@ -30,6 +31,9 @@ export async function openCodexNoticeBridge(executable:string,cwd:string,env:Nod
     if(!stopped)child.kill();
     for(const socket of sockets.clients)socket.terminate();
     sockets.close();server.close();
+    // The remote TUI can exit while its App Server still owns the native thread.
+    const force=setTimeout(()=>{if(!stopped)child.kill('SIGKILL');},2000);
+    try {await exited;} finally {clearTimeout(force);}
     await rm(directory,{force:true,recursive:true});
   };
   try{

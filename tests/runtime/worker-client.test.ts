@@ -16,7 +16,7 @@ afterEach(()=>{while(closers.length)closers.pop()?.();});
 const waitFor=<T>(fn:()=>T|undefined)=>new Promise<T>((resolve,reject)=>{const until=Date.now()+3000;const poll=()=>{const value=fn();if(value!==undefined)return resolve(value);if(Date.now()>until)return reject(new Error('timeout'));setTimeout(poll,10);};poll();});
 const report:DeviceObservation={protocol_version:11,report_revision:1,platform:{os:'linux',arch:'x64',computer_version:'0.1.2'},software:[{id:'opencode',version:'1.0.0',detected:true}],agents:[{id:'codex',version:null,detected:false},{id:'opencode',version:'1.0.0',detected:true}],services:[],git_credentials:[]};
 const assignment:Assignment={attempt_id:'execution_1',lease_epoch:1,agent:'opencode',instruction:'Summarize',input_files:[],codebases:[],timeout_seconds:30};
-async function setup(options:Pick<WorkerClientOptions,'codebasePreparation'|'onAssistantEngineRequest'|'maintenance'>={},workerId='worker_1',heartbeatMs=1000){
+async function setup(options:Pick<WorkerClientOptions,'codebasePreparation'|'maintenance'>={},workerId='worker_1',heartbeatMs=1000){
  const stateDir=await mkdtemp(join(tmpdir(),'luoshu-client-'));const identity=await createIdentity(stateDir);const server=createServer();const wss=new WebSocketServer({server,path:'/ws/worker'});const received:WorkerMessage[]=[];
  await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));const address=server.address();if(!address||typeof address==='string')throw new Error('listen');const url=`http://127.0.0.1:${address.port}`;
  await saveWorkerConfig(stateDir,{worker_id:workerId,url,name:'desk',capacity:1});
@@ -26,34 +26,18 @@ async function setup(options:Pick<WorkerClientOptions,'codebasePreparation'|'onA
 }
 const maintenance:MaintenanceRequest={type:'maintenance_request',request_id:'maintenance',attempt_id:'repair',lease_epoch:1,operation:'repair',repository:'/fixture',base_sha:'a'.repeat(40),branch:'luoshu/repair/incident/repair',agent:'opencode',instruction:'fix',allowed_paths:['src/**'],checks:[{name:'unit',executable:'npm',args:['test'],timeout_seconds:60}],timeout_seconds:60};
 
-test('native transport preserves only the explicit native capacity refusal as retryable',async()=>{
- const f=await setup({onAssistantEngineRequest:async()=>{throw Object.assign(Error('Worker capacity is full'),{code:'DEVICE_AGENT_CAPACITY_UNAVAILABLE',retryable:true});}});
- await f.client.connect();
- const binding={role:'main',session_id:'room',agent_id:'agent',actor_id:'alice',agent_revision:1,authorization_revision:1,engine:{kind:'device',device_id:'worker_1',agent:'codex',adapter_version:1}};
- const request={action:'submit',request_id:'capacity',submission:{submission_id:'submission',run_id:'run',engine_session_id:'session',binding,input_message_ids:['message'],context_message_ids:[],input_sha256:'a'.repeat(64),task_id:null,task_revision:null,output_schema:{type:'object'}},input:[{type:'text',text:'Decide'}],lease_ms:120000};
- f.send({type:'assistant_engine_request',request});
- expect(await waitFor(()=>f.received.find(m=>m.type==='assistant_engine_error'&&m.request_id==='capacity'))).toMatchObject({code:'DEVICE_AGENT_CAPACITY_UNAVAILABLE',retryable:true});
- f.client.onAssistantEngineRequest=async()=>{throw Object.assign(Error('lost receipt'),{code:'CODEX_RPC_UNKNOWN',retryable:true});};
- f.send({type:'assistant_engine_request',request:{...request,request_id:'unknown'}});
- expect(await waitFor(()=>f.received.find(m=>m.type==='assistant_engine_error'&&m.request_id==='unknown'))).toMatchObject({code:'ENGINE_REQUEST_FAILED',retryable:false});
-});
-
-test('native execution blocks maintenance before invoking its executor',async()=>{
- let calls=0;const f=await setup({maintenance:{execute:async()=>{calls++;throw Error('must not execute');}}});f.client.assistantEngineActiveCount=()=>1;await f.client.connect();f.send(maintenance);
- expect(await waitFor(()=>f.received.find(m=>m.type==='maintenance_response'))).toMatchObject({error:'Worker capacity is full'});expect(calls).toBe(0);
-});
 test('maintenance reserves capacity across reconnect until its aborted execution actually settles',async()=>{
  let release!:()=>void,signal:AbortSignal|undefined;const pending=new Promise<void>(r=>release=r);
  const f=await setup({maintenance:{execute:async(_request,s)=>{signal=s;await pending;throw Error('stopped');}}});f.client.onOffer=()=>true;await f.client.connect();f.send(maintenance);
  await expect.poll(()=>Boolean(signal)).toBe(true);f.send({type:'offer',assignment});
  expect(await waitFor(()=>f.received.find(m=>m.type==='reject'))).toMatchObject({reason:'Worker capacity is full'});
- await f.client.reconnect();expect(signal!.aborted).toBe(true);expect(f.client.executionLoad('native')).toBe(1);
+ await f.client.reconnect();expect(signal!.aborted).toBe(true);expect(f.client.executionLoad()).toBe(1);
  release();await expect.poll(()=>f.client.executionLoad()).toBe(0);
 });
 test('execution load deduplicates offered and running attempts and observes applied capacity',async()=>{
  const f=await setup();f.client.onOffer=()=>true;await f.client.connect();f.send({type:'offer',assignment});await waitFor(()=>f.received.find(m=>m.type==='accept'));
- f.client.state.recordStart(assignment.attempt_id,assignment.lease_epoch,assignment);f.client.assistantEngineActiveCount=()=>1;
- expect(f.client.executionLoad('native')).toBe(1);expect(f.client.executionLoad()).toBe(2);
+ f.client.state.recordStart(assignment.attempt_id,assignment.lease_epoch,assignment);
+ expect(f.client.executionLoad()).toBe(1);
  expect(f.client.executionCapacity).toBe(1);
  await updateWorkerConfig(f.stateDir,c=>({...c,capacity:3}));await f.controller.state();expect(f.client.executionCapacity).toBe(3);
 });
@@ -61,19 +45,6 @@ test('authenticates the v11 challenge with a current report and replays durable 
  const {client,received,identity}=await setup();client.state.appendEvent({type:'event',attempt_id:'old_execution',lease_epoch:1,sequence:1,event:{type:'unknown',reason:'restart'}});await client.connect();
  const auth=await waitFor(()=>received.find(m=>m.type==='auth'));if(auth.type!=='auth')throw new Error('auth');expect(verify(null,Buffer.from('luoshu:device:v11:nonce_1:worker_1:1'),identity.publicKey,Buffer.from(auth.signature,'base64url'))).toBe(true);expect(auth.report).toMatchObject({...report,git_credentials:[]});
  await waitFor(()=>client.state.unackedEvents().length===0?true:undefined);expect(received.some(m=>m.type==='heartbeat')).toBe(true);
-});
-test('assistant engine request completion cannot send an old response on a new Worker connection',async()=>{
- let release!:(value:any)=>void;const f=await setup({onAssistantEngineRequest:()=>new Promise(r=>release=r)});await f.client.connect();
- f.send({type:'assistant_engine_request',request:{action:'reconcile',request_id:'old',engine_session_id:'session',submission_id:'submission',run_id:'run',authorization_revision:1}});
- await expect.poll(()=>Boolean(release)).toBe(true);await f.client.reconnect();
- release({action:'reconcile',request_id:'old',engine_session_id:'session',submission_id:'submission',run_id:'run',authorization_revision:1,status:'idle'});
- await new Promise(r=>setTimeout(r,30));expect(f.received.filter(m=>m.type==='assistant_engine_response')).toEqual([]);
-});
-test('direct engine execution shares capacity with queued worker offers and disconnect is observable',async()=>{
- const f=await setup();let disconnects=0;f.client.onAssistantEngineDisconnected=()=>{disconnects++;};f.client.assistantEngineActiveCount=()=>1;f.client.onOffer=()=>true;await f.client.connect();
- expect(f.client.assistantEngineConnection).toMatchObject({authenticated:true,generation:1});
- f.send({type:'offer',assignment});expect(await waitFor(()=>f.received.find(m=>m.type==='reject'))).toMatchObject({reason:'Worker capacity is full'});
- await f.client.reconnect();expect(disconnects).toBe(1);expect(f.client.assistantEngineConnection.generation).toBe(2);
 });
 test('starts only the exact accepted assignment and never starts twice',async()=>{
  const {client,received,send}=await setup();let starts=0;client.onOffer=()=>true;client.onStart=()=>{starts++;};await client.connect();send({type:'offer',assignment});await waitFor(()=>received.find(m=>m.type==='accept'));expect(starts).toBe(0);

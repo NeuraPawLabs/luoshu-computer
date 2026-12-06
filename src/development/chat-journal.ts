@@ -2,8 +2,9 @@ import Database from 'better-sqlite3';
 import {createHash} from 'node:crypto';
 import {chmodSync, mkdirSync, readFileSync} from 'node:fs';
 import {join} from 'node:path';
-import type {ChatFile, ChatRespond, ChatStart, ChatTurn} from '../protocol/development-chat.js';
+import type {ChatAgent, ChatFile, ChatRespond, ChatStart, ChatTurn} from '../protocol/development-chat.js';
 import {NativeUnitRegistry} from '../engines/native-unit-registry.js';
+import {DevelopmentWriterConflict,overlapsDirectory} from './root-policy.js';
 
 interface TurnRow {id:string;chat_id:string;fingerprint:string;owner:string;status:ChatTurn['status'];snapshot:string}
 interface ThreadRow {path:string;agent:string;native_session_id:string|null}
@@ -67,14 +68,17 @@ export class ChatJournal {
   }
   private recover(row:TurnRow):ChatTurn {
     const snapshot=JSON.parse(row.snapshot) as ChatTurn;
-    if (!activeTurn(snapshot.status)||row.owner===this.owner) return snapshot;
-    const [boot,pid,start]=JSON.parse(row.owner) as [string,number,string];
-    if (boot===this.boot&&processStart(pid)===start) return snapshot;
+    if (!activeTurn(snapshot.status)||this.isLiveOwner(row.owner)) return snapshot;
     const {interaction:_interaction,...previous}=snapshot;
     const recovered:ChatTurn={...previous,status:'unknown',error:'The Worker stopped before the native turn outcome could be confirmed.'};
     this.db.prepare('UPDATE chat_turns SET status=?, snapshot=? WHERE id=? AND owner=? AND status IN (\'running\',\'waiting\')')
       .run(recovered.status,JSON.stringify(recovered),row.id,row.owner);
     return recovered;
+  }
+  private isLiveOwner(owner:string):boolean {
+    if (owner===this.owner) return true;
+    const [boot,pid,start]=JSON.parse(owner) as [string,number,string];
+    return boot===this.boot&&processStart(pid)===start;
   }
   read(id:string):ChatTurn|null {
     const row=this.row(id);
@@ -123,7 +127,21 @@ export class ChatJournal {
       return stopped;
     }).immediate();
   }
-  admit(command:ChatStart,verifiedSessionId?:string):{turn:ChatTurn;created:boolean} {
+  assertWriterAvailable(path:string,agent:ChatAgent,nativeSessionId?:string):void {
+    // An unknown turn can still own a native unit. Its lease stays authoritative
+    // until native exit is confirmed, even after this daemon has restarted.
+    const writers=this.db.prepare(`SELECT r.path,r.agent,r.native_session_id,NULL AS owner FROM native_systemd_units u
+      JOIN chat_threads r ON r.id=u.worker_id
+      UNION ALL SELECT r.path,r.agent,r.native_session_id,t.owner FROM chat_turns t
+      JOIN chat_threads r ON r.id=t.chat_id WHERE t.status IN ('running','waiting')`).all() as Array<ThreadRow&{owner:string|null}>;
+    for (const writer of writers) {
+      const sameSession=nativeSessionId!==undefined&&writer.agent===agent&&writer.native_session_id===nativeSessionId;
+      if ((sameSession||overlapsDirectory(path,writer.path))&&(writer.owner===null||this.isLiveOwner(writer.owner))) {
+        throw new DevelopmentWriterConflict('A development chat still owns this project or native session.');
+      }
+    }
+  }
+  admit(command:ChatStart,verifiedSessionId?:string,assertTerminalAvailable?:(nativeSessionId?:string)=>void):{turn:ChatTurn;created:boolean} {
     return this.db.transaction(()=>{
       const existing=this.replay(command);
       if (existing) return {turn:existing,created:false};
@@ -135,13 +153,15 @@ export class ChatJournal {
       if (id!==undefined&&(thread?id!==thread.native_session_id:id!==verifiedSessionId)) {
         throw new ChatRequestError('The native session does not belong to this chat.');
       }
+      const attachedId=thread?.native_session_id??id;
+      assertTerminalAvailable?.(attachedId);
+      this.assertWriterAvailable(command.path,command.agent,attachedId);
       if (!thread) {
         if (id&&this.db.prepare('SELECT 1 FROM chat_threads WHERE native_session_id=?').get(id)) {
           throw new ChatRequestError('The native session already belongs to a development chat.');
         }
         this.db.prepare('INSERT INTO chat_threads VALUES (?,?,?,?)').run(command.chat_id,command.path,command.agent,id??null);
       }
-      const attachedId=thread?.native_session_id??id;
       const turn:ChatTurn={id:command.turn_id,status:'running',reply:'',progress:'',
         ...(attachedId?{native_session_id:attachedId}:{})};
       this.db.prepare('INSERT INTO chat_turns VALUES (?,?,?,?,?,?)')

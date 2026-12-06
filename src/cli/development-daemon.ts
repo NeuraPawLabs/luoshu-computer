@@ -47,12 +47,14 @@ export async function runDevelopmentDaemon(options:{paths:ComputerPaths;signal?:
     };
     assertBinding();
     const {privateKey} = await loadIdentity(paths.state);
-    native=await startOwnerDevelopmentServer({stateDir:paths.state,roots:config.roots,onNoticesChanged:()=>relay?.noticesChanged()});
-    chat=new DevelopmentChat({stateDir:paths.state,binding:config.binding_id,policy:new DevelopmentRootPolicy({roots:config.roots}),
+    const rootPolicy=new DevelopmentRootPolicy({roots:config.roots});
+    const workspaceChat=new DevelopmentChat({stateDir:paths.state,binding:config.binding_id,policy:rootPolicy,
       loadEnvironment:readDevelopmentEnvironment,assertAuthorized:assertBinding,
       publishOutput:batch=>relay?relay.publishOutput(batch):Promise.reject(Error('Development relay is not connected'))});
+    chat=workspaceChat;
+    native=await startOwnerDevelopmentServer({stateDir:paths.state,rootPolicy,
+      acquireTerminalWriter:session=>workspaceChat.acquireTerminalWriter(session),onNoticesChanged:()=>relay?.noticesChanged()});
     if (signal.aborted) return;
-    const workspaceChat=chat;
     relay=startDevelopmentRelay({issuer:config.issuer,deviceId:config.device_id,bindingId:config.binding_id,
       devicePrivateKey:createPrivateKey(privateKey),listenerUrl:native.url,chat:command=>workspaceChat.handle(command),
       onChatRevoked:()=>{void workspaceChat.revoke();}});

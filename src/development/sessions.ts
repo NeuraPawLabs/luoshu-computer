@@ -3,7 +3,7 @@ import type {CodexPermissions} from '../runtime/codex-permissions.js';
 import * as pty from 'node-pty';
 import type {DevelopmentRootPolicy} from './root-policy.js';
 import { access } from 'node:fs/promises';
-import { constants } from 'node:fs';
+import { constants,realpathSync } from 'node:fs';
 import {resolve} from 'node:path';
 import {DevelopmentEnvironmentError,findLocalExecutable} from './local-environment.js';
 import {DevelopmentAgentSessions,type DevelopmentAgentSessionOptions} from './agent-sessions.js';
@@ -20,7 +20,7 @@ const SESSION_LIST_LIMIT = 100;
 type OpenCommand = Extract<import('../protocol/index.js').DevelopmentCommand, { action: 'open' }>;
 
 interface SessionRecord { spec: OpenCommand; session: DevelopmentSession; child: pty.IPty; output:PtyOutputBuffer; pendingOutput:string; readers:Set<()=>void>; flushTimer?:ReturnType<typeof setTimeout>; timer?:ReturnType<typeof setTimeout>; termination?:Promise<void>; exited:Promise<void>; createdAt: number; updatedAt: number; release: () => void; history:DevelopmentAgentSessions; historyLink?:Awaited<ReturnType<typeof linkDevelopmentHistory>> }
-export interface DevelopmentSessionOptions extends DevelopmentAgentSessionOptions { codexPermissions?:CodexPermissions; roots?: string[]; rootPolicy?: DevelopmentRootPolicy; agentPaths?: Partial<Record<AgentId, string>>; maxSessions?: number; gitSshCommand?: string; leaseMs?: number | null; activeCount?: () => number; onOutput?: (event: DevelopmentOutput) => void; notices?:DevelopmentNotices; }
+export interface DevelopmentSessionOptions extends DevelopmentAgentSessionOptions { codexPermissions?:CodexPermissions; roots?: string[]; rootPolicy?: DevelopmentRootPolicy; agentPaths?: Partial<Record<AgentId, string>>; maxSessions?: number; gitSshCommand?: string; leaseMs?: number | null; activeCount?: () => number; onOutput?: (event: DevelopmentOutput) => void; notices?:DevelopmentNotices; acquireTerminalWriter?:(session:DevelopmentSession)=>()=>void; }
 
 export class DevelopmentSessions {
   private readonly codexPermissions?:CodexPermissions;
@@ -72,19 +72,30 @@ export class DevelopmentSessions {
       await Promise.allSettled([historyLink?.dispose?.(),bridge?.dispose()]);
       tracking?.close();
     };
-    let release=()=>{};
+    let releaseRoots=()=>{},releaseWriter=()=>{};
+    const release=()=>{releaseWriter();releaseRoots();};
+    const assertDirectory=()=>{
+      if (this.options.acquireTerminalWriter&&realpathSync(command.cwd)!==command.cwd) throw Error('The development directory changed during preparation.');
+      this.rootPolicy?.assert(command.cwd);
+    };
     let child: pty.IPty;
     try {
       authorize();
+      assertDirectory();
+      releaseWriter=this.options.acquireTerminalWriter?.(session)??releaseWriter;
+      releaseRoots=this.rootPolicy?.acquire(`session:${command.session_id}`,'session',[command.cwd],async()=>{
+        await this.opening.get(command.session_id)?.promise.catch(()=>undefined);
+        if (this.records.has(command.session_id)) await this.stop(command.session_id,'directory-access-removed');
+      })??releaseRoots;
       const env={...(historyLink?.environment??environment),LANG:environment.LANG||'C.UTF-8',TERM:'xterm-256color',...gitEnv};
       if(tracking&&command.agent==='codex'){
         const config=args.flatMap((argument,index)=>argument==='-c'?['-c',args[index+1]!]:[]);
         bridge=await openCodexNoticeBridge(executable,command.cwd,env,config,new CodexNoticeEvents(tracking)).catch(()=>undefined);
       }
       authorize();
-      release=this.rootPolicy?.acquire(`session:${command.session_id}`, 'session', [command.cwd], async () => { await this.stop(command.session_id, 'directory-access-removed'); }) ?? release;
+      assertDirectory();
       child=pty.spawn(executable,[...args,...(bridge?.flags??historyLink?.flags??[])],{name:'xterm-256color',cols:command.cols,rows:command.rows,cwd:command.cwd,env:env as Record<string,string>});
-    } catch (error) {release();await dispose();throw error;}
+    } catch (error) {try {await dispose();} finally {release();}throw error;}
     const now = Date.now();
     let exited!:()=>void;
     const exit=new Promise<void>(resolve=>{exited=resolve;});
@@ -92,8 +103,8 @@ export class DevelopmentSessions {
     if(this.leaseMs !== null) record.timer = setTimeout(() => { void this.stop(command.session_id, 'lease-expired'); }, this.leaseMs);
     this.records.set(command.session_id, record);
     child.onData(data => {record.updatedAt=Date.now();record.pendingOutput+=data;if(record.pendingOutput.length>=4096)this.flush(record);else if(!record.flushTimer)record.flushTimer=setTimeout(()=>this.flush(record),8);});
-    child.onExit(event => { this.flush(record); record.release(); record.updatedAt = Date.now(); if (record.session.status === 'running') { record.session.status = 'exited'; record.session.exit_code = event.exitCode; record.session.reason = event.signal ? `signal:${event.signal}` : 'process-exited'; } clearTimeout(record.timer); this.emit(record, record.output.nextSequence++, '');
-      void dispose().finally(exited).catch(()=>{});
+    child.onExit(event => { this.flush(record); record.updatedAt = Date.now(); if (record.session.status === 'running') { record.session.status = 'exited'; record.session.exit_code = event.exitCode; record.session.reason = event.signal ? `signal:${event.signal}` : 'process-exited'; } clearTimeout(record.timer); this.emit(record, record.output.nextSequence++, '');
+      void dispose().finally(()=>{if(!record.termination)record.release();exited();}).catch(()=>{});
     });
     return { action: 'open', session };
   }
@@ -160,9 +171,10 @@ export class DevelopmentSessions {
         this.flush(record);
         await this.terminate(record.child.pid);
         await record.exited;
+        record.release();
       }).finally(()=>{record.termination=undefined;});
     }
-    await record.termination;
+    await (record.termination??record.exited);
     return {action:'stop',session:record.session};
   }
   renew(ids: string[]): Extract<DevelopmentResult, { action: 'renew' }> { for (const id of ids) { const record = this.records.get(id); if (record?.session.status === 'running') { record.updatedAt = Date.now(); clearTimeout(record.timer); if(this.leaseMs !== null) record.timer = setTimeout(() => { void this.stop(id, 'lease-expired'); }, this.leaseMs); } } return { action: 'renew', session_ids: ids.filter(id => this.records.get(id)?.session.status === 'running') }; }

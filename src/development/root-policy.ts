@@ -7,6 +7,10 @@ export function containsDirectory(root: string, path: string): boolean {
   const rel = relative(root, path);
   return !rel || rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
+export function overlapsDirectory(left: string, right: string): boolean {
+  return containsDirectory(left, right) || containsDirectory(right, left);
+}
+export class DevelopmentWriterConflict extends Error {}
 export function validateDevelopmentRoots(roots: string[]): string[] {
   if (roots.length > 32) throw Error('最多允许 32 个开发目录');
   return [...new Set(roots.map(path => {
