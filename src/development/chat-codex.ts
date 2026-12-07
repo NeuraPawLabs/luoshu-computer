@@ -166,6 +166,7 @@ export function runCodexChat(context:ChatAgentContext):ChatNativeAgent {
         submitted=true;
         const turn=await client.startTurn({threadId,input:[{type:'text',text:context.prompt}]});
         turnId=turn.id;
+        context.publish({native_turn_id:turnId});
         context.assertCurrent();
         projection=new CodexTurnProjection(threadId,turnId);
         interactions=new CodexInteractions(threadId,turnId,project,authorized,params=>client.steerTurn(params));

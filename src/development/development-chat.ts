@@ -5,7 +5,7 @@ import {z} from 'zod';
 import {COMPUTER_VERSION} from '../cli/version.js';
 import {assertSystemdUserAvailable} from '../engines/native-systemd-supervisor.js';
 import type {DevelopmentSession} from '../protocol/development.js';
-import {chatAgentSchema,chatInteractionSchema,developmentChatCommand,type ChatAgent,type ChatInteraction,type ChatOutputBatch,type ChatRespond,type ChatResponse,
+import {chatAgentSchema,chatInteractionSchema,developmentChatCommand,type ChatAgent,type ChatInteraction,type ChatRespond,type ChatResponse,
   type ChatCommandList,type ChatResult,type ChatSavedCatalog,type ChatStart,type ChatTurn} from '../protocol/development-chat.js';
 import {DevelopmentAgentSessions,SESSION_LIST_LIMIT} from './agent-sessions.js';
 import {activeTurn,ChatJournal,ChatRequestError,type CapturedChatFile} from './chat-journal.js';
@@ -27,7 +27,6 @@ interface ChatOptions {
   assertAuthorized?:()=>void;
   native?:(context:ChatAgentContext)=>ChatNativeAgent;
   maxTurns?:number;
-  publishOutput?:(batch:ChatOutputBatch)=>Promise<number>;
 }
 interface Active {
   turn:ChatTurn;
@@ -111,6 +110,26 @@ export class DevelopmentChat {
         return {path,agents};
       }
       case 'chat_turn_start': return {turn:await this.start(command,assertRequest)};
+      case 'chat_turn_prepare': this.journal.prepare(command); return {prepared:true};
+      case 'chat_turn_dispatch': {
+        const input=this.journal.prepared(command.turn_id);
+        if(input.chat_id!==command.chat_id||input.path!==command.path||input.agent!==command.agent)throw new ChatRequestError('The saved message belongs to another chat.');
+        return {turn:await this.start({...input,action:'chat_turn_start',native_session_id:command.native_session_id},assertRequest)};
+      }
+      case 'chat_turn_content': return {items:this.journal.content(command.chat_id,command.turn_ids)};
+      case 'chat_turn_output': return this.journal.output(command.turn_id,command.after);
+      case 'chat_content_delete': this.journal.deleteContent(command.chat_id);return {deleted:true};
+      case 'chat_response_prepare': {
+        const response={...command,action:'chat_turn_respond' as const};
+        const turn=this.require(command.turn_id);
+        if(!this.journal.response(response)){
+          if(turn.status!=='waiting'||turn.interaction?.id!==command.interaction_id)throw new ChatRequestError('This interaction is no longer awaiting a response.');
+          this.validateResponse(turn.interaction,command.response);
+        }
+        this.journal.prepareResponse(response);
+        return {prepared:true};
+      }
+      case 'chat_response_dispatch': return {turn:await this.respond(this.journal.preparedResponse(command.turn_id,command.request_id),assertRequest)};
       case 'chat_saved_catalog': return this.savedCatalog(assertRequest);
       case 'chat_commands': return this.commands(command,assertRequest);
       case 'chat_saved_history': {
@@ -119,7 +138,8 @@ export class DevelopmentChat {
         const environment=await this.environment(path);
         assertRequest();
         const store=new DevelopmentAgentSessions({cwd:path,environment});
-        const {messages,truncated}=await store.savedHistory(command.agent,path,command.native_session_id)
+        const copies=command.chat_id?this.journal.historyCopies(command.chat_id,command.native_session_id):undefined;
+        const {messages,truncated}=await store.savedHistory(command.agent,path,command.native_session_id,copies)
           .catch(()=>{throw new ChatRequestError('The saved session history is unavailable for this directory.');});
         await this.canonicalProject(path);
         assertRequest();
@@ -150,7 +170,9 @@ export class DevelopmentChat {
     const checked=await Promise.all(directories.map(path=>this.canonicalProject(path).then(()=>path,()=>undefined)));
     assertRequest();
     const available=new Set(checked);
-    const sessions=catalog.sessions.filter(session=>available.has(session.cwd));
+    const managed=this.journal.managedSessions();
+    const sessions=catalog.sessions.filter(session=>available.has(session.cwd)&&(!managed.has(session.id)||
+      !/^(?:Codex Session$|OpenCode Session$|Luoshu development chat$|New session(?: - |$))/i.test(session.title)));
     return {sessions:sessions.slice(0,SESSION_LIST_LIMIT),truncated:catalog.truncated||sessions.length>SESSION_LIST_LIMIT};
   }
   private async commands(command:ChatCommandList,assertRequest:()=>void):Promise<{commands:Array<{name:string;description:string}>}> {
@@ -251,8 +273,6 @@ export class DevelopmentChat {
   private async execute(active:Active,command:ChatStart,savedEnvironment?:NodeJS.ProcessEnv):Promise<void> {
     const candidates=chatFileCandidates(command.path);
     let outputSequence=0;
-    let outputQueue=Promise.resolve();
-    let outputFailed=false;
     let terminal:Partial<Omit<ChatTurn,'id'>>|undefined;
     const save=(patch:Partial<Omit<ChatTurn,'id'>>,files?:CapturedChatFile[]) => {
       if (!activeTurn(active.turn.status)) return;
@@ -289,14 +309,13 @@ export class DevelopmentChat {
           save(patch);
         },
         output:(channel,text,continuation=false)=>{
-          if(!this.options.publishOutput||!text||outputFailed)return;
+          if(!text)return;
           const redacted=chatText(text,256*1024);
           let part='',partIndex=0;
           const emit=()=>{
             if(!part)return;
-            const batch:ChatOutputBatch={turn_id:command.turn_id,chunks:[{sequence:++outputSequence,channel,text:part,continuation:continuation||partIndex>0}]};
+            this.journal.appendOutput(command.turn_id,{sequence:++outputSequence,channel,text:part,continuation:continuation||partIndex>0});
             partIndex++;part='';
-            outputQueue=outputQueue.then(async()=>{await this.options.publishOutput!(batch);}).catch(()=>{outputFailed=true;});
           };
           for(const character of redacted){
             if(Buffer.byteLength(part+character,'utf8')>32*1024)emit();
@@ -304,7 +323,6 @@ export class DevelopmentChat {
           }
           emit();
         },
-        flushOutput:()=>outputQueue,
         interaction:value=>{
           assertCurrent();
           const parsed=chatInteractionSchema.safeParse(value);
@@ -314,7 +332,6 @@ export class DevelopmentChat {
         resolved,artifact:candidates.add};
       active.native=(this.options.native??nativeAgent)(context);
       await active.native.run();
-      await context.flushOutput();
       if (active.stop) await active.stop;
       if (terminal) {
         const files=terminal.status==='completed'&&!active.controller.signal.aborted&&await this.directory(command.path).catch(()=>undefined)===command.path?
@@ -402,7 +419,9 @@ export class DevelopmentChat {
     if (interaction.kind==='input'&&response.kind==='input') {
       const keys=Object.keys(response.answers);
       if (keys.length===interaction.questions.length&&interaction.questions.every(question=>
-        Object.hasOwn(response.answers,question.id)&&(question.multiple||response.answers[question.id].length<=1))) return;
+        Object.hasOwn(response.answers,question.id)&&(question.multiple||response.answers[question.id].length===1)&&
+        new Set(response.answers[question.id]).size===response.answers[question.id].length&&
+        (!question.options.length||response.answers[question.id].every(value=>question.options.includes(value))))) return;
     }
     throw new ChatRequestError('The response does not match the current native interaction.');
   }

@@ -45,7 +45,6 @@ export async function runComputerDaemon({paths, signal}: {paths: ComputerPaths; 
     };
     const workspace = new DevelopmentChat({
       stateDir: paths.state, binding: config.binding_id, loadEnvironment: readDevelopmentEnvironment, loadAgentPaths, assertAuthorized,
-      publishOutput: batch => relay!.publishOutput(batch),
     });
     chat = workspace;
     const relayToken=randomBytes(32).toString('base64url');

@@ -25,6 +25,7 @@ const historyCursor = z.object({count:historyCount, revision:historyRevision, pr
 export type DevelopmentHistoryCursor = z.infer<typeof historyCursor>;
 const developmentHistoryMessage = z.object({
   id:z.string().min(1).max(200), role:z.enum(['user','assistant']), text:z.string().max(256 * 1024), timestamp:timestamp.optional(),
+  native_turn_id:z.string().min(1).max(200).optional(),
 }).strict();
 export type DevelopmentHistoryMessage = z.infer<typeof developmentHistoryMessage>;
 export const developmentAgentSessionSummarySchema = z.object({

@@ -35,6 +35,31 @@ async function fixture(options:{assertAuthorized?:()=>void}={}) {
   return {root,path,alternate,chat,start,connect,contexts,respond,stop,finish,binding,codexHome,opencodeDataDir};
 }
 
+test('stages the message durably without executing it, then dispatches by reference',async()=>{
+  const f=await fixture();
+  let reopened:DevelopmentChat|undefined;
+  try {
+    const {action:_,text,...reference}=f.start;
+    expect(await f.chat.handle({action:'chat_turn_prepare',...reference,text})).toEqual({prepared:true});
+    expect(f.contexts).toHaveLength(0);
+    await f.chat.close();
+    reopened=f.connect();
+    await expect(reopened.handle({action:'chat_turn_prepare',...reference,text:'changed'})).rejects.toThrow('different input');
+    await reopened.handle({action:'chat_turn_dispatch',...reference});
+    await expect.poll(()=>f.contexts[0]?.prompt).toBe(text);
+    f.contexts[0]!.output('stdout','worker-only output');
+    expect(await reopened.handle({action:'chat_turn_output',turn_id:reference.turn_id,after:0})).toMatchObject({chunks:[{text:'worker-only output'}]});
+    expect(await reopened.handle({action:'chat_turn_content',chat_id:reference.chat_id,turn_ids:[reference.turn_id]})).toMatchObject({items:[{id:reference.turn_id,text,output_sequence:1}]});
+    await expect(reopened.handle({action:'chat_content_delete',chat_id:reference.chat_id})).rejects.toThrow('still active');
+    f.contexts[0]!.publish({status:'completed',reply:'worker-only reply'});
+    f.finish[0]!();
+    await expect.poll(()=>reopened!.handle({action:'chat_turn_read',turn_id:reference.turn_id})).toMatchObject({turn:{status:'completed'}});
+    expect(await reopened.handle({action:'chat_content_delete',chat_id:reference.chat_id})).toEqual({deleted:true});
+    expect(await reopened.handle({action:'chat_turn_content',chat_id:reference.chat_id,turn_ids:[reference.turn_id]})).toEqual({items:[]});
+    await expect(reopened.handle({action:'chat_turn_prepare',...reference,text})).rejects.toThrow('deleted');
+  } finally {await (reopened??f.chat).close();await rm(f.root,{recursive:true,force:true});}
+});
+
 async function nativeSessions(f:Awaited<ReturnType<typeof fixture>>) {
   await Promise.all([mkdir(f.codexHome),mkdir(f.opencodeDataDir)]);
   const rollout=join(f.codexHome,'rollout.jsonl');
@@ -77,8 +102,8 @@ test('lists saved native sessions and reads authorized history without starting 
     await nativeSessions(f);
     expect(await chat.handle({action:'chat_saved_catalog'})).toEqual({sessions:[
       {id:'saved-codex',agent:'codex',cwd:path,title:'Saved Codex',created_at:10000,updated_at:20000},
-      {id:'ses_saved',agent:'opencode',cwd:path,title:'Saved OpenCode',created_at:10000,updated_at:18000},
       {id:'ses_foreign',agent:'opencode',cwd:f.alternate,title:'Foreign OpenCode',created_at:10000,updated_at:18000},
+      {id:'ses_saved',agent:'opencode',cwd:path,title:'Saved OpenCode',created_at:10000,updated_at:18000},
     ],truncated:false});
     const codex={action:'chat_saved_history',path,agent:'codex',native_session_id:'saved-codex'};
     expect(await chat.handle(codex)).toEqual({messages:[
@@ -114,7 +139,7 @@ test('adopts an indexed native session once across separate journal connections'
     await expect.poll(()=>contexts.map(context=>context.nativeSessionId)).toEqual(['saved-codex']);
     expect(await chat.handle(winners[0].command)).toEqual(winners[0].result.value);
     await expect(chat.handle({...winners[0].command,native_session_id:'other'})).rejects.toThrow('different input');
-    expect(await chat.handle({action:'chat_saved_catalog'})).toMatchObject({sessions:[{id:'saved-codex'},{id:'ses_saved'},{id:'ses_foreign'}]});
+    expect(await chat.handle({action:'chat_saved_catalog'})).toMatchObject({sessions:[{id:'saved-codex'},{id:'ses_foreign'},{id:'ses_saved'}]});
   } finally {await Promise.all([chat.close(),other.close()]);await rm(f.root,{recursive:true,force:true});}
 });
 

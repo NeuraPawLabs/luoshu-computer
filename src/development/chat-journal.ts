@@ -2,7 +2,7 @@ import Database from 'better-sqlite3';
 import {createHash} from 'node:crypto';
 import {chmodSync, mkdirSync, readFileSync} from 'node:fs';
 import {join} from 'node:path';
-import type {ChatAgent, ChatFile, ChatRespond, ChatStart, ChatTurn} from '../protocol/development-chat.js';
+import type {ChatAgent, ChatFile, ChatInput, ChatOutputChunk, ChatRespond, ChatStart, ChatTurn} from '../protocol/development-chat.js';
 import {NativeUnitRegistry} from '../engines/native-unit-registry.js';
 import {DevelopmentWriterConflict,overlapsDirectory} from './workspace-writer.js';
 
@@ -60,6 +60,13 @@ export class ChatJournal {
         turn_id TEXT NOT NULL REFERENCES chat_turns(id), path TEXT NOT NULL, bytes BLOB NOT NULL, sha256 TEXT NOT NULL,
         PRIMARY KEY(turn_id,path)
       );
+      CREATE TABLE IF NOT EXISTS chat_inputs (id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, payload TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS chat_inputs_by_chat ON chat_inputs(chat_id);
+      CREATE TABLE IF NOT EXISTS chat_response_inputs (turn_id TEXT, request_id TEXT, payload TEXT NOT NULL, PRIMARY KEY(turn_id,request_id));
+      CREATE TABLE IF NOT EXISTS chat_output (
+        turn_id TEXT REFERENCES chat_turns(id), sequence INTEGER, chunk TEXT NOT NULL, PRIMARY KEY(turn_id,sequence)
+      );
+      CREATE TABLE IF NOT EXISTS deleted_chat_content (chat_id TEXT PRIMARY KEY);
     `);
     this.units=new NativeUnitRegistry(this.db);
   }
@@ -84,6 +91,65 @@ export class ChatJournal {
     const row=this.row(id);
     return row?this.recover(row):this.cancelledBeforeStart(id);
   }
+  prepare(input:ChatInput):void {
+    const {turn_id,chat_id,path,agent,text,input_kind}=input;
+    if(this.db.prepare('SELECT 1 FROM deleted_chat_content WHERE chat_id=?').get(chat_id))throw new ChatRequestError('This development chat was deleted.');
+    const payload=JSON.stringify({turn_id,chat_id,path,agent,text,input_kind});
+    this.db.prepare('INSERT INTO chat_inputs VALUES (?,?,?) ON CONFLICT DO NOTHING').run(turn_id,chat_id,payload);
+    if(this.input(turn_id)?.payload!==payload)throw new ChatRequestError('Turn ID is already bound to different input.');
+  }
+  private input(id:string){
+    return this.db.prepare('SELECT chat_id,payload FROM chat_inputs WHERE id=?').get(id) as {chat_id:string;payload:string}|undefined;
+  }
+  prepared(id:string):ChatInput {
+    const input=this.input(id);
+    if(!input)throw new ChatRequestError('The development message was not saved on this Worker.');
+    return JSON.parse(input.payload) as ChatInput;
+  }
+  content(chatId:string,ids:string[]){
+    return ids.flatMap(id=>{
+      const input=this.input(id);
+      if(input?.chat_id!==chatId)return [];
+      return [{id,text:(JSON.parse(input.payload) as ChatInput).text,turn:this.read(id),
+        output_sequence:(this.db.prepare('SELECT max(sequence) AS sequence FROM chat_output WHERE turn_id=?').get(id) as {sequence:number|null}).sequence??0}];
+    });
+  }
+  appendOutput(id:string,chunk:ChatOutputChunk){
+    this.db.prepare('INSERT INTO chat_output VALUES (?,?,?)').run(id,chunk.sequence,JSON.stringify(chunk));
+  }
+  output(id:string,after:number){
+    const rows=this.db.prepare('SELECT chunk FROM chat_output WHERE turn_id=? AND sequence>? ORDER BY sequence LIMIT 13').all(id,after) as {chunk:string}[];
+    const chunks=rows.slice(0,12).map(row=>JSON.parse(row.chunk) as ChatOutputChunk);
+    return {chunks,next_after:chunks.at(-1)?.sequence??after,more:rows.length>12};
+  }
+  deleteContent(chatId:string){
+    this.db.transaction(()=>{
+      if(this.db.prepare(`SELECT 1 FROM chat_turns WHERE chat_id=? AND status IN ('running','waiting')
+        UNION ALL SELECT 1 FROM native_systemd_units WHERE worker_id=? LIMIT 1`).get(chatId,chatId)){
+        throw new ChatRequestError('A native execution is still active.');
+      }
+      this.db.prepare('INSERT INTO deleted_chat_content VALUES (?) ON CONFLICT DO NOTHING').run(chatId);
+      for(const table of ['chat_output','chat_files','chat_responses','chat_response_inputs','chat_cancellations'] as const){
+        const id=table==='chat_cancellations'?'id':'turn_id';
+        this.db.prepare(`DELETE FROM ${table} WHERE ${id} IN (SELECT id FROM chat_inputs WHERE chat_id=? UNION SELECT id FROM chat_turns WHERE chat_id=?)`).run(chatId,chatId);
+      }
+      this.db.prepare('DELETE FROM chat_turns WHERE chat_id=?').run(chatId);
+      this.db.prepare('DELETE FROM chat_inputs WHERE chat_id=?').run(chatId);
+    }).immediate();
+  }
+  prepareResponse(command:ChatRespond){
+    const {turn_id,request_id,interaction_id,response}=command;
+    const payload=JSON.stringify({action:'chat_turn_respond',turn_id,request_id,interaction_id,response});
+    this.db.prepare('INSERT INTO chat_response_inputs VALUES (?,?,?) ON CONFLICT DO NOTHING').run(turn_id,request_id,payload);
+    if(this.responseFingerprint(this.preparedResponse(turn_id,request_id))!==this.responseFingerprint(command)){
+      throw new ChatRequestError('Response ID is already bound to different input.');
+    }
+  }
+  preparedResponse(id:string,requestId:string):ChatRespond{
+    const row=this.db.prepare('SELECT payload FROM chat_response_inputs WHERE turn_id=? AND request_id=?').get(id,requestId) as {payload:string}|undefined;
+    if(!row)throw new ChatRequestError('The response was not saved on this Worker.');
+    return JSON.parse(row.payload) as ChatRespond;
+  }
   replay(command:ChatStart):ChatTurn|null {
     const existing=this.row(command.turn_id);
     if (!existing) return this.cancelledBeforeStart(command.turn_id);
@@ -96,6 +162,16 @@ export class ChatJournal {
   managedSessions():Set<string> {
     const rows=this.db.prepare('SELECT native_session_id FROM chat_threads WHERE native_session_id IS NOT NULL').all() as {native_session_id:string}[];
     return new Set(rows.map(row=>row.native_session_id));
+  }
+  historyCopies(chatId:string,sessionId:string){
+    const rows=this.db.prepare(`SELECT t.snapshot,i.payload FROM chat_turns t JOIN chat_threads c ON c.id=t.chat_id
+      LEFT JOIN chat_inputs i ON i.id=t.id WHERE c.id=? AND c.native_session_id=?`).all(chatId,sessionId) as {snapshot:string;payload:string|null}[];
+    const copies=new Map<string,{text:string;reply:string}>();
+    for(const row of rows){
+      const turn=JSON.parse(row.snapshot) as ChatTurn;
+      if(turn.native_turn_id)copies.set(turn.native_turn_id,{text:row.payload?(JSON.parse(row.payload) as ChatInput).text:'',reply:turn.reply});
+    }
+    return copies;
   }
   private cancelledBeforeStart(id:string):ChatTurn|null {
     return this.db.prepare('SELECT 1 FROM chat_cancellations WHERE id=?').get(id)?cancelled(id):null;
@@ -162,6 +238,7 @@ export class ChatJournal {
         }
         this.db.prepare('INSERT INTO chat_threads VALUES (?,?,?,?)').run(command.chat_id,command.path,command.agent,id??null);
       }
+      this.prepare(command);
       const turn:ChatTurn={id:command.turn_id,status:'running',reply:'',progress:'',
         ...(attachedId?{native_session_id:attachedId}:{})};
       this.db.prepare('INSERT INTO chat_turns VALUES (?,?,?,?,?,?)')

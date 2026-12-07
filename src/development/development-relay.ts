@@ -2,7 +2,7 @@ import {createCipheriv, createDecipheriv, createECDH, hkdfSync, randomBytes, ran
 import {z} from 'zod';
 import {agentIdSchema} from '../protocol/wire-base.js';
 import {nativeDevelopmentOriginSchema} from '../protocol/native-development.js';
-import {chatOutputBatchSchema,type ChatOutputBatch,type ChatResult} from '../protocol/development-chat.js';
+import {type ChatResult} from '../protocol/development-chat.js';
 import {ChatRequestError} from './chat-journal.js';
 
 export const MAX_DEVELOPMENT_FRAME_BYTES = 8 * 1024 * 1024;
@@ -18,7 +18,6 @@ const encode = (value: Uint8Array) => Buffer.from(value).toString('base64url');
 const token = (length: number) => z.string().length(length).regex(/^[A-Za-z0-9_-]+$/);
 const serverMessage = z.discriminatedUnion('type', [
   z.object({type:z.literal('ready')}).strict(),
-  z.strictObject({type:z.literal('chat_output_ack'),turn_id:z.uuid(),through:z.number().int().positive()}),
   z.strictObject({type:z.literal('chat_request'),id:z.uuid(),command:z.unknown()}),
   z.object({type:z.literal('request'),id:z.uuid(),allowed_agents:agentIdSchema.array().max(2),envelope:z.object({
     public_key:token(87),iv:token(16),data:z.string().min(22).max(MAX_REQUEST_FIELD).regex(/^[A-Za-z0-9_-]+$/),
@@ -37,15 +36,6 @@ type RelayOptions = {
 };
 type SendPayload = (payload: Record<string, unknown>) => boolean;
 type Channel = {send: SendPayload; terminate: () => void; ready: boolean};
-interface PendingOutput {
-  batch: ChatOutputBatch;
-  through: number;
-  sent?: Channel;
-  resolve: (through: number) => void;
-  reject: (error: Error) => void;
-  timer: ReturnType<typeof setTimeout>;
-}
-
 type RelayRequest = Extract<z.infer<typeof serverMessage>,{type:'request'}>;
 
 function decrypt(ecdh: ReturnType<typeof createECDH>, deviceId:string, {id,envelope}:RelayRequest) {
@@ -96,31 +86,12 @@ export function createDevelopmentRelay(options: RelayOptions) {
   ecdh.generateKeys();
   const publicKey = encode(ecdh.getPublicKey());
   const recent = new Map<string, number>();
-  const outputPending = new Map<string, PendingOutput>();
   let current: Channel | undefined;
   let closed = false, inFlight = 0;
   let noticeRevision: string | undefined;
 
   const send = (channel: Channel, payload: Record<string, unknown>) =>
     !closed && current === channel && channel.send(payload);
-  const sendOutput = (channel: Channel, pending: PendingOutput) => {
-    if (channel.ready && send(channel, {type: 'chat_output', ...pending.batch})) pending.sent = channel;
-  };
-  const publishOutput = (raw: ChatOutputBatch): Promise<number> => {
-    const batch = chatOutputBatchSchema.parse(raw);
-    if (closed) return Promise.reject(Error('Development output relay is closed'));
-    if (outputPending.has(batch.turn_id)) return Promise.reject(Error('Development output already has an unacknowledged batch'));
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        outputPending.delete(batch.turn_id);
-        if (pending.sent && pending.sent === current) pending.sent.terminate();
-        reject(Error('Development output acknowledgement timed out'));
-      }, 120_000).unref();
-      const pending: PendingOutput = {batch, through: batch.chunks.at(-1)!.sequence, resolve, reject, timer};
-      outputPending.set(batch.turn_id, pending);
-      if (current) sendOutput(current, pending);
-    });
-  };
   const advertise = () => {
     if (current?.ready && noticeRevision) send(current, {type: 'notice_revision', revision: noticeRevision});
   };
@@ -161,7 +132,7 @@ export function createDevelopmentRelay(options: RelayOptions) {
     if (closed || current) throw Error('Development relay is already attached or closed');
     const channel: Channel = {send: sendPayload, terminate, ready: false};
     current = channel;
-    send(channel, {type: 'ready', binding_id: bindingId, public_key: publicKey, features: ['native_commands', 'native_output']});
+    send(channel, {type: 'ready', binding_id: bindingId, public_key: publicKey, features: ['native_commands', 'worker_transcripts']});
     return {
       receive(payload: Record<string, unknown>) {
         if (closed || current !== channel) return;
@@ -170,7 +141,6 @@ export function createDevelopmentRelay(options: RelayOptions) {
           if (channel.ready) throw Error('Duplicate development readiness');
           channel.ready = true;
           advertise();
-          for (const pending of outputPending.values()) sendOutput(channel, pending);
           return;
         }
         if (!channel.ready) throw Error('Development channel is not ready');
@@ -180,33 +150,20 @@ export function createDevelopmentRelay(options: RelayOptions) {
         } else if (message.type === 'chat_request') {
           if (inFlight >= MAX_IN_FLIGHT) send(channel, {type: 'chat_result', id: message.id, error: 'Development relay capacity is full.'});
           else void handleChat(channel, message);
-        } else {
-          const pending = outputPending.get(message.turn_id);
-          if (!pending || pending.sent !== channel || pending.through !== message.through) throw Error('Invalid development output acknowledgement');
-          outputPending.delete(message.turn_id);
-          clearTimeout(pending.timer);
-          pending.resolve(message.through);
         }
       },
       detach() {
         if (current !== channel) return;
         current = undefined;
-        for (const pending of outputPending.values()) if (pending.sent === channel) pending.sent = undefined;
       },
     };
   };
   return {
     attach,
-    publishOutput,
     noticesChanged() { noticeRevision = randomUUID(); advertise(); },
     close() {
       closed = true;
       current = undefined;
-      for (const pending of outputPending.values()) {
-        clearTimeout(pending.timer);
-        pending.reject(Error('Development relay closed'));
-      }
-      outputPending.clear();
     },
   };
 }

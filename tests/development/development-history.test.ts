@@ -80,6 +80,16 @@ test('reads OpenCode text parts in conversation order and scopes them to the sav
   await expect(sessions.history('opencode', '/other', 'ses-1')).rejects.toThrow(/session/i);
 });
 
+test('keeps the same text from a separate native turn when hiding mirrored Luoshu messages', async()=>{
+  const {root,rollout,sessions}=await fixture();
+  const marker=(id:string)=>JSON.stringify({type:'turn_context',payload:{turn_id:id}});
+  await writeFile(rollout,[marker('luoshu'),message('user','重复的问题'),message('assistant','处理中'),message('assistant','重复的回复'),
+    marker('native'),message('user','重复的问题'),message('assistant','重复的回复')].join('\n'));
+  const history=await sessions.savedHistory('codex',root,'native-1',new Map([['luoshu',{text:'重复的问题',reply:'重复的回复'}]]));
+  expect(history.messages.map(item=>[item.text,item.native_turn_id])).toEqual([['处理中','luoshu'],['重复的问题',undefined],['重复的回复',undefined]]);
+  expect(history.messages.every(item=>Number(item.id.slice('rollout-'.length))>0)).toBe(true);
+});
+
 test('bounds history while retaining the latest reply and removing terminal escape controls', async () => {
   const { root, rollout, sessions } = await fixture();
   await writeFile(rollout, [message('user', '早'.repeat(300_000)), message('assistant', '最新回复\x1b[2J\x1b]52;c;clipboard\x07')].join('\n'));

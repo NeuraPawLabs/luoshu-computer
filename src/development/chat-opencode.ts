@@ -9,7 +9,7 @@ import {chatLatch,chatText,UnknownChatOutcome,type ChatAgentContext,type ChatNat
 import type {ChatResponse} from '../protocol/development-chat.js';
 
 const sessionId=z.string().regex(/^ses[a-zA-Z0-9_]{1,190}$/u);
-const sessionSchema=z.object({id:sessionId,directory:z.string(),permission:z.array(z.object({permission:z.string(),pattern:z.string(),action:z.string()}))});
+const sessionSchema=z.object({id:sessionId,directory:z.string(),title:z.string().optional(),permission:z.array(z.object({permission:z.string(),pattern:z.string(),action:z.string()}))});
 const eventSchema=z.object({type:z.string(),properties:z.record(z.string(),z.unknown())});
 const permissionSchema=z.object({id:z.string().regex(/^per[a-zA-Z0-9_]{1,190}$/u),sessionID:sessionId,permission:z.string(),patterns:z.array(z.string())});
 const questionSchema=z.object({id:z.string().regex(/^que[a-zA-Z0-9_]{1,190}$/u),sessionID:sessionId,questions:z.array(z.object({
@@ -104,6 +104,11 @@ export function runOpenCodeChat(context:ChatAgentContext):ChatNativeAgent {
   const assistantIds=new Set<string>();
   const shownCommands=new Set<string>(),shownOutputs=new Set<string>();
   const reply=()=>chatText([...pendingParts.values()].join('\n\n'),128*1024);
+  function publishTitle(value:unknown){
+    if(typeof value!=='string')return;
+    const title=chatText(value,1000).trim();
+    if(title&&!/^New session(?: - |$)/i.test(title)&&title!=='Luoshu development chat')context.publish({title});
+  }
   const nativeMessage=`msg_${context.id.replaceAll('-','')}`;
   const request=async(path:string,options:{method?:'POST';body?:unknown;signal?:AbortSignal}={}):Promise<Response>=>{
     if (!base||!authorization) throw Error('OpenCode local API is unavailable');
@@ -139,6 +144,11 @@ export function runOpenCodeChat(context:ChatAgentContext):ChatNativeAgent {
     const {type,properties}=parsed.data;
     if (type==='server.connected') {connected.resolve();return;}
     if (!session||!submitted) return;
+    if(type==='session.updated'){
+      const info=object(properties.info);
+      if(info?.id===session)publishTitle(info.title);
+      return;
+    }
     if (type==='message.updated') {
       const info=object(properties.info);
       if (info?.sessionID===session&&info.role==='assistant'&&info.parentID===nativeMessage&&typeof info.id==='string') assistantIds.add(info.id);
@@ -248,13 +258,14 @@ export function runOpenCodeChat(context:ChatAgentContext):ChatNativeAgent {
         await Promise.race([connected.promise,delay(5000,undefined,{signal:transport.signal,ref:false}).then(()=>{throw Error('OpenCode events could not be connected');})]);
         context.assertCurrent();
         const sessionResponse=context.nativeSessionId?
-          await resume(context.nativeSessionId):await request('/session',{method:'POST',body:{title:'Luoshu development chat'}});
+          await resume(context.nativeSessionId):await request('/session',{method:'POST',body:{}});
         const current=sessionSchema.parse(await sessionResponse.json());
         if (current.directory!==context.cwd||context.nativeSessionId&&context.nativeSessionId!==current.id) {
           throw Error('OpenCode returned a session outside the selected project.');
         }
         session=current.id;
-        context.publish({native_session_id:session});
+        context.publish({native_session_id:session,native_turn_id:nativeMessage});
+        publishTitle(current.title);
         context.assertCurrent();
         let response:Response;
         if(context.inputKind==='native_command'){
@@ -277,6 +288,11 @@ export function runOpenCodeChat(context:ChatAgentContext):ChatNativeAgent {
         const error=object(message.info.error),data=object(error?.data);
         for (const part of message.parts) recordFile(part);
         if (!error) {
+          try {
+            const metadata=await request(`/session/${encodeURIComponent(session)}`,{signal:AbortSignal.any([transport.signal,AbortSignal.timeout(3000)])});
+            const current=sessionSchema.safeParse(await metadata.json());
+            if(current.success&&current.data.id===session)publishTitle(current.data.title);
+          } catch { /* Native title availability must not change the turn outcome. */ }
           try {
             const history=await request(`/session/${encodeURIComponent(session)}/message?limit=64`,{signal:AbortSignal.any([transport.signal,AbortSignal.timeout(3000)])});
             const messages:unknown=await history.json();

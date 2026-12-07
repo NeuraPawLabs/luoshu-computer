@@ -78,7 +78,7 @@ test('relays encrypted owner operations and resumes the same running PTY after t
   try {
     let attached = attach();
     const remoteKey = String(attached.ready?.public_key);
-    expect(attached.ready).toMatchObject({binding_id:bindingId,features:['native_commands','native_output']});
+    expect(attached.ready).toMatchObject({binding_id:bindingId,features:['native_commands','worker_transcripts']});
     relay.noticesChanged();
     await expect.poll(()=>notices.length).toBe(1);
     expect(notices[0]).toEqual({type:'notice_revision',revision:expect.stringMatching(/^[a-f0-9-]{36}$/)});
@@ -113,8 +113,8 @@ test('relays encrypted owner operations and resumes the same running PTY after t
     const malformed = await browser('commands',{action:'list',path:root},bearer);
     malformed.wire.envelope.iv = randomBytes(12).toString('base64url');
     expect(await send(malformed)).toMatchObject({type:'error'});
-    const attached = await browser('commands',{action:'active_sessions'},bearer);
-    expect(await attached.open(await send(attached))).toMatchObject({status:200,body:{sessions:[{id:'native-demo',status:'running'}]}});
+    const activeSessions = await browser('commands',{action:'active_sessions'},bearer);
+    expect(await activeSessions.open(await send(activeSessions))).toMatchObject({status:200,body:{sessions:[{id:'native-demo',status:'running'}]}});
     const read = await browser('commands',{action:'read',session_id:'native-demo',after:0},bearer);
     const output = await read.open(await send(read));
     expect(JSON.stringify(output.body.chunks)).toContain('received hello relay');
@@ -137,7 +137,7 @@ test('advertises structured chat each time the authenticated channel attaches', 
   const attach=()=>{
     const frames: Record<string,unknown>[]=[];
     const channel=relay.attach(payload=>{frames.push(payload);if(payload.type==='chat_result')results.set(String(payload.id),payload);return true;},()=>{});
-    expect(frames).toEqual([expect.objectContaining({type:'ready',features:['native_commands','native_output']})]);
+    expect(frames).toEqual([expect.objectContaining({type:'ready',features:['native_commands','worker_transcripts']})]);
     channel.receive({type:'ready'});
     return channel;
   };

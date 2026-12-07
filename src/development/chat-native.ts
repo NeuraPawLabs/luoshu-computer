@@ -22,7 +22,6 @@ export interface ChatAgentContext {
   nativeLease:()=>Promise<NativeUnitLease>;
   publish:(update:Partial<Omit<ChatTurn,'id'|'interaction'|'files'>>)=>void;
   output:(channel:ChatOutputBatch['chunks'][number]['channel'],text:string,continuation?:boolean)=>void;
-  flushOutput:()=>Promise<void>;
   interaction:(value:ChatInteraction)=>void;
   resolved:(id:string)=>void;
   artifact:(path:string)=>void;

@@ -23,7 +23,7 @@ export class AgentHistory {
   private readonly messages:DevelopmentHistoryMessage[] = [];
   private length = 0;
   truncated = false;
-  append(id:string, role:unknown, content:string, time?:number):void {
+  append(id:string, role:unknown, content:string, time?:number,nativeTurnId?:string):void {
     if (role !== 'user' && role !== 'assistant') return;
     let text = stripVTControlCharacters(content).replace(/\r\n/g,'\n').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '').trim();
     if (!text) return;
@@ -32,7 +32,8 @@ export class AgentHistory {
       text=text.slice(0,/[\uD800-\uDBFF]/.test(text[end-1])?end-1:end)+'\n…';
       this.truncated=true;
     }
-    this.messages.push({id,role,text,...(time&&Number.isSafeInteger(time)&&time>0?{timestamp:time}:{})});
+    this.messages.push({id,role,text,...(time&&Number.isSafeInteger(time)&&time>0?{timestamp:time}:{}),
+      ...(nativeTurnId?{native_turn_id:nativeTurnId}:{})});
     this.length+=text.length;
     while (this.length>HISTORY_TEXT_LIMIT||this.messages.length>HISTORY_MESSAGE_LIMIT) {
       this.length-=this.messages.shift()!.text.length;
@@ -63,6 +64,12 @@ export interface DevelopmentAgentSessionOptions {
 type AgentSessionSummary = Extract<DevelopmentResult, { action: 'sessions' }>['sessions'][number];
 type SessionList = Pick<Extract<DevelopmentResult, { action: 'sessions' }>, 'sessions' | 'truncated'>;
 const unavailableSession=()=>new Error('Native Agent session history is unavailable for this directory');
+type HistoryCopies=ReadonlyMap<string,{text:string;reply:string}>;
+const isHistoryCopy=(copies:HistoryCopies|undefined,id:string|undefined,role:unknown,text:string)=>{
+  const copy=id?copies?.get(id):undefined;
+  const original=role==='user'?copy?.text:copy?.reply;
+  return Boolean(original&&original.trim()===text.trim());
+};
 
 function directoryFilter(column: 'cwd' | 'directory', cwd?: string) {
   return cwd === undefined ? {sql: '1', bindings: []} : {sql: `${column} = ?`, bindings: [cwd]};
@@ -119,7 +126,7 @@ export class DevelopmentAgentSessions {
 
   private async listAgents(cwd?:string,limit=SESSION_LIST_LIMIT):Promise<SessionList> {
     const [codex, opencode] = await Promise.all([this.listCodex(cwd,limit), this.listOpenCode(cwd,limit)]);
-    const sessions = [...codex.sessions, ...opencode.sessions].sort((left, right) => right.updated_at - left.updated_at);
+    const sessions = [...codex.sessions, ...opencode.sessions].sort(sessionOrder);
     return {sessions: sessions.slice(0,limit), truncated:sessions.length>limit||codex.truncated||opencode.truncated};
   }
 
@@ -138,11 +145,11 @@ export class DevelopmentAgentSessions {
     finally {db?.close();}
   }
 
-  async savedHistory(agent:AgentId,cwd:string,id:string):Promise<DevelopmentHistory> {
-    if (agent==='opencode') return this.openCodeHistory(cwd,id).result(id);
+  async savedHistory(agent:AgentId,cwd:string,id:string,copies?:HistoryCopies):Promise<DevelopmentHistory> {
+    if (agent==='opencode') return this.openCodeHistory(cwd,id,copies).result(id);
     const session=await this.savedCodexSession(cwd,id);
     if (!session) throw unavailableSession();
-    return (await this.readCodexHistory(id,session.rollout_path)).result(id);
+    return (await this.readCodexHistory(id,session.rollout_path,copies)).result(id);
   }
 
   restoreOpenCodeSession(cwd:string,id:string,target:string,projectId:string,permission:string):void {
@@ -226,8 +233,8 @@ export class DevelopmentAgentSessions {
     return this.readCodexHistory(id,rollout);
   }
 
-  private async readCodexHistory(id:string,rollout?:string):Promise<AgentHistory> {
-    const paginated=this.codexPaginatedHistory(id);
+  private async readCodexHistory(id:string,rollout?:string,copies?:HistoryCopies):Promise<AgentHistory> {
+    const paginated=this.codexPaginatedHistory(id,copies);
     if (paginated) return paginated;
     if (!rollout) return new AgentHistory();
     const handle = await open(rollout, 'r');
@@ -246,28 +253,34 @@ export class DevelopmentAgentSessions {
         text=bytes.subarray(firstLineEnd,bytesRead).toString('utf8');
         offset+=firstLineEnd;
       }
+      let turnId:string|undefined;
       for (const line of text.split('\n')) {
         const messageId=`rollout-${offset}`;
         offset+=Buffer.byteLength(line)+1;
         const record = parseRecord(line), payload = record?.payload;
+        if(record?.type==='turn_context'||record?.type==='event_msg'&&payload?.type==='task_started')turnId=payload?.turn_id;
+        if(record?.type==='event_msg'&&payload?.type==='task_complete')turnId=undefined;
         if (record?.type !== 'response_item' || payload?.type !== 'message' || !Array.isArray(payload.content)) continue;
         const content = payload.content.flatMap((part: { type?: string; text?: unknown }) =>
           part && (part.type === 'input_text' || part.type === 'output_text') && typeof part.text === 'string' ? [part.text] : [],
         ).join('\n');
-        history.append(messageId,payload.role,content,typeof record.timestamp==='string'?Date.parse(record.timestamp):undefined);
+        if(!isHistoryCopy(copies,turnId,payload.role,content))history.append(messageId,payload.role,content,
+          typeof record.timestamp==='string'?Date.parse(record.timestamp):undefined,turnId&&copies?.has(turnId)?turnId:undefined);
       }
       return history;
     } finally { await handle.close(); }
   }
 
-  private codexPaginatedHistory(id:string):AgentHistory|undefined {
+  private codexPaginatedHistory(id:string,copies?:HistoryCopies):AgentHistory|undefined {
     const file=join(this.codexHome,'thread_history_1.sqlite');
     if (!existsSync(file)) return;
     const db=new Database(file,{readonly:true,fileMustExist:true,timeout:200});
     try {
       if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_items'").get()) return;
-      const rows=db.prepare("SELECT item_id, item_type, created_at_ms, item_json FROM thread_items WHERE thread_id=? AND item_type IN ('userMessage','agentMessage') ORDER BY rollout_ordinal DESC LIMIT ?")
-        .all(id,HISTORY_MESSAGE_LIMIT+1) as {item_id:string;item_type:string;created_at_ms:number;item_json:string}[];
+      const columns=db.pragma('table_info(thread_items)') as {name:string}[];
+      const turn=columns.some(column=>column.name==='turn_id')?'turn_id':'NULL AS turn_id';
+      const rows=db.prepare(`SELECT item_id, item_type, created_at_ms, item_json, ${turn} FROM thread_items WHERE thread_id=? AND item_type IN ('userMessage','agentMessage') ORDER BY rollout_ordinal DESC LIMIT ?`)
+        .all(id,HISTORY_MESSAGE_LIMIT+1) as {item_id:string;item_type:string;created_at_ms:number;item_json:string;turn_id?:string}[];
       if (!rows.length) return;
       const history=new AgentHistory();
       history.truncated=rows.length>HISTORY_MESSAGE_LIMIT;
@@ -276,13 +289,15 @@ export class DevelopmentAgentSessions {
         const user=row.item_type==='userMessage';
         const text=user && Array.isArray(item?.content) ? item.content.flatMap((part:{type?:string;text?:unknown})=>
           part?.type==='text'&&typeof part.text==='string'?[part.text]:[]).join('\n') : item?.text;
-        if (typeof text==='string')history.append(row.item_id,user?'user':'assistant',text,row.created_at_ms);
+        const role=user?'user':'assistant';
+        if (typeof text==='string'&&!isHistoryCopy(copies,row.turn_id,role,text))history.append(row.item_id,role,text,row.created_at_ms,
+          row.turn_id&&copies?.has(row.turn_id)?row.turn_id:undefined);
       }
       return history;
     } finally {db.close();}
   }
 
-  private openCodeHistory(cwd: string, id: string): AgentHistory {
+  private openCodeHistory(cwd: string, id: string,copies?:HistoryCopies): AgentHistory {
     const db = new Database(this.openCodeDb, { readonly: true, fileMustExist: true, timeout:200 });
     try {
       if (!this.hasOpenCodeSession(db,cwd,id)) throw unavailableSession();
@@ -291,14 +306,16 @@ export class DevelopmentAgentSessions {
       history.truncated = messages.length > HISTORY_MESSAGE_LIMIT;
       const parts = db.prepare('SELECT data FROM part WHERE session_id = ? AND message_id = ? ORDER BY time_created, id');
       for (const message of messages.slice(0, HISTORY_MESSAGE_LIMIT).reverse()) {
-        const role = parseRecord(message.data)?.role;
+        const metadata=parseRecord(message.data),role=metadata?.role;
         if (role !== 'user' && role !== 'assistant') continue;
         const content: string[] = [];
         for (const row of parts.iterate(id, message.id) as Iterable<{ data: string }>) {
           const part = parseRecord(row.data);
           if (part?.type === 'text' && typeof part.text === 'string' && !part.ignored && !part.synthetic) content.push(part.text);
         }
-        history.append(message.id,role,content.join('\n'),message.time_created);
+        const text=content.join('\n');
+        const turnId=role==='user'?message.id:metadata?.parentID;
+        if(!isHistoryCopy(copies,turnId,role,text))history.append(message.id,role,text,message.time_created,turnId&&copies?.has(turnId)?turnId:undefined);
       }
       return history;
     } finally { db.close(); }
@@ -320,12 +337,15 @@ export class DevelopmentAgentSessions {
         db = new Database(file, { readonly: true, fileMustExist: true, timeout: 200 });
         const columns = db.pragma('table_info(threads)') as { name: string }[];
         const resumable=codexResumableCondition(columns);
-        const firstMessage = columns.some(column => column.name === 'first_user_message') ? 'first_user_message' : 'NULL AS first_user_message';
         const nativeName = columns.some(column => column.name === 'name') ? 'name' : 'NULL AS name';
-        const rows = db.prepare(`SELECT id, cwd, title, ${nativeName}, ${firstMessage}, created_at, updated_at FROM threads WHERE ${sql} AND archived = 0 AND ${resumable} ORDER BY updated_at DESC LIMIT ?`).all(...bindings,limit+1) as Array<Record<string, unknown>>;
+        const created = columns.some(column => column.name === 'created_at_ms') ? 'COALESCE(NULLIF(created_at_ms,0),created_at*1000)' : 'created_at';
+        const updated = columns.some(column => column.name === 'updated_at_ms') ? 'COALESCE(NULLIF(updated_at_ms,0),updated_at*1000)' : 'updated_at';
+        const rows = db.prepare(`SELECT id, cwd, title, ${nativeName}, ${created} AS created, ${updated} AS updated
+          FROM threads WHERE ${sql} AND archived = 0 AND ${resumable} ORDER BY updated DESC,created DESC,id LIMIT ?`).all(...bindings,limit+1) as Array<Record<string, unknown>>;
         truncated ||= rows.length>limit;
         for (const row of rows) {
-          const parsed = developmentAgentSessionSummarySchema.safeParse({ id:row.id, agent: 'codex', cwd:row.cwd, title: title(row.name ?? row.title ?? row.first_user_message, 'Codex Session'), created_at: timestamp(row.created_at), updated_at: timestamp(row.updated_at) });
+          const parsed = developmentAgentSessionSummarySchema.safeParse({ id:row.id, agent: 'codex', cwd:row.cwd, title: title(row.name ?? row.title, 'Codex Session'),
+            created_at:created==='created_at'?timestamp(row.created):milliseconds(row.created), updated_at:updated==='updated_at'?timestamp(row.updated):milliseconds(row.updated) });
           if (!parsed.success || seen.has(parsed.data.id)) continue;
           seen.add(parsed.data.id);
           sessions.push(parsed.data);
@@ -334,7 +354,7 @@ export class DevelopmentAgentSessions {
         // A missing, locked, or older native database should not make the workspace unusable.
       } finally { db?.close(); }
     }
-    sessions.sort((left, right) => right.updated_at - left.updated_at);
+    sessions.sort(sessionOrder);
     return {sessions:sessions.slice(0,limit),truncated:truncated||sessions.length>limit};
   }
 
@@ -343,7 +363,7 @@ export class DevelopmentAgentSessions {
     try {
       db = new Database(this.openCodeDb, { readonly: true, fileMustExist: true, timeout: 200 });
       const {sql, bindings} = directoryFilter('directory', cwd);
-      const rows = db.prepare(`SELECT id, title, time_created, time_updated, directory FROM session WHERE ${sql} AND (time_archived IS NULL OR time_archived = 0) ORDER BY time_updated DESC LIMIT ?`).all(...bindings,limit+1) as Array<Record<string, unknown>>;
+      const rows = db.prepare(`SELECT id, title, time_created, time_updated, directory FROM session WHERE ${sql} AND (time_archived IS NULL OR time_archived = 0) ORDER BY time_updated DESC,time_created DESC,id LIMIT ?`).all(...bindings,limit+1) as Array<Record<string, unknown>>;
       const sessions = rows.flatMap(row => {
         const parsed = developmentAgentSessionSummarySchema.safeParse({ id:row.id, agent: 'opencode', cwd:row.directory, title: title(row.title, 'OpenCode Session'), created_at: milliseconds(row.time_created), updated_at: milliseconds(row.time_updated) });
         return parsed.success ? [parsed.data] : [];
@@ -362,4 +382,11 @@ export class DevelopmentAgentSessions {
       return ranked.sort((left, right) => right.modified - left.modified).map(item => item.file);
     } catch { return []; }
   }
+}
+
+function sessionOrder(left: AgentSessionSummary, right: AgentSessionSummary): number {
+  return right.updated_at - left.updated_at
+    || right.created_at - left.created_at
+    || left.agent.localeCompare(right.agent)
+    || left.id.localeCompare(right.id);
 }

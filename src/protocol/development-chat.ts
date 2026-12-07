@@ -19,26 +19,37 @@ export const chatInteractionSchema = z.discriminatedUnion('kind',[
 export const chatOutputBatchSchema=z.strictObject({turn_id:id,chunks:z.array(z.strictObject({sequence:z.number().int().positive(),
   channel:z.enum(['progress','command','stdout','stderr','result']),text:z.string().min(1).max(32768),continuation:z.boolean()})).min(1).max(12)});
 export type ChatOutputBatch=z.infer<typeof chatOutputBatchSchema>;
+export type ChatOutputChunk=ChatOutputBatch['chunks'][number];
 const response = z.discriminatedUnion('kind',[
   z.strictObject({kind:z.literal('approval'),decision}),
   z.strictObject({kind:z.literal('input'),answers:z.record(interactionId,z.array(z.string().min(1).max(4000)).min(1).max(32))
     .refine(answers=>Object.keys(answers).length<=16)}),
 ]);
+const turnRef={turn_id:id,chat_id:id,path,agent:chatAgentSchema};
+const turnInput={...turnRef,text:z.string().min(1).max(16_000).refine(value=>Boolean(value.trim())),input_kind:z.literal('native_command').optional()};
+const responseFields={turn_id:id,request_id:id,interaction_id:interactionId,response};
 export const developmentChatCommand = z.discriminatedUnion('action',[
   z.strictObject({action:z.literal('chat_worker_info')}),
   z.strictObject({action:z.literal('chat_project_check'),path}),
   z.strictObject({action:z.literal('chat_saved_catalog')}),
-  z.strictObject({action:z.literal('chat_saved_history'),path,agent:chatAgentSchema,native_session_id:nativeId}),
+  z.strictObject({action:z.literal('chat_saved_history'),path,agent:chatAgentSchema,native_session_id:nativeId,chat_id:id.optional()}),
   z.strictObject({action:z.literal('chat_commands'),chat_id:id,path,agent:chatAgentSchema,native_session_id:nativeId.optional()}),
-  z.strictObject({action:z.literal('chat_turn_start'),turn_id:id,chat_id:id,path,agent:chatAgentSchema,
-    text:z.string().min(1).max(16_000).refine(value=>Boolean(value.trim())),native_session_id:nativeId.optional(),input_kind:z.literal('native_command').optional()}),
+  z.strictObject({action:z.literal('chat_turn_start'),...turnInput,native_session_id:nativeId.optional()}),
+  z.strictObject({action:z.literal('chat_turn_prepare'),...turnInput}),
+  z.strictObject({action:z.literal('chat_turn_dispatch'),...turnRef,native_session_id:nativeId.optional()}),
+  z.strictObject({action:z.literal('chat_turn_content'),chat_id:id,turn_ids:z.array(id).min(1).max(4)}),
+  z.strictObject({action:z.literal('chat_turn_output'),turn_id:id,after:z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER)}),
+  z.strictObject({action:z.literal('chat_content_delete'),chat_id:id}),
   z.strictObject({action:z.literal('chat_turn_read'),turn_id:id}),
   z.strictObject({action:z.literal('chat_turn_cancel'),turn_id:id}),
   z.strictObject({action:z.literal('chat_turn_file'),turn_id:id,path:chatFilePath}),
-  z.strictObject({action:z.literal('chat_turn_respond'),turn_id:id,request_id:id,interaction_id:interactionId,response}),
+  z.strictObject({action:z.literal('chat_turn_respond'),...responseFields}),
+  z.strictObject({action:z.literal('chat_response_prepare'),...responseFields}),
+  z.strictObject({action:z.literal('chat_response_dispatch'),turn_id:id,request_id:id}),
 ]);
 export type ChatCommand = z.infer<typeof developmentChatCommand>;
 export type ChatStart = Extract<ChatCommand,{action:'chat_turn_start'}>;
+export type ChatInput = Omit<Extract<ChatCommand,{action:'chat_turn_prepare'}>,'action'>;
 export type ChatCommandList = Extract<ChatCommand,{action:'chat_commands'}>;
 export type ChatRespond = Extract<ChatCommand,{action:'chat_turn_respond'}>;
 export type ChatAgent = z.infer<typeof chatAgentSchema>;
@@ -51,6 +62,7 @@ export interface ChatTurn {
   reply:string;
   progress:string;
   native_session_id?:string;
+  native_turn_id?:string;
   title?:string;
   error?:string;
   interaction?:ChatInteraction;
@@ -62,4 +74,5 @@ export interface ChatWorkerInfo {
   workspace:{agents:ChatAgent[];platform:{os:string;arch:string;computer_version:string}};
 }
 export type ChatResult = {path:string;agents:ChatAgent[]} | {commands:Array<{name:string;description:string}>} | {turn:ChatTurn|null} | {file:ChatFile&{content_base64:string}} |
-  ChatSavedCatalog | ChatSavedHistory | ChatWorkerInfo;
+  {prepared:true} | {deleted:true} | {items:Array<{id:string;text:string;turn:ChatTurn|null;output_sequence:number}>} |
+  {chunks:ChatOutputChunk[];next_after:number;more:boolean} | ChatSavedCatalog | ChatSavedHistory | ChatWorkerInfo;
