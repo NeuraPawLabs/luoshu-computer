@@ -2,7 +2,7 @@ import {createHash} from 'node:crypto';
 import {z} from 'zod';
 import {deduplicateModelDescriptors, modelDescriptorSchema, type ModelDescriptor, type ModelProtocol} from '../protocol/model-catalog.js';
 
-export type ModelSource={source_id:string;base_url:string;protocols:ModelProtocol[];api_key:string};
+export type ModelSource={source_id:string;source_revision?:number;base_url:string;protocols:ModelProtocol[];api_key?:string};
 type LocalModel={model_id:string};
 export type LocalModelRoute={base_url:string;api_key?:string;upstream_model_id:string};
 type Selection=Pick<ModelDescriptor,'model_id'|'deployment_fingerprint'>&{client_protocol:ModelProtocol};
@@ -40,7 +40,7 @@ export async function discoverModelProviders(sources:readonly ModelSource[],sign
  for(const {source,entries} of discoveries)for(const {model,ready} of entries){
   const {model_id}=model, canonical_id=model_id, revision='local';
   const deployment_fingerprint=`sha256:${createHash('sha256').update(JSON.stringify([source.base_url,model_id,canonical_id,revision])).digest('hex')}`;
-  const report=modelDescriptorSchema.parse({model_id,canonical_id,revision,deployment_fingerprint,
+  const report=modelDescriptorSchema.parse({source_id:source.source_id,source_revision:source.source_revision??1,model_id,canonical_id,revision,deployment_fingerprint,
    aliases:[],protocols:[...new Set(source.protocols)],
    capabilities:{tool_use:false,streaming:true,vision:false,structured_output:false,reasoning:false},
    limits:{context_tokens:8192,max_output_tokens:2048},status:ready?'ready':'offline'});

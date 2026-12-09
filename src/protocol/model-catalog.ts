@@ -25,6 +25,8 @@ const modelLimitsSchema = z.object({
 }).strict();
 
 export const modelDescriptorSchema = z.object({
+  source_id: idSchema,
+  source_revision: positive,
   model_id: modelIdentifier,
   canonical_id: modelIdentifier,
   revision: modelIdentifier,
@@ -95,7 +97,7 @@ export const modelSourceCredentialsSchema = z.strictObject({
   type: z.literal('model_source_credentials'),
   source_id: idSchema,
   revision: sourceRevision,
-  api_key: z.string().min(1).max(16_384),
+  api_key: z.string().min(1).max(16_384).nullable(),
 });
 export type ModelSourceCredentials = z.infer<typeof modelSourceCredentialsSchema>;
 

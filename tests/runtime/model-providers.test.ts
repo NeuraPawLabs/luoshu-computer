@@ -46,8 +46,8 @@ test('Engine source credentials stay in memory and source updates replace the ca
  const address=http.address();if(!address||typeof address==='string')throw Error('missing address');
  const origin=`http://127.0.0.1:${address.port}`;
  const config=await saveWorkerConfig(state,{url:origin,model_direct_host:null});
- await writeWorkerConfig(state,{...config,local_model_sources:[{base_url:origin,api_key:'local-key'}]} as typeof config);
- expect(await loadWorkerConfig(state)).not.toHaveProperty('local_model_sources');
+ await writeWorkerConfig(state,{...config,legacy_model_sources:[{base_url:origin,api_key:'local-key'}]} as typeof config);
+ expect(await loadWorkerConfig(state)).not.toHaveProperty('legacy_model_sources');
  expect(await readFile(join(state,'config.json'),'utf8')).not.toContain('local-key');
  const report=await buildEnvironmentReport({probe:async()=>undefined});
  const frames:WorkerMessage[]=[];

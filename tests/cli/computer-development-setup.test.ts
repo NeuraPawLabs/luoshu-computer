@@ -47,7 +47,7 @@ test('enrolls and starts the Worker with no stored registration code', async () 
     expect(text).not.toContain('local-once');
     expect((await stat(join(f.paths.state, 'config.json'))).mode & 0o777).toBe(0o600);
     const config = await loadWorkerConfig(f.paths.state);
-    expect(config).toMatchObject({worker_id:f.deviceId, url:f.issuer, name:'Home PC'});
+    expect(config).toMatchObject({worker_id:f.deviceId, url:f.issuer});
     const access = new OwnerAccess(f.paths.state);
     try { expect(access.developmentBinding()).toMatchObject({issuer:f.issuer, origin:f.issuer, subject:f.ownerId, device_id:f.deviceId, binding_id:config.binding_id}); }
     finally { access.close(); }

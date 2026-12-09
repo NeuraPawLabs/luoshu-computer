@@ -32,7 +32,7 @@ interface Link {
   catalogRevision?: number;
   models?: ModelInventory;
   modelSessions?: WorkerModelSessions;
-  sources: Map<string, {config: ModelSourceConfig; api_key?: string}>;
+  sources: Map<string, {config: ModelSourceConfig; api_key?: string; ready?: boolean}>;
   catalogRequested?: boolean;
   sourceRevision?: number;
   catalogPending?: boolean;
@@ -194,8 +194,8 @@ export class WorkerClient {
       let inventory:ModelInventory|undefined;
       try {
         const sources=[...link.sources.values()]
-          .filter(source=>source.api_key && source.config.base_url && source.config.protocols.length)
-          .map(source=>({source_id:source.config.source_id,base_url:source.config.base_url!.replace(/\/+$/u,''),protocols:source.config.protocols,api_key:source.api_key!}));
+          .filter(source=>source.ready && source.config.base_url && source.config.protocols.length)
+          .map(source=>({source_id:source.config.source_id,source_revision:source.config.revision,base_url:source.config.base_url!.replace(/\/+$/u,''),protocols:source.config.protocols,...(source.api_key?{api_key:source.api_key}: {})}));
         inventory=await discoverModelProviders(sources,link.abort.signal);
       } catch {if(link.abort.signal.aborted)return;}
       if(sourceRevision!==link.sourceRevision)return;
@@ -216,11 +216,11 @@ export class WorkerClient {
     link.sourceRevision=(link.sourceRevision??0)+1;
     link.models=undefined;
     if(config.base_url===null || config.protocols.length===0 || config.source_token===null){
-      link.sources.set(config.source_id,{config});
+      link.sources.set(config.source_id,{config,ready:false});
       this.refreshModels(link);
       return;
     }
-    link.sources.set(config.source_id,{config});
+    link.sources.set(config.source_id,{config,ready:false});
     if(config.expires_at<=Date.now()){this.refreshModels(link);return;}
     this.refreshModels(link);
     this.send(link,{type:'model_source_credentials_request',source_id:config.source_id,revision:config.revision,source_token:config.source_token});
@@ -229,7 +229,8 @@ export class WorkerClient {
   private sourceCredentials(link:Link, credentials:ModelSourceCredentials):void {
     const source=link.sources.get(credentials.source_id);
     if(!source || source.config.revision!==credentials.revision || source.config.source_token===null || source.config.expires_at<=Date.now())return;
-    source.api_key=credentials.api_key;
+    source.api_key=credentials.api_key??undefined;
+    source.ready=true;
     link.sourceRevision=(link.sourceRevision??0)+1;
     this.refreshModels(link);
   }
