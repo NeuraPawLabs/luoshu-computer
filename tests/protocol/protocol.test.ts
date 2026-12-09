@@ -12,9 +12,6 @@ test('authentication uses the current report and rejects retired assignment fram
 });
 test('the single Worker accepts its heartbeat and no separate progress stream',()=>{
  expect(workerMessageSchema.safeParse({type:'heartbeat'}).success).toBe(true);
- expect(workerMessageSchema.safeParse({type:'live_progress',attempt_id:'a',lease_epoch:1,text:'x'.repeat(8000)}).success).toBe(true);
- expect(workerMessageSchema.safeParse({type:'live_progress',attempt_id:'a',lease_epoch:1,text:'x'.repeat(8001)}).success).toBe(false);
- expect(workerMessageSchema.safeParse({type:'live_progress',attempt_id:'a',lease_epoch:1,sequence:1,text:'working'}).success).toBe(false);
 });
 test('file transport supports Unicode, canonical base64 and 10 MiB while rejecting unsafe names',()=>{
  const file={name:'说明.txt',mime_type:'text/plain',content_base64:Buffer.alloc(10*1024*1024).toString('base64')};

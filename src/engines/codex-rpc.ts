@@ -26,6 +26,7 @@ export interface CodexRpcServerRequest {id:RpcId;method:string;params:unknown}
 export interface CodexRpcOptions {spawn?:()=>CodexRpcProcess;executable?:string;cwd?:string;env?:NodeJS.ProcessEnv;nativeLease?:()=>Promise<NativeUnitLease>;requestTimeoutMs?:number;onClosed?:()=>void;onServerRequest?:(request:CodexRpcServerRequest)=>Promise<unknown>;onNotification?:(method:string,params:unknown)=>void}
 const unknownError=()=>Object.assign(new Error('Codex request was accepted or may have executed, but its response was lost; reconciliation is required'),{code:'CODEX_RPC_UNKNOWN'});
 interface ThreadOptions {cwd:string;permissionScope:NativePermissions;model?:string;modelProvider?:string;config?:Record<string,unknown>;approvalPolicy?:NativeApprovalPolicy;approvalsReviewer?:'user';developerInstructions?:string}
+type NativeModelOptions=Pick<ThreadOptions,'model'|'modelProvider'|'config'>;
 export type NativeAccountRead={requiresOpenaiAuth:boolean;accountPresent:boolean};
 // Verified Codex 0.160.x GetAccountResponse. Only this small projection is returned;
 // account fields never enter Worker reports or the execution journal.
@@ -166,10 +167,10 @@ export class CodexAppServerClient {
  /** Start a user-facing development session with the same effective Codex configuration as the native CLI.
   * In particular, do not attach a transient named permission profile: the CLI must be able to resume the
   * resulting rollout after the App Server process exits. */
- startNativeThread(params:{cwd:string;serviceName?:string;dynamicTools?:Array<{type:'function';name:string;description:string;inputSchema:unknown}>}){
+ startNativeThread(params:NativeModelOptions&{cwd:string;serviceName?:string;dynamicTools?:Array<{type:'function';name:string;description:string;inputSchema:unknown}>}){
   return this.request<unknown>('thread/start',params).then(value=>this.nativeThreadIdentity(value,params.cwd));
  }
- resumeNativeThread(params:{cwd:string;threadId:string}){
+ resumeNativeThread(params:NativeModelOptions&{cwd:string;threadId:string}){
   return this.request<unknown>('thread/resume',params).then(value=>this.nativeThreadIdentity(value,params.cwd));
  }
  private nativeThreadIdentity(value:unknown,cwd:string){

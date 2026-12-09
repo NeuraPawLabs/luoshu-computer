@@ -16,7 +16,7 @@ export const deviceObservationSchema = z.object({
   report_revision: z.number().int().positive(),
   platform: z.object({ os: nonEmpty.max(50), arch: nonEmpty.max(50), computer_version: nonEmpty.max(120) }).strict(),
   software: z.array(softwareReportSchema).max(100),
-  agents: z.array(deviceAgentReportSchema).max(2),
+  agents: z.array(deviceAgentReportSchema).max(4),
 }).strict().superRefine((value, ctx) => {
   if (new Set(value.agents.map(a => a.id)).size !== value.agents.length) ctx.addIssue({ code: 'custom', path: ['agents'], message: 'Duplicate agents' });
   if (new Set(value.software.map(s => s.id)).size !== value.software.length) ctx.addIssue({ code: 'custom', path: ['software'], message: 'Duplicate software' });

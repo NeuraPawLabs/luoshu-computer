@@ -1,6 +1,6 @@
 import { z } from 'zod';
 const idSchema = z.string().regex(/^[a-zA-Z0-9_-]{1,100}$/);
-const agentIdSchema = z.enum(['codex', 'opencode']);
+const agentIdSchema = z.enum(['codex', 'opencode', 'pi', 'claude_code']);
 
 const pathValue = z.string().min(1).max(4096);
 const dimensions = z.number().int().min(1).max(1000);
@@ -78,7 +78,7 @@ export const developmentResultSchema = z.discriminatedUnion('action', [
     current_branch: z.string().min(1).max(200).nullable().optional(),
   }).strict(),
   z.object({ action: z.literal('list'), path: pathValue, entries: z.array(z.object({ path: pathValue, name: z.string().min(1).max(255), kind: z.enum(['directory', 'file']) }).strict()).max(500), truncated: z.boolean() }).strict(),
-  z.object({ action: z.literal('agents'), path: pathValue, agents: z.array(agentIdSchema).max(2) }).strict(),
+  z.object({ action: z.literal('agents'), path: pathValue, agents: z.array(agentIdSchema).max(4) }).strict(),
   z.object({ action: z.literal('sessions'), path: pathValue, sessions: z.array(developmentAgentSessionSummarySchema).max(100), truncated: z.boolean() }).strict(),
   z.object({ action: z.literal('session_catalog'), sessions: z.array(developmentAgentSessionSummarySchema).max(100), truncated: z.boolean() }).strict(),
   z.object({ action: z.literal('history'), engine_session_id:sessionId.optional(), from:historyCount,

@@ -39,7 +39,7 @@ async function fixture() {
   const access = new OwnerAccess(root);
   alive.push(async () => access.close());
   const native = await startOwnerDevelopmentServer({stateDir: root,
-    agentPaths: {codex, opencode: join(root, 'missing-opencode')}});
+    agentPaths: {codex, opencode: join(root, 'missing-opencode'),pi: join(root, 'missing-pi'),claude_code: join(root, 'missing-claude-code')}});
   alive.push(native.close);
   const owner = {issuer, subject: 'device-owner'};
   const deviceId = randomUUID();

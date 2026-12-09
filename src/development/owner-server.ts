@@ -84,7 +84,7 @@ export async function startOwnerDevelopmentServer(options:OwnerServerOptions):Pr
    if(options.relayToken){
     const raw=request.headers['x-luoshu-allowed-agents'];
     if(typeof raw!=='string')throw unauthorized();
-    try{allowedAgents=new Set(agentIdSchema.array().max(2).parse(JSON.parse(raw)));}catch{throw unauthorized();}
+    try{allowedAgents=new Set(agentIdSchema.array().max(4).parse(JSON.parse(raw)));}catch{throw unauthorized();}
    }
    try{access.authenticate(match[1]);}catch{throw unauthorized();}
    const service=await getService(authorization.generation);

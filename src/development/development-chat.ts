@@ -16,7 +16,10 @@ import {DevelopmentWriterConflict,overlapsDirectory} from './workspace-writer.js
 import {resolveDevelopmentAgent} from './sessions.js';
 import {runCodexChat} from './chat-codex.js';
 import {listOpenCodeCommands,runOpenCodeChat} from './chat-opencode.js';
+import {runPiChat} from './chat-pi.js';
+import {runClaudeCodeChat} from './chat-claude-code.js';
 import {chatText,UnknownChatOutcome,type ChatAgentContext,type ChatNativeAgent} from './chat-native.js';
+import type {ModelProxy} from '../runtime/model-sessions.js';
 
 interface ChatOptions {
   stateDir:string;
@@ -27,6 +30,7 @@ interface ChatOptions {
   assertAuthorized?:()=>void;
   native?:(context:ChatAgentContext)=>ChatNativeAgent;
   maxTurns?:number;
+  modelProxy?:(sessionId:string,taskId:string,signal:AbortSignal,agent:ChatAgent)=>Promise<ModelProxy>;
 }
 interface Active {
   turn:ChatTurn;
@@ -42,7 +46,7 @@ interface Active {
 }
 
 const errorText=(error:unknown)=>chatText(error instanceof Error?error.message:String(error),2048);
-const nativeAgent=(context:ChatAgentContext)=>context.agent==='codex'?runCodexChat(context):runOpenCodeChat(context);
+const nativeAgent=(context:ChatAgentContext)=>context.agent==='codex'?runCodexChat(context):context.agent==='opencode'?runOpenCodeChat(context):context.agent==='pi'?runPiChat(context):runClaudeCodeChat(context);
 
 export class DevelopmentChat {
   private readonly journal:ChatJournal;
@@ -114,7 +118,7 @@ export class DevelopmentChat {
       case 'chat_turn_dispatch': {
         const input=this.journal.prepared(command.turn_id);
         if(input.chat_id!==command.chat_id||input.path!==command.path||input.agent!==command.agent)throw new ChatRequestError('The saved message belongs to another chat.');
-        return {turn:await this.start({...input,action:'chat_turn_start',native_session_id:command.native_session_id},assertRequest)};
+        return {turn:await this.start({...input,action:'chat_turn_start',native_session_id:command.native_session_id,model_session_id:command.model_session_id},assertRequest)};
       }
       case 'chat_turn_content': return {items:this.journal.content(command.chat_id,command.turn_ids)};
       case 'chat_turn_output': return this.journal.output(command.turn_id,command.after);
@@ -178,7 +182,7 @@ export class DevelopmentChat {
   private async commands(command:ChatCommandList,assertRequest:()=>void):Promise<{commands:Array<{name:string;description:string}>}> {
     const cwd=await this.canonicalProject(command.path);
     assertRequest();
-    if(command.agent==='codex')return {commands:[]};
+    if(command.agent==='codex'||command.agent==='pi'||command.agent==='claude_code')return {commands:[]};
     const environment=await this.environment(cwd);
     assertRequest();
     const executable=await resolveDevelopmentAgent(command.agent,await this.agentPaths(),cwd,environment);
@@ -274,6 +278,7 @@ export class DevelopmentChat {
     const candidates=chatFileCandidates(command.path);
     let outputSequence=0;
     let terminal:Partial<Omit<ChatTurn,'id'>>|undefined;
+    let model:ModelProxy|undefined;
     const save=(patch:Partial<Omit<ChatTurn,'id'>>,files?:CapturedChatFile[]) => {
       if (!activeTurn(active.turn.status)) return;
       const {interaction:_old,...previous}=active.turn;
@@ -301,6 +306,11 @@ export class DevelopmentChat {
       const executable=await resolveDevelopmentAgent(command.agent,await this.agentPaths(),command.path,environment);
       if (await this.directory(command.path)!==command.path) throw Error('The chat project changed during preparation.');
       assertCurrent();
+      if(command.model_session_id){
+        if(!this.options.modelProxy)throw Error('Temporary model transport is unavailable');
+        model=await this.options.modelProxy(command.model_session_id,command.turn_id,active.controller.signal,command.agent);
+        assertCurrent();
+      }
       const context:ChatAgentContext={id:command.turn_id,chatId:command.chat_id,cwd:command.path,agent:command.agent,
         prompt:command.text,executable,environment,stateDir:join(this.options.stateDir,'native-development',`chat-${this.options.binding}`),
         nativeSessionId:active.turn.native_session_id,inputKind:command.input_kind,signal:active.controller.signal,assertCurrent,
@@ -329,7 +339,7 @@ export class DevelopmentChat {
           if (!parsed.success||active.interactions.size>=16) throw Error('The native agent requested unsupported user input.');
           active.interactions.set(value.id,parsed.data);save({});
         },
-        resolved,artifact:candidates.add};
+        resolved,artifact:candidates.add,model};
       active.native=(this.options.native??nativeAgent)(context);
       await active.native.run();
       if (active.stop) await active.stop;
@@ -352,7 +362,7 @@ export class DevelopmentChat {
       }
       if (active.controller.signal.aborted) save({status:'cancelled'});
       else save({status:error instanceof UnknownChatOutcome?'unknown':'failed',error:errorText(error)});
-    }
+    } finally { model?.close(); }
   }
   private require(id:string):ChatTurn {
     const value=this.journal.read(id);

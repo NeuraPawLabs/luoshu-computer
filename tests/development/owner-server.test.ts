@@ -2,7 +2,7 @@ import {expect,test} from 'vitest';
 import {randomUUID} from 'node:crypto';
 import {mkdir,mkdtemp,writeFile,rm,symlink} from 'node:fs/promises';
 import Database from 'better-sqlite3';
-import {join} from 'node:path';
+import {join,dirname} from 'node:path';
 import {tmpdir} from 'node:os';
 import {OwnerAccess} from '../../src/development/owner-access.js';
 import {startOwnerDevelopmentServer} from '../../src/development/owner-server.js';
@@ -18,7 +18,7 @@ async function fixture(options?:(root:string)=>Promise<Partial<OwnerServerOption
  db.exec('CREATE TABLE threads (id TEXT, cwd TEXT, rollout_path TEXT, archived INTEGER)');
  db.prepare('INSERT INTO threads VALUES (?, ?, NULL, 0)').run('native-owner',root);db.close();
  const server=await startOwnerDevelopmentServer({stateDir:root,agentPaths:{codex:agent},shell:'/bin/bash',
-  environment:{HOME:root,CODEX_HOME:codexHome,PATH:'/usr/bin:/bin'},...await options?.(root)});
+  environment:{HOME:root,CODEX_HOME:codexHome,PATH:`${dirname(process.execPath)}:/usr/bin:/bin`},...await options?.(root)});
  const request=(path:string,body:unknown,credential?:string,requestOrigin=origin)=>fetch(server.url+path,{method:'POST',headers:{'Content-Type':'application/json',Origin:requestOrigin,...(credential?{Authorization:`Bearer ${credential}`}:{})},body:JSON.stringify(body)});
  const device=randomUUID();
  const authorize=(subject=owner.subject)=>{

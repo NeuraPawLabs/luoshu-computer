@@ -227,10 +227,17 @@ export function runOpenCodeChat(context:ChatAgentContext):ChatNativeAgent {
         const password=randomBytes(32).toString('hex');
         base=`http://127.0.0.1:${port}`;
         authorization=`Basic ${Buffer.from(`luoshu:${password}`).toString('base64')}`;
+        const model=context.model;
+        const modelRef=model?{providerID:'luoshu-worker',modelID:'remote'}:undefined;
+        const modelEnvironment=model?{OPENCODE_CONFIG_CONTENT:JSON.stringify({
+          provider:{'luoshu-worker':{npm:'@ai-sdk/openai-compatible',name:'Luoshu Worker',
+            options:{baseURL:`${model.origin}/v1`,apiKey:model.token},models:{remote:{name:model.modelId}}}},
+          model:'luoshu-worker/remote',small_model:'luoshu-worker/remote',
+        })}:{};
         try {
           context.assertCurrent();
           child=spawnSystemdSupervisor({executable,args:['serve','--hostname','127.0.0.1','--port',String(port)],cwd:context.cwd,lease,agent:'opencode',env:{
-            ...context.environment,OPENCODE_SERVER_USERNAME:'luoshu',OPENCODE_SERVER_PASSWORD:password,
+            ...context.environment,...modelEnvironment,OPENCODE_SERVER_USERNAME:'luoshu',OPENCODE_SERVER_PASSWORD:password,
           }});
         } catch (error) {lease.released();throw error;}
         const native=child;
@@ -279,7 +286,7 @@ export function runOpenCodeChat(context:ChatAgentContext):ChatNativeAgent {
         }else{
           submitted=true;
           response=await request(`/session/${encodeURIComponent(session)}/message`,{method:'POST',body:{messageID:nativeMessage,
-            parts:[{type:'text',text:context.prompt}]}});
+            ...(modelRef?{model:modelRef}:{}),parts:[{type:'text',text:context.prompt}]}});
         }
         const message=messageSchema.parse(await response.json());
         if (message.info.parentID!==nativeMessage||message.info.sessionID!==session) throw Error('OpenCode returned another turn result.');

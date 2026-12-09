@@ -3,6 +3,7 @@ import {delimiter,dirname,isAbsolute,relative} from 'node:path';
 import type {NativeUnitLease} from '../engines/native-unit-registry.js';
 import type {ChatAgent,ChatInteraction,ChatOutputBatch,ChatResponse,ChatTurn} from '../protocol/development-chat.js';
 import {redact} from '../shared/security.js';
+import type {ModelProxy} from '../runtime/model-sessions.js';
 
 export class UnknownChatOutcome extends Error {}
 
@@ -25,6 +26,7 @@ export interface ChatAgentContext {
   interaction:(value:ChatInteraction)=>void;
   resolved:(id:string)=>void;
   artifact:(path:string)=>void;
+  model?:ModelProxy;
 }
 
 export interface ChatNativeAgent {

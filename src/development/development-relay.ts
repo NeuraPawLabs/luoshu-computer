@@ -19,7 +19,7 @@ const token = (length: number) => z.string().length(length).regex(/^[A-Za-z0-9_-
 const serverMessage = z.discriminatedUnion('type', [
   z.object({type:z.literal('ready')}).strict(),
   z.strictObject({type:z.literal('chat_request'),id:z.uuid(),command:z.unknown()}),
-  z.object({type:z.literal('request'),id:z.uuid(),allowed_agents:agentIdSchema.array().max(2),envelope:z.object({
+  z.object({type:z.literal('request'),id:z.uuid(),allowed_agents:agentIdSchema.array().max(4),envelope:z.object({
     public_key:token(87),iv:token(16),data:z.string().min(22).max(MAX_REQUEST_FIELD).regex(/^[A-Za-z0-9_-]+$/),
   }).strict()}).strict(),
 ]);

@@ -18,8 +18,8 @@ describe('worker environment and identity', () => {
   test('does not claim Git or unavailable Agents and keeps unknown capability data out of reports', async () => {
     const report=await buildEnvironmentReport({probe:async tool=>({node:'v22.1.0',opencode:'opencode 1.2.3'} as Record<string,string>)[tool]});
     expect(report.software).toEqual(expect.arrayContaining([{id:'node',version:'22.1.0',detected:true},{id:'opencode',version:'1.2.3',detected:true}]));
-    expect(report.agents).toEqual([{id:'codex',version:null,detected:false},{id:'opencode',version:'1.2.3',detected:true}]);
-    expect(report.protocol_version).toBe(13);
+    expect(report.agents).toEqual([{id:'codex',version:null,detected:false},{id:'opencode',version:'1.2.3',detected:true},{id:'pi',version:null,detected:false},{id:'claude_code',version:null,detected:false}]);
+    expect(report.protocol_version).toBe(15);
   });
 
   test('persists private identity and policy config with owner-only mode', async () => {

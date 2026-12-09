@@ -112,7 +112,7 @@ export class DevelopmentAgentSessions {
   }
 
   async list(agent: AgentId, cwd: string): Promise<Extract<DevelopmentResult, { action: 'sessions' }>> {
-    const result = await (agent === 'codex' ? this.listCodex(cwd) : this.listOpenCode(cwd));
+    const result = agent==='codex' ? await this.listCodex(cwd) : agent==='opencode' ? await this.listOpenCode(cwd) : {sessions:[],truncated:false};
     return {action: 'sessions', path: cwd, ...result};
   }
 
@@ -131,11 +131,13 @@ export class DevelopmentAgentSessions {
   }
 
   async history(agent: AgentId, cwd: string, id: string, cursor?:DevelopmentHistoryCursor):Promise<DevelopmentHistory> {
+    if(agent==='pi'||agent==='claude_code')return new AgentHistory().result(id,cursor);
     const history = agent === 'codex' ? await this.codexHistory(cwd, id) : this.openCodeHistory(cwd, id);
     return history.result(id,cursor);
   }
 
   async hasSavedSession(agent:AgentId,cwd:string,id:string):Promise<boolean> {
+    if(agent==='pi'||agent==='claude_code')return false;
     if (agent==='codex') return Boolean(await this.savedCodexSession(cwd,id));
     let db:Database.Database|undefined;
     try {
@@ -146,6 +148,7 @@ export class DevelopmentAgentSessions {
   }
 
   async savedHistory(agent:AgentId,cwd:string,id:string,copies?:HistoryCopies):Promise<DevelopmentHistory> {
+    if(agent==='pi'||agent==='claude_code')return new AgentHistory().result(id);
     if (agent==='opencode') return this.openCodeHistory(cwd,id,copies).result(id);
     const session=await this.savedCodexSession(cwd,id);
     if (!session) throw unavailableSession();
