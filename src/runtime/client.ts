@@ -1,9 +1,12 @@
 import {createPrivateKey, sign} from 'node:crypto';
 import WebSocket, {type RawData} from 'ws';
+import {networkInterfaces} from 'node:os';
 import {MAX_WIRE_BYTES, PROTOCOL_VERSION,  serverMessageSchema,
-  type DeviceObservation, type WorkerMessage} from '../protocol/index.js';
+  type DeviceObservation, type ModelSourceConfig, type ModelSourceCredentials, type WorkerMessage} from '../protocol/index.js';
 import {MAX_DEVELOPMENT_FRAME_BYTES, type createDevelopmentRelay} from '../development/development-relay.js';
 import {loadWorkerConfig, type WorkerConfig} from './environment.js';
+import {discoverModelProviders,type ModelInventory} from './model-providers.js';
+import {WorkerModelSessions} from './model-sessions.js';
 
 type DevelopmentRelay = ReturnType<typeof createDevelopmentRelay>;
 interface WorkerClientOptions {
@@ -24,6 +27,15 @@ interface Link {
   report: DeviceObservation;
   development?: ReturnType<DevelopmentRelay['attach']>;
   heartbeat?: ReturnType<typeof setInterval>;
+  catalogTimer?: ReturnType<typeof setInterval>;
+  catalogRefresh?: Promise<void>;
+  catalogRevision?: number;
+  models?: ModelInventory;
+  modelSessions?: WorkerModelSessions;
+  sources: Map<string, {config: ModelSourceConfig; api_key?: string}>;
+  catalogRequested?: boolean;
+  sourceRevision?: number;
+  catalogPending?: boolean;
 }
 
 export class WorkerClient {
@@ -39,6 +51,12 @@ export class WorkerClient {
   }
 
   start(): void { void this.connect(); }
+
+  modelProxy(id:string,task:string,signal:AbortSignal,agent:import('../protocol/index.js').AgentId) {
+    const sessions=this.link?.modelSessions;
+    if(!sessions)throw Error('Temporary model transport is unavailable');
+    return sessions.proxy(id,task,signal,agent==='codex'?'openai_responses':agent==='claude_code'?'anthropic_messages':agent==='pi'?undefined:'openai_chat_completions');
+  }
 
   close(): void {
     this.stop.abort();
@@ -65,7 +83,7 @@ export class WorkerClient {
     const socket = new WebSocket(`${this.options.config.url.replace(/^http/, 'ws')}/ws/worker`, {
       maxPayload: MAX_WIRE_BYTES, handshakeTimeout: 10_000, perMessageDeflate: false,
     });
-    const link: Link = {socket, report, abort: new AbortController(), welcomed: false, ready: false};
+    const link: Link = {socket, report, abort: new AbortController(), welcomed: false, ready: false, sources: new Map()};
     this.link = link;
     const handshake = setTimeout(() => socket.terminate(), 15_000).unref();
     socket.on('error', () => socket.terminate());
@@ -83,7 +101,11 @@ export class WorkerClient {
     socket.once('close', code => {
       clearTimeout(handshake);
       clearInterval(link.heartbeat);
+      clearInterval(link.catalogTimer);
       link.abort.abort('connection-lost');
+      link.modelSessions?.close();
+      link.sources.clear();
+      link.models=undefined;
       link.development?.detach();
       if (this.link !== link) return;
       this.link = undefined;
@@ -125,6 +147,10 @@ export class WorkerClient {
     }
     if (message.type === 'welcome' && !link.welcomed && link.generation === message.connection_generation && message.device_id === deviceId) {
       link.welcomed = this.hasWelcomed = true;
+      const configuredHost=this.options.config.model_direct_host;
+      const directHost=configuredHost===undefined?Object.values(networkInterfaces()).flat().find(address=>address?.family==='IPv4'&&!address.internal)?.address:configuredHost??undefined;
+      link.modelSessions=new WorkerModelSessions({origin:this.options.config.url,directHost,
+        route:selection=>link.models?.route(selection),send:frame=>{this.send(link,frame);}});
       link.development = this.options.development.attach(payload => this.send(link, {type: 'development', payload}), () => link.socket.terminate());
       const heartbeat = () => this.send(link, {type: 'heartbeat'});
       heartbeat();
@@ -132,6 +158,21 @@ export class WorkerClient {
       return;
     }
     if (!link.welcomed) throw Error('Worker must authenticate first');
+    if(message.type==='model_catalog_request'){
+      link.catalogRequested = true;
+      this.refreshModels(link);
+      link.catalogTimer??=setInterval(()=>this.refreshModels(link),60_000).unref();
+      return;
+    }
+    if(message.type==='model_source_config'){
+      this.sourceConfig(link, message);
+      return;
+    }
+    if(message.type==='model_source_credentials'){
+      this.sourceCredentials(link, message);
+      return;
+    }
+    if('session_id' in message){link.modelSessions!.receive(message);return;}
     if (message.type === 'development') {
       if (Buffer.byteLength(data) > MAX_DEVELOPMENT_FRAME_BYTES) throw Error('Development frame exceeds wire limit');
       link.development!.receive(message.payload);
@@ -143,5 +184,53 @@ export class WorkerClient {
       return;
     }
     throw Error('Unexpected Worker frame');
+  }
+
+  private refreshModels(link:Link){
+    if(!link.catalogRequested || !this.isCurrent(link))return;
+    if(link.catalogRefresh){link.catalogPending=true;return;}
+    const sourceRevision=link.sourceRevision;
+    link.catalogRefresh=(async()=>{
+      let inventory:ModelInventory|undefined;
+      try {
+        const sources=[...link.sources.values()]
+          .filter(source=>source.api_key && source.config.base_url && source.config.protocols.length)
+          .map(source=>({source_id:source.config.source_id,base_url:source.config.base_url!.replace(/\/+$/u,''),protocols:source.config.protocols,api_key:source.api_key!}));
+        inventory=await discoverModelProviders(sources,link.abort.signal);
+      } catch {if(link.abort.signal.aborted)return;}
+      if(sourceRevision!==link.sourceRevision)return;
+      link.models=inventory;
+      link.catalogRevision=(link.catalogRevision??0)+1;
+      this.send(link,{type:'model_catalog',device_id:this.options.config.worker_id,connection_generation:link.generation!,revision:link.catalogRevision,models:inventory?.models??[]});
+    })().catch(()=>link.socket.terminate()).finally(()=>{
+      link.catalogRefresh=undefined;
+      if(link.catalogPending){link.catalogPending=false;this.refreshModels(link);}
+    });
+  }
+
+  private sourceConfig(link:Link, config:ModelSourceConfig):void {
+    const prior=link.sources.get(config.source_id);
+    if(prior && prior.config.revision>config.revision)return;
+    link.catalogRequested=true;
+    link.catalogTimer??=setInterval(()=>this.refreshModels(link),60_000).unref();
+    link.sourceRevision=(link.sourceRevision??0)+1;
+    link.models=undefined;
+    if(config.base_url===null || config.protocols.length===0 || config.source_token===null){
+      link.sources.set(config.source_id,{config});
+      this.refreshModels(link);
+      return;
+    }
+    link.sources.set(config.source_id,{config});
+    if(config.expires_at<=Date.now()){this.refreshModels(link);return;}
+    this.refreshModels(link);
+    this.send(link,{type:'model_source_credentials_request',source_id:config.source_id,revision:config.revision,source_token:config.source_token});
+  }
+
+  private sourceCredentials(link:Link, credentials:ModelSourceCredentials):void {
+    const source=link.sources.get(credentials.source_id);
+    if(!source || source.config.revision!==credentials.revision || source.config.source_token===null || source.config.expires_at<=Date.now())return;
+    source.api_key=credentials.api_key;
+    link.sourceRevision=(link.sourceRevision??0)+1;
+    this.refreshModels(link);
   }
 }

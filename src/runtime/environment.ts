@@ -13,7 +13,7 @@ import {readDevelopmentEnvironment} from '../development/local-environment.js';
 import {validateComputerReleaseSource} from '../cli/releases.js';
 
 const execFileAsync = promisify(execFile);
-const TOOLS = { git: ['--version'], node: ['--version'], codex: ['--version'], opencode: ['--version'] } as const;
+const TOOLS = { git: ['--version'], node: ['--version'], codex: ['--version'], opencode: ['--version'], pi: ['--version'], claude_code: ['--version'] } as const;
 
 export interface EnvironmentOptions {
   computerVersion?: string;
@@ -31,7 +31,8 @@ const identitySchema = z.strictObject({publicKey: z.string(), privateKey: z.stri
 
 const agentPath = z.string().min(1).max(4096).startsWith('/').refine(path => !/[\x00-\x1f\x7f]/.test(path));
 const workerConfigSchema = z.object({
-  agent_paths: z.strictObject({codex:agentPath.optional(),opencode:agentPath.optional()}).optional(),
+  agent_paths: z.strictObject({codex:agentPath.optional(),opencode:agentPath.optional(),pi:agentPath.optional(),claude_code:agentPath.optional()}).optional(),
+  model_direct_host: z.union([z.ipv4(),z.ipv6()]).nullable().optional(),
   worker_id: z.uuid(),
   owner_id: z.string().min(1).max(512),
   binding_id: z.uuid(),
@@ -65,7 +66,7 @@ export async function resolveAgentPaths(options: { agentPaths?: Partial<Record<A
     } catch { /* NVM is optional. */ }
   }
   const result: Partial<Record<AgentId, string>> = {};
-  for (const agent of ['codex', 'opencode'] as AgentId[]) {
+  for (const agent of ['codex', 'opencode', 'pi', 'claude_code'] as AgentId[]) {
     const configured = options.agentPaths?.[agent];
     if (configured && !options.refreshMissing || configured && await executable(resolve(configured))) { result[agent] = resolve(configured); continue; }
     for (const directory of directories) {
@@ -87,7 +88,7 @@ export async function buildEnvironmentReport(options: EnvironmentOptions): Promi
   const entries = await Promise.all((Object.keys(TOOLS) as (keyof typeof TOOLS)[]).map(async tool => [tool, await probe(tool)] as const));
   const detected: Record<string,string> = {};
   for (const [tool, found] of entries) if (found) detected[tool] = version(found);
-  const ids:AgentId[]=['codex','opencode'];
+  const ids:AgentId[]=['codex','opencode','pi','claude_code'];
   const agents=ids.map(id=>({id,version:detected[id]??null,detected:Boolean(detected[id])}));
   const software=Object.entries(detected).map(([id,ver])=>({id,version:ver,detected:true}));
   const report={protocol_version:PROTOCOL_VERSION,report_revision:1,platform:{os:platform(),arch:arch(),computer_version:options.computerVersion??COMPUTER_VERSION},software,agents};
