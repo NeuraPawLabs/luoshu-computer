@@ -61,5 +61,7 @@ export async function uninstallComputer(options: {
   await remove(paths.service);
   await systemctl('daemon-reload');
   await remove(paths.executable);
-  if (options.purge) await remove(paths.state, true);
+  // Uninstall removes the registration identity and local credentials.
+  // `purge` remains accepted for command-line compatibility.
+  await remove(paths.state, true);
 }

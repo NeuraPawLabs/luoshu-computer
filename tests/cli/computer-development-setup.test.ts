@@ -76,3 +76,15 @@ test('lost join response preserves the Ed25519 identity used for the retry', asy
     expect(f.requests[0].payload.public_key).toBe(f.requests[1].payload.public_key);
   } finally { await f.close(); }
 });
+
+test('replace setup creates a fresh Worker identity and overwrites local registration', async () => {
+  const f = await fixture();
+  try {
+    await setupComputer(f.options);
+    const first = JSON.parse(await readFile(join(f.paths.state, 'config.json'), 'utf8')) as {identity:{publicKey:string}};
+    await expect(setupComputer({...f.options,replace:true})).resolves.toMatchObject({workerId:f.deviceId});
+    const second = JSON.parse(await readFile(join(f.paths.state, 'config.json'), 'utf8')) as {identity:{publicKey:string}};
+    expect(f.requests).toHaveLength(2);
+    expect(second.identity.publicKey).not.toBe(first.identity.publicKey);
+  } finally { await f.close(); }
+});

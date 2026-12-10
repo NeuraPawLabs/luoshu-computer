@@ -31,6 +31,10 @@ test('parses stable product commands and rejects removed local authorization fla
   expect(() => parseComputerCommand(['stop', '--purge'])).toThrow(/Unknown/);
 });
 
+test('setup accepts explicit replacement',()=>{
+ expect(parseComputerCommand(['setup','--server','https://luoshu.test','--code','secret','--name','desk','--replace'])).toMatchObject({command:'setup',replace:true});
+});
+
 test('setup accepts a local release key file only together with a directory feed URL',()=>{
  const base=['setup','--server','https://luoshu.test','--code','secret','--name','desk'];
  expect(parseComputerCommand([...base,'--release-url','https://downloads.test/computer','--release-key','/keys/release.pem'])).toMatchObject({releaseUrl:'https://downloads.test/computer',releaseKey:'/keys/release.pem'});

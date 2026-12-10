@@ -1,4 +1,4 @@
-import {lstat, mkdir, readFile} from 'node:fs/promises';
+import {lstat, mkdir, readFile, rm} from 'node:fs/promises';
 import {join} from 'node:path';
 import {z} from 'zod';
 import {OwnerAccess} from '../development/owner-access.js';
@@ -15,6 +15,7 @@ export interface SetupOptions {
   name: string;
   releaseUrl?: string;
   releaseKey?: string;
+  replace?: boolean;
   paths: ComputerPaths;
   run?: (command: string, args: string[]) => Promise<void> | void;
 }
@@ -57,9 +58,16 @@ export async function setupComputer(options: SetupOptions): Promise<{workerId: s
   const unlock = await lockWorkerConfig(state);
   let config: WorkerConfig;
   try {
-    const previous = await loadWorkerConfig(state).catch(error => {
+    let previous = await loadWorkerConfig(state).catch(error => {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     });
+    if (previous && options.replace) {
+      const access = new OwnerAccess(state);
+      try { access.unbind(); } finally { access.close(); }
+      await clearEnrollmentIdentity(state);
+      await rm(join(state, 'config.json'), {force:true});
+      previous = undefined;
+    }
     if (previous && previous.url !== url) throw Error('Worker already configured for another server');
     if (previous) {
       const access = new OwnerAccess(state);

@@ -1,4 +1,4 @@
-type Enrollment = {server:string;code:string;releaseUrl?:string;releaseKey?:string};
+type Enrollment = {server:string;code:string;releaseUrl?:string;releaseKey?:string;replace?:boolean};
 export type ComputerCommand =
   | (Enrollment & {command:'setup';name:string})
   | { command: 'update'; dev?: boolean }
@@ -39,11 +39,16 @@ function args(argv: string[], allowed: string[]) {
 export function parseComputerCommand(argv: string[]): ComputerCommand {
   const [command, ...rest] = argv;
   if (command === 'setup') {
-    const value = args(rest, ['server', 'code', 'name', 'release-url', 'release-key']);
+    const replaceCount=rest.filter(value=>value==='--replace').length;
+    if(replaceCount>1)throw Error('Unknown or repeated argument --replace');
+    const replace=replaceCount===1;
+    const filtered=rest.filter(value=>value!=='--replace');
+    if(filtered.includes('--replace'))throw Error('Unknown or repeated argument --replace');
+    const value = args(filtered, ['server', 'code', 'name', 'release-url', 'release-key']);
     if ((value['release-url'] !== undefined) !== (value['release-key'] !== undefined)) throw Error('Computer release URL and key file must be specified together');
     if (value['release-url'] === '' || value['release-key'] === '') throw Error('Computer release URL and key file must not be empty');
     if (!value.server || !value.code || !value.name) throw Error('setup requires --server, --code and --name');
-    return {command, server: value.server, code: value.code, name: value.name,
+    return {command, server: value.server, code: value.code, name: value.name,...(replace?{replace:true}:{}),
       releaseUrl: value['release-url'], releaseKey: value['release-key']};
   }
   if (command === 'update') {
@@ -76,6 +81,7 @@ export async function runComputerCli(argv: string[]): Promise<number> {
   const paths = resolveComputerPaths();
   const unit = basename(paths.service);
   if (command.command === 'setup') {
+    if (command.replace) await exec('systemctl', ['--user', 'stop', unit]);
     console.log(JSON.stringify(await setupComputer({...command, paths})));
     return 0;
   }

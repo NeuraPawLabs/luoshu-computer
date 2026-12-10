@@ -36,7 +36,7 @@ test('doctor reports Agents from the current environment report', async () => {
 
 const uninstallPaths=resolveComputerPaths('/home/test');
 
-test('uninstall skips a missing Worker unit and keeps state unless purged', async () => {
+test('uninstall skips a missing Worker unit and removes local state', async () => {
   const removed:string[]=[],commands:string[][]=[];
   const run=async (_program:string,args:string[])=>{
     commands.push(args);
@@ -47,9 +47,9 @@ test('uninstall skips a missing Worker unit and keeps state unless purged', asyn
   const options={paths:uninstallPaths,run,remove:async(path:string)=>{removed.push(path);}};
   await uninstallComputer(options);
   expect(commands).not.toContainEqual(['--user','disable','--now','luoshu-computer.service']);
-  expect(removed).toEqual([uninstallPaths.service,uninstallPaths.executable]);
+  expect(removed).toEqual([uninstallPaths.service,uninstallPaths.executable,uninstallPaths.state]);
   await uninstallComputer({...options,purge:true});
-  expect(removed).toContain(uninstallPaths.state);
+  expect(removed.filter(path=>path===uninstallPaths.state)).toHaveLength(2);
 });
 
 test('uninstall reports real service control errors before removing files',async()=>{
