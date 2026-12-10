@@ -16,7 +16,7 @@ export * from './git.js';
 
 import {idSchema,text,positive,PROTOCOL_VERSION} from './wire-base.js';
 import {deviceObservationSchema} from './device.js';
-import {modelCatalogRequestSchema, workerModelCatalogSchema, modelSourceConfigSchema, modelSourceCredentialsRequestSchema, modelSourceCredentialsSchema} from './model-catalog.js';
+import {workerModelCatalogSchema} from './model-catalog.js';
 import {modelSessionPrepareSchema, modelSessionOpenSchema, modelSessionOfferSchema, modelSessionJoinSchema, modelSessionPeerSchema, modelSessionReadySchema, modelSessionRelaySchema, modelSessionCloseSchema} from './model-session.js';
 export * from './model-catalog.js';
 export * from './model-session.js';
@@ -29,7 +29,6 @@ export const workerMessageSchema = z.union([
   z.strictObject({type: z.literal('report'), device_id: idSchema, connection_generation: positive, report: deviceObservationSchema}),
   z.strictObject({type: z.literal('heartbeat')}),
   workerModelCatalogSchema,
-  modelSourceCredentialsRequestSchema,
   modelSessionOfferSchema,
   modelSessionJoinSchema,
   modelSessionReadySchema,
@@ -42,9 +41,6 @@ export const serverMessageSchema = z.discriminatedUnion('type', [
   z.strictObject({type: z.literal('challenge'), nonce: text(300), connection_generation: positive, protocol_version: z.literal(PROTOCOL_VERSION)}),
   z.strictObject({type: z.literal('welcome'), device_id: idSchema, connection_generation: positive, heartbeat_ms: positive}),
   z.strictObject({type: z.literal('error'), message: text(2000)}),
-  modelCatalogRequestSchema,
-  modelSourceConfigSchema,
-  modelSourceCredentialsSchema,
   modelSessionPrepareSchema,
   modelSessionOpenSchema,
   modelSessionPeerSchema,

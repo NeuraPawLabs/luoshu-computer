@@ -8,7 +8,7 @@ export const modelProtocolSchema = z.enum([
 ]);
 export type ModelProtocol = z.infer<typeof modelProtocolSchema>;
 
-const modelIdentifier = z.string().trim().min(1).max(300);
+const modelIdentifier = z.string().min(1).max(300).refine(value => value === value.trim() && !value.includes('\u0000'));
 const deploymentFingerprint = z.string().regex(/^sha256:[a-f0-9]{64}$/u);
 
 const modelCapabilitiesSchema = z.object({
@@ -25,8 +25,6 @@ const modelLimitsSchema = z.object({
 }).strict();
 
 export const modelDescriptorSchema = z.object({
-  source_id: idSchema,
-  source_revision: positive,
   model_id: modelIdentifier,
   canonical_id: modelIdentifier,
   revision: modelIdentifier,
@@ -59,47 +57,6 @@ export const workerModelCatalogSchema = z.object({
   }
 });
 export type WorkerModelCatalog = z.infer<typeof workerModelCatalogSchema>;
-
-export const modelCatalogRequestSchema = z.object({
-  type: z.literal('model_catalog_request'),
-  request_id: idSchema,
-}).strict();
-export type ModelCatalogRequest = z.infer<typeof modelCatalogRequestSchema>;
-
-const sourceToken = z.string().regex(/^[A-Za-z0-9_-]{43}$/u);
-const sourceRevision = z.number().int().positive();
-
-/** Engine-owned model source configuration delivered over the authenticated Worker channel. */
-export const modelSourceConfigSchema = z.strictObject({
-  type: z.literal('model_source_config'),
-  source_id: idSchema,
-  base_url: z.string().url().max(2000).nullable(),
-  protocols: z.array(modelProtocolSchema).max(3),
-  revision: sourceRevision,
-  source_token: sourceToken.nullable(),
-  expires_at: positive,
-}).superRefine((value, context) => {
-  const empty = value.base_url === null && value.protocols.length === 0 && value.source_token === null;
-  const complete = value.base_url !== null && value.protocols.length > 0 && value.source_token !== null;
-  if (!empty && !complete) context.addIssue({code: 'custom', message: 'Incomplete model source configuration'});
-});
-export type ModelSourceConfig = z.infer<typeof modelSourceConfigSchema>;
-
-export const modelSourceCredentialsRequestSchema = z.strictObject({
-  type: z.literal('model_source_credentials_request'),
-  source_id: idSchema,
-  revision: sourceRevision,
-  source_token: sourceToken,
-});
-export type ModelSourceCredentialsRequest = z.infer<typeof modelSourceCredentialsRequestSchema>;
-
-export const modelSourceCredentialsSchema = z.strictObject({
-  type: z.literal('model_source_credentials'),
-  source_id: idSchema,
-  revision: sourceRevision,
-  api_key: z.string().min(1).max(16_384).nullable(),
-});
-export type ModelSourceCredentials = z.infer<typeof modelSourceCredentialsSchema>;
 
 export function modelDeploymentKey(model: Pick<ModelDescriptor, 'canonical_id' | 'revision' | 'deployment_fingerprint'>): string {
   return [model.canonical_id, model.revision, model.deployment_fingerprint].join('\u0000');

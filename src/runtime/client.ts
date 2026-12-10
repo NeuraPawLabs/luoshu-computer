@@ -1,11 +1,12 @@
 import {createPrivateKey, sign} from 'node:crypto';
 import WebSocket, {type RawData} from 'ws';
-import {networkInterfaces} from 'node:os';
+import {networkInterfaces,userInfo} from 'node:os';
 import {MAX_WIRE_BYTES, PROTOCOL_VERSION,  serverMessageSchema,
-  type DeviceObservation, type ModelSourceConfig, type ModelSourceCredentials, type WorkerMessage} from '../protocol/index.js';
+  type DeviceObservation, type WorkerMessage} from '../protocol/index.js';
 import {MAX_DEVELOPMENT_FRAME_BYTES, type createDevelopmentRelay} from '../development/development-relay.js';
 import {loadWorkerConfig, type WorkerConfig} from './environment.js';
-import {discoverModelProviders,type ModelInventory} from './model-providers.js';
+import {discoverLocalModelProviders,type ModelInventory} from './model-providers.js';
+import {readDevelopmentEnvironment} from '../development/local-environment.js';
 import {WorkerModelSessions} from './model-sessions.js';
 
 type DevelopmentRelay = ReturnType<typeof createDevelopmentRelay>;
@@ -32,10 +33,6 @@ interface Link {
   catalogRevision?: number;
   models?: ModelInventory;
   modelSessions?: WorkerModelSessions;
-  sources: Map<string, {config: ModelSourceConfig; api_key?: string; ready?: boolean}>;
-  catalogRequested?: boolean;
-  sourceRevision?: number;
-  catalogPending?: boolean;
 }
 
 export class WorkerClient {
@@ -83,7 +80,7 @@ export class WorkerClient {
     const socket = new WebSocket(`${this.options.config.url.replace(/^http/, 'ws')}/ws/worker`, {
       maxPayload: MAX_WIRE_BYTES, handshakeTimeout: 10_000, perMessageDeflate: false,
     });
-    const link: Link = {socket, report, abort: new AbortController(), welcomed: false, ready: false, sources: new Map()};
+    const link: Link = {socket, report, abort: new AbortController(), welcomed: false, ready: false};
     this.link = link;
     const handshake = setTimeout(() => socket.terminate(), 15_000).unref();
     socket.on('error', () => socket.terminate());
@@ -104,7 +101,6 @@ export class WorkerClient {
       clearInterval(link.catalogTimer);
       link.abort.abort('connection-lost');
       link.modelSessions?.close();
-      link.sources.clear();
       link.models=undefined;
       link.development?.detach();
       if (this.link !== link) return;
@@ -155,23 +151,11 @@ export class WorkerClient {
       const heartbeat = () => this.send(link, {type: 'heartbeat'});
       heartbeat();
       link.heartbeat = setInterval(heartbeat, message.heartbeat_ms).unref();
+      this.refreshModels(link);
+      link.catalogTimer = setInterval(() => this.refreshModels(link), 60_000).unref();
       return;
     }
     if (!link.welcomed) throw Error('Worker must authenticate first');
-    if(message.type==='model_catalog_request'){
-      link.catalogRequested = true;
-      this.refreshModels(link);
-      link.catalogTimer??=setInterval(()=>this.refreshModels(link),60_000).unref();
-      return;
-    }
-    if(message.type==='model_source_config'){
-      this.sourceConfig(link, message);
-      return;
-    }
-    if(message.type==='model_source_credentials'){
-      this.sourceCredentials(link, message);
-      return;
-    }
     if('session_id' in message){link.modelSessions!.receive(message);return;}
     if (message.type === 'development') {
       if (Buffer.byteLength(data) > MAX_DEVELOPMENT_FRAME_BYTES) throw Error('Development frame exceeds wire limit');
@@ -187,51 +171,21 @@ export class WorkerClient {
   }
 
   private refreshModels(link:Link){
-    if(!link.catalogRequested || !this.isCurrent(link))return;
-    if(link.catalogRefresh){link.catalogPending=true;return;}
-    const sourceRevision=link.sourceRevision;
+    if(link.catalogRefresh || !this.isCurrent(link))return;
     link.catalogRefresh=(async()=>{
       let inventory:ModelInventory|undefined;
       try {
-        const sources=[...link.sources.values()]
-          .filter(source=>source.ready && source.config.base_url && source.config.protocols.length)
-          .map(source=>({source_id:source.config.source_id,source_revision:source.config.revision,base_url:source.config.base_url!.replace(/\/+$/u,''),protocols:source.config.protocols,...(source.api_key?{api_key:source.api_key}: {})}));
-        inventory=await discoverModelProviders(sources,link.abort.signal);
+        const environment=process.env.OPENAI_BASE_URL||process.env.ANTHROPIC_BASE_URL
+          ?process.env
+          :await readDevelopmentEnvironment(userInfo().homedir).catch(()=>process.env);
+        inventory=await discoverLocalModelProviders(environment,link.abort.signal);
       } catch {if(link.abort.signal.aborted)return;}
-      if(sourceRevision!==link.sourceRevision)return;
+      if(!this.isCurrent(link))return;
       link.models=inventory;
       link.catalogRevision=(link.catalogRevision??0)+1;
       this.send(link,{type:'model_catalog',device_id:this.options.config.worker_id,connection_generation:link.generation!,revision:link.catalogRevision,models:inventory?.models??[]});
     })().catch(()=>link.socket.terminate()).finally(()=>{
       link.catalogRefresh=undefined;
-      if(link.catalogPending){link.catalogPending=false;this.refreshModels(link);}
     });
-  }
-
-  private sourceConfig(link:Link, config:ModelSourceConfig):void {
-    const prior=link.sources.get(config.source_id);
-    if(prior && prior.config.revision>config.revision)return;
-    link.catalogRequested=true;
-    link.catalogTimer??=setInterval(()=>this.refreshModels(link),60_000).unref();
-    link.sourceRevision=(link.sourceRevision??0)+1;
-    link.models=undefined;
-    if(config.base_url===null || config.protocols.length===0 || config.source_token===null){
-      link.sources.set(config.source_id,{config,ready:false});
-      this.refreshModels(link);
-      return;
-    }
-    link.sources.set(config.source_id,{config,ready:false});
-    if(config.expires_at<=Date.now()){this.refreshModels(link);return;}
-    this.refreshModels(link);
-    this.send(link,{type:'model_source_credentials_request',source_id:config.source_id,revision:config.revision,source_token:config.source_token});
-  }
-
-  private sourceCredentials(link:Link, credentials:ModelSourceCredentials):void {
-    const source=link.sources.get(credentials.source_id);
-    if(!source || source.config.revision!==credentials.revision || source.config.source_token===null || source.config.expires_at<=Date.now())return;
-    source.api_key=credentials.api_key??undefined;
-    source.ready=true;
-    link.sourceRevision=(link.sourceRevision??0)+1;
-    this.refreshModels(link);
   }
 }
