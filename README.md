@@ -20,6 +20,12 @@ Get a registration code from **Devices → Add device**. Once the device is onli
 
 `uninstall` removes the local Worker registration and credentials together with the service and program files. Use `setup --replace` when a new pairing code must replace an existing local registration.
 
+## Local model catalog
+
+The Worker discovers local model deployments from the account environment and reports the model catalog to Engine after connecting. Configure an OpenAI-compatible endpoint with `OPENAI_BASE_URL` and optionally `OPENAI_API_KEY`, or an Anthropic-compatible endpoint with `ANTHROPIC_BASE_URL` and optionally `ANTHROPIC_API_KEY`. `OPENAI_BASE_URL` defaults to the `/v1` path when no path is provided. Set `LUOSHU_OPENAI_PROTOCOLS` to a comma-separated subset of `openai_chat_completions,openai_responses` when the endpoint supports only one protocol.
+
+The catalog contains model metadata returned by the endpoint's `/models` response. The Worker does not issue a model completion request while discovering the catalog. API keys remain in the Worker process and are never included in the catalog or `config.json`. Engine controls whether a reported deployment can be selected by other Workers.
+
 The installer uses the repository's latest signed formal GitHub Release. It verifies the manifest against its embedded public key before downloading the archive, then checks the protocol, platform, digest, size and extraction paths. `LUOSHU_RELEASE_TAG=v0.7.0` selects a particular release. An absent or invalid signature stops installation and preserves existing state.
 
 ```sh
