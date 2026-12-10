@@ -11,11 +11,14 @@ The supported target is Linux x64 with systemd 254+ user services and cgroup v2.
 ```sh
 curl -fsSL https://raw.githubusercontent.com/NeuraPawLabs/luoshu-computer/main/scripts/templates/install-github-computer.sh | sh
 luoshu-computer setup --server https://console.example --code '<pairing-code>' --name 'My computer'
+luoshu-computer setup --server https://console.example --code '<new-pairing-code>' --name 'My computer' --replace
 luoshu-computer status
 luoshu-computer doctor
 ```
 
 Get a registration code from **Devices → Add device**. Once the device is online, select it to open the development workspace. The installer needs curl, OpenSSL with Ed25519 support, Python 3, tar and flock; Node.js is bundled in the release. No GitHub login or user-managed signing key is needed.
+
+`uninstall` removes the local Worker registration and credentials together with the service and program files. Use `setup --replace` when a new pairing code must replace an existing local registration.
 
 The installer uses the repository's latest signed formal GitHub Release. It verifies the manifest against its embedded public key before downloading the archive, then checks the protocol, platform, digest, size and extraction paths. `LUOSHU_RELEASE_TAG=v0.7.0` selects a particular release. An absent or invalid signature stops installation and preserves existing state.
 
