@@ -5,8 +5,29 @@ export const modelProtocolSchema = z.enum([
   'anthropic_messages',
   'openai_chat_completions',
   'openai_responses',
+  'openai_images',
+  'openai_embeddings',
+  'openai_audio_speech',
+  'openai_audio_transcriptions',
+  'openai_videos',
+  'typesafe_system_one',
 ]);
 export type ModelProtocol = z.infer<typeof modelProtocolSchema>;
+
+export const modelOperationSchema = z.enum([
+  'chat',
+  'image_generation',
+  'video_generation',
+  'embedding',
+  'rerank',
+  'speech',
+  'transcription',
+  'classifier',
+]);
+export type ModelOperation = z.infer<typeof modelOperationSchema>;
+
+export const modelModalitySchema = z.enum(['text', 'image', 'audio', 'video', 'pdf', 'embedding']);
+export type ModelModality = z.infer<typeof modelModalitySchema>;
 
 const modelIdentifier = z.string().min(1).max(300).refine(value => value === value.trim() && !value.includes('\u0000'));
 const deploymentFingerprint = z.string().regex(/^sha256:[a-f0-9]{64}$/u);
@@ -30,7 +51,10 @@ export const modelDescriptorSchema = z.object({
   revision: modelIdentifier,
   deployment_fingerprint: deploymentFingerprint,
   aliases: z.array(modelIdentifier).max(64),
-  protocols: z.array(modelProtocolSchema).min(1).max(3),
+  operations: z.array(modelOperationSchema).min(1).max(8),
+  input_modalities: z.array(modelModalitySchema).max(8),
+  output_modalities: z.array(modelModalitySchema).max(8),
+  protocols: z.array(modelProtocolSchema).min(1).max(8),
   capabilities: modelCapabilitiesSchema,
   limits: modelLimitsSchema,
   status: z.enum(['ready', 'degraded', 'offline']),
@@ -40,6 +64,15 @@ export const modelDescriptorSchema = z.object({
   }
   if (new Set(value.protocols).size !== value.protocols.length) {
     context.addIssue({ code: 'custom', path: ['protocols'], message: 'Duplicate model protocols' });
+  }
+  if (new Set(value.operations).size !== value.operations.length) {
+    context.addIssue({ code: 'custom', path: ['operations'], message: 'Duplicate model operations' });
+  }
+  if (new Set(value.input_modalities).size !== value.input_modalities.length) {
+    context.addIssue({ code: 'custom', path: ['input_modalities'], message: 'Duplicate input modalities' });
+  }
+  if (new Set(value.output_modalities).size !== value.output_modalities.length) {
+    context.addIssue({ code: 'custom', path: ['output_modalities'], message: 'Duplicate output modalities' });
   }
 });
 export type ModelDescriptor = z.infer<typeof modelDescriptorSchema>;
@@ -78,6 +111,9 @@ export function deduplicateModelDescriptors(models: readonly ModelDescriptor[]):
     merged.set(key, {
       ...prior,
       aliases: mergeUnique([...prior.aliases, ...model.aliases]),
+      operations: [...new Set([...prior.operations, ...model.operations])] as ModelOperation[],
+      input_modalities: [...new Set([...prior.input_modalities, ...model.input_modalities])] as ModelModality[],
+      output_modalities: [...new Set([...prior.output_modalities, ...model.output_modalities])] as ModelModality[],
       protocols: mergeUnique([...prior.protocols, ...model.protocols]) as ModelProtocol[],
       capabilities: {
         tool_use: prior.capabilities.tool_use || model.capabilities.tool_use,
@@ -87,8 +123,8 @@ export function deduplicateModelDescriptors(models: readonly ModelDescriptor[]):
         reasoning: prior.capabilities.reasoning || model.capabilities.reasoning,
       },
       limits: {
-        context_tokens: Math.min(prior.limits.context_tokens, model.limits.context_tokens),
-        max_output_tokens: Math.min(prior.limits.max_output_tokens, model.limits.max_output_tokens),
+        context_tokens: Math.max(prior.limits.context_tokens, model.limits.context_tokens),
+        max_output_tokens: Math.max(prior.limits.max_output_tokens, model.limits.max_output_tokens),
       },
       status: prior.status === 'ready' || model.status === 'ready' ? 'ready' : prior.status === 'degraded' || model.status === 'degraded' ? 'degraded' : 'offline',
     });

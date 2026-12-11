@@ -3,7 +3,7 @@ import {createConnection,isIP,type AddressInfo,type Socket} from 'node:net';
 import {connect as connectTLS,createServer as createTLS, type TLSSocket} from 'node:tls';
 import type {Duplex} from 'node:stream';
 import {createWebSocketStream,WebSocket} from 'ws';
-import type {ModelProtocol} from '../protocol/model-catalog.js';
+import type {ModelOperation,ModelProtocol} from '../protocol/model-catalog.js';
 import type {ModelSessionOpen,ModelSessionPrepare} from '../protocol/model-session.js';
 import type {ServerMessage,WorkerMessage} from '../protocol/index.js';
 import type {LocalModelRoute} from './model-providers.js';
@@ -15,7 +15,7 @@ type WorkerFrame=Extract<WorkerMessage,{session_id:string}>;
 type OpenSession={abort:AbortController;task:string;close:()=>void};
 type Provider=OpenSession&{grant:ModelSessionPrepare;keyPair:ReturnType<typeof keys>;psk?:Buffer;port?:number;loopback:string};
 type Consumer=OpenSession&{grant:ModelSessionOpen;psk:Buffer;ready:boolean;proxyOpen:boolean;useRelay:boolean};
-export type ModelProxy={origin:string;token:string;protocol:ModelProtocol;modelId:string;close:()=>void};
+export type ModelProxy={origin:string;token:string;protocol:ModelProtocol;operation:ModelOperation;modelId:string;close:()=>void};
 interface Options {
  origin:string;
  send:(frame:WorkerFrame)=>void;
@@ -94,7 +94,7 @@ export class WorkerModelSessions {
   const host=this.options.directHost??'127.0.0.1';
   const session:Provider={...this.lifetime(grant),grant,keyPair:keys(),loopback:host};
   this.providers.set(id,session);
-  const gateway=modelGateway(route,grant.client_protocol,session.abort.signal);
+  const gateway=modelGateway(route,grant.operation,grant.client_protocol,session.abort.signal);
   const tls=createTLS({...cipher,dhparam:'auto',handshakeTimeout:4000,pskCallback:(_,identity)=>identity===id?session.psk??null:null},socket=>{
    socket.on('error',()=>socket.destroy());
    gateway.emit('connection',socket);
@@ -122,14 +122,14 @@ export class WorkerModelSessions {
   this.options.send({type:'model_session_join',session_id:grant.session_id,public_key:pair.publicKey});
  }
 
- async proxy(id:string,task:string,request:AbortSignal,expectedProtocol?:ModelProtocol):Promise<ModelProxy> {
+ async proxy(id:string,task:string,request:AbortSignal,expectedProtocol?:ModelProtocol,expectedOperation:ModelOperation='chat'):Promise<ModelProxy> {
   const session=this.consumers.get(id);
-  if(!session?.ready||session.task!==task||session.proxyOpen||expectedProtocol&&session.grant.client_protocol!==expectedProtocol)
+  if(!session?.ready||session.task!==task||session.proxyOpen||expectedProtocol&&session.grant.client_protocol!==expectedProtocol||session.grant.operation!==expectedOperation)
    throw Error('Temporary model session is unavailable for this turn');
   session.proxyOpen=true;
   const signal=AbortSignal.any([session.abort.signal,request]);
   const token=randomBytes(32).toString('base64url');
-  const server=modelClientProxy(session.grant.client_protocol,token,abort=>this.connect(session,abort),signal);
+  const server=modelClientProxy(session.grant.operation,session.grant.client_protocol,token,abort=>this.connect(session,abort),signal);
   const close=()=>{
    if(!this.consumers.has(id))return;
    this.remove(id);
@@ -138,7 +138,7 @@ export class WorkerModelSessions {
   signal.addEventListener('abort',()=>{server.closeAllConnections();close();},{once:true});
   try{
    const port=await listen(server,'127.0.0.1',signal);
-   return {origin:`http://127.0.0.1:${port}`,token,protocol:session.grant.client_protocol,modelId:session.grant.model_id,close};
+   return {origin:`http://127.0.0.1:${port}`,token,protocol:session.grant.client_protocol,operation:session.grant.operation,modelId:session.grant.model_id,close};
   }catch(error){close();throw error;}
  }
 

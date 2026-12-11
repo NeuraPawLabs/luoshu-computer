@@ -3,16 +3,20 @@ import {readFile,readdir} from 'node:fs/promises';
 import {homedir} from 'node:os';
 import {dirname,isAbsolute,join,resolve} from 'node:path';
 import {parse as parseJsonc} from 'jsonc-parser';
-import {deduplicateModelDescriptors,modelDescriptorSchema,type ModelDescriptor,type ModelProtocol} from '../protocol/model-catalog.js';
+import {deduplicateModelDescriptors,modelDescriptorSchema,type ModelDescriptor,type ModelModality,type ModelOperation,type ModelProtocol} from '../protocol/model-catalog.js';
 
 export type LocalModelRoute={base_url:string;api_key?:string;upstream_model_id:string};
-type Selection=Pick<ModelDescriptor,'model_id'|'deployment_fingerprint'>&{client_protocol:ModelProtocol};
+type Selection=Pick<ModelDescriptor,'model_id'|'deployment_fingerprint'>&{operation:ModelOperation;client_protocol:ModelProtocol};
 
 type NativeModel={
  model_id:string;
  base_url:string;
  api_key?:string;
  protocol:ModelProtocol;
+ protocols?:ModelProtocol[];
+ operations?:ModelOperation[];
+ input_modalities?:ModelModality[];
+ output_modalities?:ModelModality[];
  context_tokens?:number;
  max_output_tokens?:number;
  vision?:boolean;
@@ -101,8 +105,21 @@ function modelId(value:unknown):string|undefined {
  return id&&modelDescriptorSchema.shape.model_id.safeParse(id).success?id:undefined;
 }
 
+function syntheticRoutingModel(id:string):boolean {
+ return id.startsWith('auto/')||id.startsWith('group/auto-');
+}
+
 function inputHasImage(value:unknown):boolean {
  return Array.isArray(value)&&value.some(item=>typeof item==='string'&&/(image|vision)/iu.test(item));
+}
+
+function modalities(value:unknown):ModelModality[] {
+ if(!Array.isArray(value))return [];
+ return [...new Set(value.map(item=>typeof item==='string'?item.toLowerCase():''))].filter((item):item is ModelModality=>['text','image','audio','video','pdf','embedding'].includes(item));
+}
+
+function operationsFor(protocol:ModelProtocol):ModelOperation[] {
+ return protocol==='openai_images'?['image_generation']:protocol==='openai_embeddings'?['embedding']:protocol==='openai_audio_speech'?['speech']:protocol==='openai_audio_transcriptions'?['transcription']:protocol==='openai_videos'?['video_generation']:protocol==='typesafe_system_one'?['classifier']:['chat'];
 }
 
 function nativeModel(value:Partial<NativeModel>):NativeModel|undefined {
@@ -119,20 +136,47 @@ function descriptorFingerprint(model:NativeModel):string {
 function inventoryFromNative(models:readonly NativeModel[]):ModelInventory {
  const reports:ModelDescriptor[]=[];
  const routes=new Map<string,LocalModelRoute>();
+ const merged=new Map<string,NativeModel>();
  for(const model of models){
+  const key=`${model.base_url}\u0000${model.model_id}`;
+  const prior=merged.get(key);
+  if(!prior){
+   merged.set(key,{...model});
+   continue;
+  }
+  prior.protocols=[...new Set([...(prior.protocols??[prior.protocol]),model.protocol])];
+  prior.operations=[...new Set([...(prior.operations??operationsFor(prior.protocol)),...(model.operations??operationsFor(model.protocol))])];
+  prior.input_modalities=[...new Set([...(prior.input_modalities??[]),...(model.input_modalities??[])])];
+  prior.output_modalities=[...new Set([...(prior.output_modalities??[]),...(model.output_modalities??[])])];
+  if(model.context_tokens!==undefined)prior.context_tokens=Math.max(prior.context_tokens??0,model.context_tokens);
+  if(model.max_output_tokens!==undefined)prior.max_output_tokens=Math.max(prior.max_output_tokens??0,model.max_output_tokens);
+  prior.vision=prior.vision||model.vision;
+  prior.reasoning=prior.reasoning||model.reasoning;
+  prior.structured_output=prior.structured_output||model.structured_output;
+  prior.tool_use=prior.tool_use!==false||model.tool_use!==false;
+  if(!prior.api_key&&model.api_key)prior.api_key=model.api_key;
+ }
+ for(const model of merged.values()){
   const deployment_fingerprint=descriptorFingerprint(model);
+  const protocols=model.protocols??[model.protocol];
   reports.push({
-   model_id:model.model_id,canonical_id:model.model_id,revision:'native',deployment_fingerprint,aliases:[],protocols:[model.protocol],
+   model_id:model.model_id,canonical_id:model.model_id,revision:'native',deployment_fingerprint,aliases:[],operations:model.operations??operationsFor(model.protocol),input_modalities:model.input_modalities??['text'],output_modalities:model.output_modalities??['text'],protocols,
    capabilities:{tool_use:model.tool_use??true,streaming:true,vision:model.vision??false,structured_output:model.structured_output??false,reasoning:model.reasoning??false},
    limits:{context_tokens:number(model.context_tokens,8192),max_output_tokens:number(model.max_output_tokens,2048)},status:'ready',
   });
-  const routeKey=`${deployment_fingerprint}:${model.protocol}`;
-  if(!routes.has(routeKey))routes.set(routeKey,{base_url:model.base_url,api_key:model.api_key,upstream_model_id:model.model_id});
+  for(const protocol of protocols){
+   const supported=operationsFor(protocol).filter(operation=>model.operations?.includes(operation));
+   for(const operation of supported){
+    const routeKey=`${deployment_fingerprint}:${operation}:${protocol}`;
+    if(!routes.has(routeKey))routes.set(routeKey,{base_url:model.base_url,api_key:model.api_key,upstream_model_id:model.model_id});
+   }
+  }
  }
  const catalog=deduplicateModelDescriptors(reports).slice(0,256);
  return {models:catalog,route:(selected:Selection)=>{
   const found=catalog.find(model=>model.model_id===selected.model_id&&model.deployment_fingerprint===selected.deployment_fingerprint);
-  return found&&routes.get(`${found.deployment_fingerprint}:${selected.client_protocol}`);
+  return found&&found.operations.includes(selected.operation)&&found.protocols.includes(selected.client_protocol)
+   ?routes.get(`${found.deployment_fingerprint}:${selected.operation}:${selected.client_protocol}`):undefined;
  }};
 }
 
@@ -245,10 +289,11 @@ async function discoverCodex(environment:NodeJS.ProcessEnv):Promise<NativeModel[
  const seen=new Set<string>();
  const add=(entry:any)=>{
   const id=modelId(entry?.slug??entry?.id);
-  if(!id||seen.has(id))return;
+  if(!id||syntheticRoutingModel(id)||seen.has(id))return;
   seen.add(id);
   out.push(nativeModel({model_id:id,base_url:base!,api_key:apiKey,protocol:protocol(entry?.wire_api??entry?.api,providerName)||wire,
    context_tokens:number(entry?.context_window??entry?.contextWindow,8192),max_output_tokens:number(entry?.max_output_tokens??entry?.maxTokens,2048),
+   input_modalities:modalities(entry?.input_modalities??entry?.input),output_modalities:['text'],operations:['chat'],
    vision:inputHasImage(entry?.input_modalities??entry?.input),reasoning:Boolean(entry?.reasoning)||Array.isArray(entry?.supported_reasoning_levels)&&entry.supported_reasoning_levels.length>0,
    structured_output:Boolean(entry?.structured_output),tool_use:entry?.capabilities?.tools?.supported!==false})!);
  };
@@ -262,9 +307,8 @@ async function discoverPi(environment:NodeJS.ProcessEnv):Promise<NativeModel[]> 
  const dir=configuredDirectory(environment.PI_CODING_AGENT_DIR,home,'.pi/agent');
  const data=await readJson(join(dir,'models.json'));
  const providers=data?.providers;
- if(!providers||typeof providers!=='object'||Array.isArray(providers))return [];
  const out:NativeModel[]=[];
- for(const [providerName,value] of Object.entries(providers as Record<string,any>)){
+ if(providers&&typeof providers==='object'&&!Array.isArray(providers))for(const [providerName,value] of Object.entries(providers as Record<string,any>)){
   if(!value||typeof value!=='object')continue;
   const providerApi=protocol(value.api,providerName);
   const providerBase=validBaseURL(value.baseUrl??value.base_url)||validBaseURL(providerName==='anthropic'?'https://api.anthropic.com/v1':providerName==='openai'?'https://api.openai.com/v1':undefined);
@@ -276,9 +320,27 @@ async function discoverPi(environment:NodeJS.ProcessEnv):Promise<NativeModel[]> 
    if(!api)continue;
    const base=validBaseURL(entry?.baseUrl??entry?.base_url)||providerBase;
    const id=modelId(entry?.id);
-   if(!id||!base)continue;
-   out.push(nativeModel({model_id:id,base_url:base,api_key:providerKey,protocol:api,context_tokens:number(entry?.contextWindow,8192),max_output_tokens:number(entry?.maxTokens,2048),vision:inputHasImage(entry?.input),reasoning:Boolean(entry?.reasoning)||Boolean(entry?.thinkingLevelMap),structured_output:entry?.compat?.supportsStrictMode===true,tool_use:true})!);
+   if(!id||syntheticRoutingModel(id)||!base)continue;
+   out.push(nativeModel({model_id:id,base_url:base,api_key:providerKey,protocol:api,operations:['chat'],input_modalities:modalities(entry?.input),output_modalities:['text'],context_tokens:number(entry?.contextWindow,8192),max_output_tokens:number(entry?.maxTokens,2048),vision:inputHasImage(entry?.input),reasoning:Boolean(entry?.reasoning)||Boolean(entry?.thinkingLevelMap),structured_output:entry?.compat?.supportsStrictMode===true,tool_use:true})!);
   }
+ }
+ const extension=await readText(join(dir,'extensions','magpie.ts'));
+ const marker=extension?.match(/const MAGPIE\s*=\s*(\{[\s\S]*?\});/u);
+ if(marker){
+  try {
+   const injected=JSON.parse(marker[1]!);
+   const base=validBaseURL(injected.baseUrl);
+   if(base&&Array.isArray(injected.images))for(const image of injected.images){
+    const id=modelId(image?.id);
+    if(!id||syntheticRoutingModel(id))continue;
+    out.push(nativeModel({model_id:id,base_url:base,api_key:secret(injected.apiKey,environment),protocol:'openai_images',operations:['image_generation'],input_modalities:modalities(image?.input),output_modalities:['image'],context_tokens:1,max_output_tokens:1,vision:inputHasImage(image?.input),tool_use:false})!);
+   }
+   if(base&&Array.isArray(injected.classifiers))for(const classifier of injected.classifiers){
+    const id=modelId(classifier?.id);
+    if(!id||syntheticRoutingModel(id))continue;
+    out.push(nativeModel({model_id:id,base_url:base,api_key:secret(injected.apiKey,environment),protocol:'typesafe_system_one',operations:['classifier'],input_modalities:modalities(classifier?.input),output_modalities:['text'],context_tokens:64000,max_output_tokens:4096,vision:inputHasImage(classifier?.input),tool_use:false})!);
+   }
+  } catch { /* Ignore malformed extensions. */ }
  }
  return out;
 }
@@ -309,14 +371,14 @@ async function discoverOpenCode(environment:NodeJS.ProcessEnv):Promise<NativeMod
   const providerBase=validBaseURL(options.baseURL??options.baseUrl??value.baseURL??value.baseUrl??cachedProvider.api);
   const providerKey=secret(options.apiKey??options.api_key??value.apiKey,environment)
    ??await credentialForProvider(join(environment.XDG_DATA_HOME&&isAbsolute(environment.XDG_DATA_HOME)?environment.XDG_DATA_HOME:join(home,'.local','share'),'opencode','auth.json'),providerName,environment);
-  const models=value.models??cachedProvider.models;
+  const models=value.models;
   if(!models||typeof models!=='object'||Array.isArray(models))continue;
   for(const [id,entry] of Object.entries(models as Record<string,any>)){
    const model=entry&&typeof entry==='object'?entry:{};
    const api=protocol(model.api??model.protocol??value.api??value.protocol,cachedProvider.npm??value.npm??providerName);
    const base=validBaseURL(model.baseURL??model.baseUrl??options.baseURL??options.baseUrl??providerBase);
-   if(!api||!base)continue;
-   out.push(nativeModel({model_id:id,base_url:base,api_key:providerKey,protocol:api,context_tokens:number(model.limit?.context??model.contextWindow,8192),max_output_tokens:number(model.limit?.output??model.maxTokens,2048),vision:inputHasImage(model.modalities?.input),reasoning:Boolean(model.reasoning)||Boolean(model.variants&&Object.keys(model.variants).length),structured_output:model.capabilities?.structuredOutput===true,tool_use:model.capabilities?.tool_call!==false})!);
+   if(!api||syntheticRoutingModel(id)||!base)continue;
+   out.push(nativeModel({model_id:id,base_url:base,api_key:providerKey,protocol:api,operations:['chat'],input_modalities:modalities(model.modalities?.input),output_modalities:modalities(model.modalities?.output??['text']),context_tokens:number(model.limit?.context??model.contextWindow,8192),max_output_tokens:number(model.limit?.output??model.maxTokens,2048),vision:inputHasImage(model.modalities?.input),reasoning:Boolean(model.reasoning)||Boolean(model.variants&&Object.keys(model.variants).length),structured_output:model.capabilities?.structuredOutput===true,tool_use:model.capabilities?.tool_call!==false})!);
   }
  }
  const selected=text(data?.model);
@@ -329,7 +391,8 @@ async function discoverOpenCode(environment:NodeJS.ProcessEnv):Promise<NativeMod
     const options=value.options??value.settings??{},cachedProvider=cache?.[providerName]&&typeof cache[providerName]==='object'?cache[providerName]:{};
     const base=validBaseURL(options.baseURL??options.baseUrl??value.baseURL??value.baseUrl??cachedProvider.api);
     const api=protocol(value.api??value.protocol,cachedProvider.npm??value.npm??providerName)||'openai_chat_completions';
-    if(base&&api&&!out.some(model=>model.model_id===id&&model.base_url===base))out.push(nativeModel({model_id:id,base_url:base,api_key:secret(options.apiKey??options.api_key??value.apiKey,environment),protocol:api})!);
+    const metadata=cachedProvider.models?.[id]??{};
+    if(base&&api&&!syntheticRoutingModel(id)&&!out.some(model=>model.model_id===id&&model.base_url===base))out.push(nativeModel({model_id:id,base_url:base,api_key:secret(options.apiKey??options.api_key??value.apiKey,environment),protocol:api,operations:['chat'],input_modalities:modalities(metadata.modalities?.input),output_modalities:modalities(metadata.modalities?.output??['text']),context_tokens:number(metadata.limit?.context,8192),max_output_tokens:number(metadata.limit?.output,2048),vision:inputHasImage(metadata.modalities?.input),reasoning:Boolean(metadata.reasoning),tool_use:metadata.tool_call!==false})!);
    }
   }
  }
@@ -354,9 +417,9 @@ async function discoverClaude(environment:NodeJS.ProcessEnv):Promise<NativeModel
  const found=new Map<string,NativeModel>();
  const add=(value:unknown,metadata:any={})=>{
   const id=claudeModelID(value);
-  if(!id)return;
+  if(!id||syntheticRoutingModel(id))return;
   const existing=found.get(id);
-  const model=nativeModel({model_id:id,base_url:base,api_key:apiKey,protocol:'anthropic_messages',context_tokens:number(metadata.runtime?.max_input_tokens??metadata.context_tokens,8192),max_output_tokens:number(metadata.runtime?.max_output_tokens??metadata.max_output_tokens,2048),vision:Array.isArray(metadata.runtime?.capabilities)&&metadata.runtime.capabilities.includes('mm_images'),reasoning:Array.isArray(metadata.runtime?.effort_levels)&&metadata.runtime.effort_levels.length>0,tool_use:true});
+  const model=nativeModel({model_id:id,base_url:base,api_key:apiKey,protocol:'anthropic_messages',operations:['chat'],input_modalities:metadata.runtime?.capabilities?.includes('mm_images')?['text','image']:['text'],output_modalities:['text'],context_tokens:number(metadata.runtime?.max_input_tokens??metadata.context_tokens,8192),max_output_tokens:number(metadata.runtime?.max_output_tokens??metadata.max_output_tokens,2048),vision:Array.isArray(metadata.runtime?.capabilities)&&metadata.runtime.capabilities.includes('mm_images'),reasoning:Array.isArray(metadata.runtime?.effort_levels)&&metadata.runtime.effort_levels.length>0,tool_use:true});
   if(model&&!existing)found.set(id,model);
  };
  for(const [key,value] of Object.entries(environment))if(/^(ANTHROPIC_MODEL|ANTHROPIC_DEFAULT_.*_MODEL|ANTHROPIC_SMALL_FAST_MODEL|CLAUDE_CODE_SUBAGENT_MODEL|CLAUDE_CODE_AUTO_MODE_MODEL)$/u.test(key))add(value);

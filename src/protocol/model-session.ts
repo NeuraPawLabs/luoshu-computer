@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { idSchema, positive } from './wire-base.js';
-import { modelProtocolSchema } from './model-catalog.js';
+import { modelOperationSchema, modelProtocolSchema } from './model-catalog.js';
 
 const fingerprint = z.string().regex(/^sha256:[a-f0-9]{64}$/u);
 const key = z.string().regex(/^[A-Za-z0-9_-]{43}$/u);
@@ -9,6 +9,7 @@ const session = {session_id: idSchema};
 const route = {
   model_id: z.string().min(1).max(300),
   deployment_fingerprint: fingerprint,
+  operation: modelOperationSchema,
   client_protocol: modelProtocolSchema,
 };
 export const workerModelSelectionSchema = z.strictObject({worker_id: idSchema, ...route});
