@@ -175,9 +175,9 @@ export class WorkerClient {
     link.catalogRefresh=(async()=>{
       let inventory:ModelInventory|undefined;
       try {
-        const environment=process.env.OPENAI_BASE_URL||process.env.ANTHROPIC_BASE_URL
-          ?process.env
-          :await readDevelopmentEnvironment(userInfo().homedir).catch(()=>process.env);
+        const environment={...(await readDevelopmentEnvironment(userInfo().homedir).catch(()=>process.env)),
+          ...Object.fromEntries(['HOME','USERPROFILE','CODEX_HOME','PI_CODING_AGENT_DIR','CLAUDE_CONFIG_DIR','OPENCODE_CONFIG_DIR','XDG_CONFIG_HOME','XDG_CACHE_HOME','XDG_DATA_HOME','OPENAI_BASE_URL','OPENAI_API_KEY','ANTHROPIC_BASE_URL','ANTHROPIC_API_KEY','ANTHROPIC_AUTH_TOKEN']
+            .filter(key=>process.env[key]!==undefined).map(key=>[key,process.env[key]!]))};
         inventory=await discoverLocalModelProviders(environment,link.abort.signal);
       } catch {if(link.abort.signal.aborted)return;}
       if(!this.isCurrent(link))return;
