@@ -8,6 +8,8 @@ const ip = z.union([z.ipv4(), z.ipv6()]);
 const session = {session_id: idSchema};
 const route = {
   model_id: z.string().min(1).max(300),
+  canonical_id: z.string().min(1).max(300),
+  revision: z.string().min(1).max(300),
   deployment_fingerprint: fingerprint,
   operation: modelOperationSchema,
   client_protocol: modelProtocolSchema,

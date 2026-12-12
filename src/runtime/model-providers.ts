@@ -6,7 +6,7 @@ import {parse as parseJsonc} from 'jsonc-parser';
 import {deduplicateModelDescriptors,modelDescriptorSchema,type ModelDescriptor,type ModelModality,type ModelOperation,type ModelProtocol} from '../protocol/model-catalog.js';
 
 export type LocalModelRoute={base_url:string;api_key?:string;upstream_model_id:string};
-type Selection=Pick<ModelDescriptor,'model_id'|'deployment_fingerprint'>&{operation:ModelOperation;client_protocol:ModelProtocol};
+type Selection=Pick<ModelDescriptor,'model_id'|'canonical_id'|'revision'|'deployment_fingerprint'>&{operation:ModelOperation;client_protocol:ModelProtocol};
 
 type NativeModel={
  model_id:string;
@@ -174,7 +174,7 @@ function inventoryFromNative(models:readonly NativeModel[]):ModelInventory {
  }
  const catalog=deduplicateModelDescriptors(reports).slice(0,256);
  return {models:catalog,route:(selected:Selection)=>{
-  const found=catalog.find(model=>model.model_id===selected.model_id&&model.deployment_fingerprint===selected.deployment_fingerprint);
+  const found=catalog.find(model=>model.model_id===selected.model_id&&model.canonical_id===selected.canonical_id&&model.revision===selected.revision&&model.deployment_fingerprint===selected.deployment_fingerprint);
   return found&&found.operations.includes(selected.operation)&&found.protocols.includes(selected.client_protocol)
    ?routes.get(`${found.deployment_fingerprint}:${selected.operation}:${selected.client_protocol}`):undefined;
  }};

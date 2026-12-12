@@ -32,6 +32,8 @@ test('discovers native Codex and Pi catalogs without exposing credentials',async
   expect(pi.limits.context_tokens).toBe(32768);
   expect(pi.limits.max_output_tokens).toBe(4096);
   expect(inventory.route({...pi,operation:'chat',client_protocol:'openai_chat_completions'})?.base_url).toBe('http://127.0.0.1:9000/v1');
+  expect(inventory.route({...pi,canonical_id:'wrong',operation:'chat',client_protocol:'openai_chat_completions'})).toBeUndefined();
+  expect(inventory.route({...pi,revision:'wrong',operation:'chat',client_protocol:'openai_chat_completions'})).toBeUndefined();
  } finally {await rm(home,{recursive:true,force:true});}
 });
 
