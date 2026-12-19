@@ -91,6 +91,40 @@ test('reads the active Pi branch and validates resumption against its project', 
   await expect(sessions.savedHistory('pi', '/workspace/other', 'pi-1')).rejects.toThrow(/session/i);
 });
 
+test('lists Claude Code sessions from the project JSONL store and reads the active branch', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'luoshu-claude-history-'));
+  const projectDir = join(root, '.claude', 'projects', '-workspace-project');
+  await mkdir(projectDir, { recursive: true });
+  const sessionId = '11111111-1111-4111-8111-111111111111';
+  const entry = (type: string, uuid: string, parentUuid: string | null, content: string | Array<{type:string;text:string}>) => JSON.stringify({
+    type, uuid, parentUuid, sessionId, cwd: '/workspace/project', timestamp: '2026-01-02T03:04:06.000Z',
+    message: { role: type, content },
+  });
+  await writeFile(join(projectDir, sessionId + '.jsonl'), [
+    JSON.stringify({ type: 'mode', mode: 'normal', sessionId }),
+    entry('user', 'u1', null, 'first'),
+    entry('assistant', 'a1', 'u1', [{ type: 'text', text: 'first answer' }]),
+    entry('user', 'u2', 'u1', 'active question'),
+    entry('assistant', 'a2', 'u2', [{ type: 'text', text: 'active answer' }]),
+  ].join('\n'));
+
+  const sessions = new DevelopmentAgentSessions({ environment: { HOME: root } });
+  await expect(sessions.list('claude_code', '/workspace/project')).resolves.toMatchObject({
+    sessions: [{ id: sessionId, agent: 'claude_code', cwd: '/workspace/project', title: 'first' }],
+    truncated: false,
+  });
+  await expect(sessions.hasSavedSession('claude_code', '/workspace/project', sessionId)).resolves.toBe(true);
+  await expect(sessions.savedHistory('claude_code', '/workspace/project', sessionId)).resolves.toMatchObject({
+    engine_session_id: sessionId,
+    messages: [
+      { id: 'u1', role: 'user', text: 'first' },
+      { id: 'u2', role: 'user', text: 'active question' },
+      { id: 'a2', role: 'assistant', text: 'active answer' },
+    ],
+  });
+  await expect(sessions.hasSavedSession('claude_code', '/workspace/other', sessionId)).resolves.toBe(false);
+});
+
 test('returns an empty list when an Agent has no native session store', async () => {
   const sessions = new DevelopmentAgentSessions({ codexHome: '/missing/codex', opencodeDataDir: '/missing/opencode' });
   await expect(sessions.list('codex', '/workspace/project')).resolves.toMatchObject({ sessions: [], truncated: false });

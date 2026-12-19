@@ -51,7 +51,7 @@ export class DevelopmentSessions {
     agentIdSchema.parse(command.agent);
     const paths=await this.options.loadAgentPaths?.()??this.paths;
     const executable = await resolveDevelopmentAgent(command.agent, paths, command.cwd, environment);
-    const args = command.agent === 'codex' ? ['resume', command.engine_session_id] : ['--session', command.engine_session_id];
+    const args = command.agent === 'codex' ? ['resume', command.engine_session_id] : command.agent === 'claude_code' ? ['--resume', command.engine_session_id] : ['--session', command.engine_session_id];
     const gitEnv=this.gitSshCommand?{GIT_SSH_COMMAND:this.gitSshCommand,GIT_SSH_VARIANT:'ssh'}:{};
     if(command.agent==='codex'&&this.gitSshCommand)args.push('-c','sandbox_workspace_write.network_access=true',...Object.entries(gitEnv).flatMap(([key,value])=>['-c',`shell_environment_policy.set.${key}=${JSON.stringify(value)}`]));
     const history=new DevelopmentAgentSessions({...this.options,cwd:command.cwd,environment});

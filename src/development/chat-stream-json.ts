@@ -38,7 +38,7 @@ export function runStreamJsonChat(context:ChatAgentContext,kind:Kind):ChatNative
  return {run:async()=>{
   try{
    const args=kind==='pi'?['--mode','rpc',...(context.nativeSessionId?['--session',context.nativeSessionId]:['--no-session']),...(context.model?['--model',context.model.modelId]:[])] :
-    ['-p','--output-format','stream-json','--input-format','stream-json','--dangerously-skip-permissions','--session-id',context.nativeSessionId??context.id,
+    ['-p','--output-format','stream-json','--input-format','stream-json','--dangerously-skip-permissions',...(context.nativeSessionId?['--resume',context.nativeSessionId]:['--session-id',context.id]),
       ...(context.model?['--model',context.model.modelId]:[])];
    const env=context.model?{...context.environment,
     ...(kind==='claude_code'?{ANTHROPIC_BASE_URL:`${context.model.origin}/v1`,ANTHROPIC_API_KEY:context.model.token}:{OPENAI_BASE_URL:`${context.model.origin}/v1`,OPENAI_API_KEY:context.model.token}),
