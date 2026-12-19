@@ -48,6 +48,7 @@ export function runStreamJsonChat(context:ChatAgentContext,kind:Kind):ChatNative
    child.once('close',()=>{if(!finished&&!stopSignal.signal.aborted){context.publish({status:'failed',error:'Agent exited before confirming the turn.'});done.resolve();}});
    child.stdin.write(kind==='pi'?JSON.stringify({type:'prompt',message:context.prompt})+'\n':JSON.stringify({type:'user',message:{role:'user',content:context.prompt}})+'\n');submitted=true;
    await done.promise;
+   if(!stopSignal.signal.aborted)await stop();
   }catch(error){if(!stopSignal.signal.aborted)context.publish({status:'failed',error:error instanceof Error?error.message:'Agent failed'});}
  },respond:async()=>{child?.stdin.write(JSON.stringify({type:'permission_response',decision:'allow_once'})+'\n');},stop};
 }

@@ -17,6 +17,10 @@ export class NativeUnitRegistry {
   worker_id TEXT PRIMARY KEY,unit_name TEXT NOT NULL UNIQUE,owner_token TEXT NOT NULL,
   owner_json TEXT NOT NULL,phase TEXT NOT NULL,runtime_json TEXT);`);}
  private row(worker:string){return this.db.prepare('SELECT * FROM native_systemd_units WHERE worker_id=?').get(worker) as Row|undefined;}
+ async quiesceAll():Promise<void> {
+  const workers=this.db.prepare('SELECT worker_id FROM native_systemd_units ORDER BY worker_id').all() as Array<{worker_id:string}>;
+  for(const {worker_id} of workers)await this.quiesce(worker_id);
+ }
  async quiesce(worker:string):Promise<void>{
   const previous=this.row(worker);
   if(previous){

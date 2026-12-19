@@ -50,6 +50,7 @@ export async function runComputerDaemon({paths, signal}: {paths: ComputerPaths; 
       modelProxy: (id,task,signal,agent) => client!.modelProxy(id,task,signal,agent),
     });
     chat = workspace;
+    await workspace.recoverNativeUnits();
     assistant = new AssistantEngineRuntime({
       stateDir: paths.state,
       deviceId: config.worker_id,

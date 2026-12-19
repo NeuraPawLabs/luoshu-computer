@@ -72,6 +72,10 @@ export class DevelopmentChat {
     return this.journal.units.acquire(owner);
   }
 
+  async recoverNativeUnits():Promise<void> {
+    await this.journal.units.quiesceAll();
+  }
+
   acquireTerminalWriter(session:DevelopmentSession):()=>void {
     if (this.closing) throw new ChatRequestError('The development Worker is shutting down.');
     const {cwd,agent,engine_session_id:id}=session;
@@ -253,6 +257,8 @@ export class DevelopmentChat {
     if (queuedReplay) return queuedReplay;
     if (this.active.size>=(this.options.maxTurns??16)) throw new ChatRequestError('Development chat capacity is full.');
     const prior=this.threads.get(command.chat_id);
+    try { await this.journal.units.quiesce(command.chat_id); }
+    catch (error) { throw new ChatRequestError(errorText(error)); }
     let admission:ReturnType<ChatJournal['admit']>;
     try {
       admission=this.journal.admit(command,verifiedSessionId,nativeSessionId=>{
