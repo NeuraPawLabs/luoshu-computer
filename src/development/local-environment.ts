@@ -11,9 +11,11 @@ const marker='\0luoshu-environment\0';
 
 export async function managedDevelopmentEnvironment(stateDir:string,environment:NodeJS.ProcessEnv):Promise<NodeJS.ProcessEnv> {
   const root=resolve(stateDir,'managed-agents');
-  const paths=[root,resolve(root,'codex'),resolve(root,'pi'),resolve(root,'claude-code'),resolve(root,'opencode'),resolve(root,'xdg-data')];
+  const paths=[root,resolve(root,'codex'),resolve(root,'pi'),resolve(root,'claude-code'),resolve(root,'opencode'),resolve(root,'xdg-config'),resolve(root,'xdg-data'),resolve(root,'xdg-cache')];
   await Promise.all(paths.map(async path=>{await mkdir(path,{recursive:true,mode:0o700});await chmod(path,0o700);}));
-  return {...environment,HOME:root,CODEX_HOME:resolve(root,'codex'),PI_CODING_AGENT_DIR:resolve(root,'pi'),PI_CODING_AGENT_SESSION_DIR:resolve(root,'pi','sessions'),CLAUDE_CONFIG_DIR:resolve(root,'claude-code'),OPENCODE_DATA_DIR:resolve(root,'opencode'),XDG_DATA_HOME:resolve(root,'xdg-data')};
+  const isolated={...environment};
+  for(const key of ['OPENAI_API_KEY','ANTHROPIC_API_KEY','CLAUDE_CODE_OAUTH_TOKEN','GOOGLE_API_KEY','GEMINI_API_KEY','AWS_ACCESS_KEY_ID','AWS_SECRET_ACCESS_KEY','AWS_SESSION_TOKEN'])delete isolated[key];
+  return {...isolated,HOME:root,CODEX_HOME:resolve(root,'codex'),PI_CODING_AGENT_DIR:resolve(root,'pi'),PI_CODING_AGENT_SESSION_DIR:resolve(root,'pi','sessions'),CLAUDE_CONFIG_DIR:resolve(root,'claude-code'),OPENCODE_DATA_DIR:resolve(root,'opencode'),XDG_CONFIG_HOME:resolve(root,'xdg-config'),XDG_DATA_HOME:resolve(root,'xdg-data'),XDG_CACHE_HOME:resolve(root,'xdg-cache')};
 }
 
 export class DevelopmentEnvironmentError extends Error {}
