@@ -174,6 +174,9 @@ export class CodexAppServerClient {
  resumeNativeThread(params:NativeModelOptions&{cwd:string;threadId:string}){
   return this.request<unknown>('thread/resume',params).then(value=>this.nativeThreadIdentity(value,params.cwd));
  }
+ forkNativeThread(params:NativeModelOptions&{cwd:string;threadId:string}){
+  return this.request<unknown>('thread/fork',params).then(value=>this.nativeThreadIdentity(value,params.cwd));
+ }
  private nativeThreadIdentity(value:unknown,cwd:string){
   const parsed=z.object({thread:z.object({id:z.string().min(1),sessionId:z.string().optional(),name:z.string().nullable().optional()}).passthrough(),cwd:z.string()}).passthrough().safeParse(value);
   if(!parsed.success||parsed.data.cwd!==cwd)throw Object.assign(Error('Invalid Codex native thread response'),{code:'CODEX_RPC_PROTOCOL_ERROR'});

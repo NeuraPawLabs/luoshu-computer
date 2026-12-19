@@ -302,7 +302,7 @@ export class DevelopmentChat {
       if (next.reply) next.reply=chatText(next.reply,128*1024);
       if (next.progress) next.progress=chatText(next.progress,16*1024);
       if (next.error) next.error=chatText(next.error,2048);
-      this.journal.save(next,command.chat_id,files);
+      this.journal.save(next,command.chat_id,files,active.turn.native_session_id);
       active.turn=next;
     };
     const assertCurrent=()=>{

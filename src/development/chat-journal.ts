@@ -249,11 +249,12 @@ export class ChatJournal {
   private turnFingerprint(command:ChatStart):string {
     return digest([command.chat_id,command.path,command.agent,command.text,command.native_session_id??null,command.input_kind??'message']);
   }
-  save(turn:ChatTurn,chatId:string,files?:CapturedChatFile[]):void {
+  save(turn:ChatTurn,chatId:string,files?:CapturedChatFile[],expectedNativeSessionId?:string):void {
     this.db.transaction(()=>{
       if (turn.native_session_id) {
+        const expected=expectedNativeSessionId??turn.native_session_id;
         const attached=this.db.prepare('UPDATE chat_threads SET native_session_id=? WHERE id=? AND (native_session_id IS NULL OR native_session_id=?)')
-          .run(turn.native_session_id,chatId,turn.native_session_id);
+          .run(turn.native_session_id,chatId,expected);
         if (attached.changes!==1) throw Error('Native chat session changed during execution');
       }
       const updated=this.db.prepare('UPDATE chat_turns SET status=?,snapshot=? WHERE id=? AND owner=?')

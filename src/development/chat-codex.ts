@@ -16,6 +16,10 @@ const changedFiles=z.object({type:z.literal('fileChange'),status:z.literal('comp
 const completion=z.object({id:z.string(),items:z.array(z.unknown()).optional()});
 const nativeId=z.string().uuid();
 const clientInfo={name:'luoshu-development',version:COMPUTER_VERSION};
+const providerResumeConflict=(error:unknown):boolean=>{
+ const message=error instanceof Error?error.message:String(error);
+ return /model provider|provider .*no longer configured/iu.test(message);
+};
 
 export function runCodexChat(context:ChatAgentContext):ChatNativeAgent {
   const done=chatLatch();
@@ -159,11 +163,21 @@ export function runCodexChat(context:ChatAgentContext):ChatNativeAgent {
         await client.initialize({clientInfo,capabilities:{experimentalApi:true}});
         context.assertCurrent();
         if(context.inputKind==='native_command')throw Error('Codex App Server does not expose this TUI slash command.');
-        const thread=context.nativeSessionId?
-          await client.resumeNativeThread({cwd:context.cwd,threadId:context.nativeSessionId,...modelOptions}):
-          await client.startNativeThread({cwd:context.cwd,serviceName:'luoshu-development',...modelOptions});
+        let thread;
+        let forked=false;
+        if (context.nativeSessionId) {
+          try {
+            thread=await client.resumeNativeThread({cwd:context.cwd,threadId:context.nativeSessionId,...modelOptions});
+          } catch (error) {
+            if (!providerResumeConflict(error)) throw error;
+            thread=await client.forkNativeThread({cwd:context.cwd,threadId:context.nativeSessionId,...modelOptions});
+            forked=true;
+          }
+        } else {
+          thread=await client.startNativeThread({cwd:context.cwd,serviceName:'luoshu-development',...modelOptions});
+        }
         threadId=nativeId.parse(thread.id);
-        if (context.nativeSessionId&&context.nativeSessionId!==threadId) throw Error('Codex resumed another native thread');
+        if (context.nativeSessionId&&!forked&&context.nativeSessionId!==threadId) throw Error('Codex resumed another native thread');
         context.publish({native_session_id:threadId});
         if(thread.name?.trim())context.publish({title:chatText(thread.name,1000)});
         context.assertCurrent();
