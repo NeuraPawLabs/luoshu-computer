@@ -1,6 +1,6 @@
 import Database from 'better-sqlite3';
 import { expect, test } from 'vitest';
-import { mkdir, mkdtemp } from 'node:fs/promises';
+import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { DevelopmentAgentSessions } from '../../src/development/agent-sessions.js';
@@ -40,6 +40,55 @@ test('lists OpenCode sessions for the selected directory from the native databas
     sessions: [{ id: 'ses_project', agent: 'opencode', cwd: '/workspace/project', title: 'Review changes', created_at: 100000, updated_at: 200000 }],
     truncated: false,
   });
+});
+
+test('lists Pi sessions from the project-scoped JSONL store', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'luoshu-pi-sessions-'));
+  const sessionDir = join(root, '.pi', 'agent', 'sessions', '--workspace-project--');
+  await mkdir(sessionDir, { recursive: true });
+  await writeFile(join(sessionDir, '2026-01-02T03-04-05-000Z_pi-1.jsonl'), [
+    JSON.stringify({ type: 'session', version: 3, id: 'pi-1', timestamp: '2026-01-02T03:04:05.000Z', cwd: '/workspace/project' }),
+    JSON.stringify({ type: 'message', id: 'u1', parentId: null, timestamp: '2026-01-02T03:04:06.000Z', message: { role: 'user', content: 'Fix the Pi session' } }),
+    JSON.stringify({ type: 'session_info', id: 'i1', parentId: 'u1', timestamp: '2026-01-02T03:04:07.000Z', name: 'Pi repair' }),
+  ].join('\n'));
+
+  const sessions = new DevelopmentAgentSessions({ environment: { HOME: root } });
+  await expect(sessions.list('pi', '/workspace/project')).resolves.toMatchObject({
+    action: 'sessions',
+    path: '/workspace/project',
+    sessions: [{ id: 'pi-1', agent: 'pi', cwd: '/workspace/project', title: 'Pi repair', created_at: 1767323045000, updated_at: 1767323046000 }],
+    truncated: false,
+  });
+});
+
+test('reads the active Pi branch and validates resumption against its project', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'luoshu-pi-history-'));
+  const sessionDir = join(root, '.pi', 'agent', 'sessions', '--workspace-project--');
+  await mkdir(sessionDir, { recursive: true });
+  const file = join(sessionDir, '2026-01-02T03-04-05-000Z_pi-1.jsonl');
+  const entry = (id: string, parentId: string | null, role: string, content: string) => JSON.stringify({
+    type: 'message', id, parentId, timestamp: '2026-01-02T03:04:06.000Z', message: { role, content },
+  });
+  await writeFile(file, [
+    JSON.stringify({ type: 'session', version: 3, id: 'pi-1', timestamp: '2026-01-02T03:04:05.000Z', cwd: '/workspace/project' }),
+    entry('u1', null, 'user', 'first'),
+    entry('a1', 'u1', 'assistant', 'first answer'),
+    entry('u2', 'u1', 'user', 'active question'),
+    entry('a2', 'u2', 'assistant', 'active answer'),
+  ].join('\n'));
+
+  const sessions = new DevelopmentAgentSessions({ environment: { HOME: root } });
+  await expect(sessions.hasSavedSession('pi', '/workspace/project', 'pi-1')).resolves.toBe(true);
+  await expect(sessions.savedHistory('pi', '/workspace/project', 'pi-1')).resolves.toMatchObject({
+    engine_session_id: 'pi-1',
+    messages: [
+      { id: 'u1', role: 'user', text: 'first' },
+      { id: 'u2', role: 'user', text: 'active question' },
+      { id: 'a2', role: 'assistant', text: 'active answer' },
+    ],
+  });
+  await expect(sessions.hasSavedSession('pi', '/workspace/other', 'pi-1')).resolves.toBe(false);
+  await expect(sessions.savedHistory('pi', '/workspace/other', 'pi-1')).rejects.toThrow(/session/i);
 });
 
 test('returns an empty list when an Agent has no native session store', async () => {

@@ -22,7 +22,7 @@ async function fixture(options:{assertAuthorized?:()=>void}={}) {
   const respond = vi.fn(async () => {});
   const stop = vi.fn(async () => {});
   const connect = () => new DevelopmentChat({stateDir:join(root,'state'), binding, agentPaths:{codex:'/usr/bin/true',opencode:'/missing'},
-    loadEnvironment:async () => ({PATH:'/usr/bin:/bin',CODEX_HOME:codexHome,OPENCODE_DATA_DIR:opencodeDataDir}),
+    loadEnvironment:async () => ({PATH:'/usr/bin:/bin',HOME:root,PI_CODING_AGENT_DIR:join(root,'pi-agent'),CODEX_HOME:codexHome,OPENCODE_DATA_DIR:opencodeDataDir}),
     assertAuthorized:options.assertAuthorized,native:context=>{
       contexts.push(context);
       return {run:async()=>{await new Promise<void>(resolve=>{

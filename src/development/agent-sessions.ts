@@ -2,7 +2,7 @@ import Database from 'better-sqlite3';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { open, readdir, stat } from 'node:fs/promises';
+import { open, readdir, readFile, stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import {developmentAgentSessionSummarySchema, type AgentId, type DevelopmentHistory, type DevelopmentHistoryCursor, type DevelopmentHistoryMessage, type DevelopmentResult} from '../protocol/index.js';
@@ -59,6 +59,7 @@ export interface DevelopmentAgentSessionOptions {
   cwd?: string;
   codexHome?: string;
   opencodeDataDir?: string;
+  piSessionDir?: string;
 }
 
 type AgentSessionSummary = Extract<DevelopmentResult, { action: 'sessions' }>['sessions'][number];
@@ -98,9 +99,31 @@ const title = (value: unknown, fallback: string): string => {
   return (text || fallback).slice(0, 1000);
 };
 
+type PiSessionEntry = Record<string, any>;
+type PiSessionInfo = AgentSessionSummary & {file:string;entries?:PiSessionEntry[]};
+
+const piSessionDirectoryName = (cwd:string) => {
+  const withoutRoot=cwd.startsWith('/')||cwd.startsWith('\\')?cwd.slice(1):cwd;
+  return `--${withoutRoot.replaceAll('/','-').replaceAll('\\','-').replaceAll(':','-')}--`;
+};
+const piTime = (value:unknown):number => {
+  if (typeof value === 'string') {
+    const parsed=Date.parse(value);
+    return Number.isFinite(parsed)?parsed:0;
+  }
+  return milliseconds(value);
+};
+const piMessageText = (message:PiSessionEntry):string => {
+  if (typeof message.content === 'string') return message.content;
+  if (!Array.isArray(message.content)) return '';
+  return message.content.flatMap((part:PiSessionEntry)=>part?.type==='text'&&typeof part.text==='string'?[part.text]:[]).join('\n');
+};
+
 export class DevelopmentAgentSessions {
   private readonly codexHome: string;
   private readonly openCodeDb: string;
+  private readonly piSessionsDir: string;
+  private readonly customPiSessionsDir: boolean;
 
   constructor(options: DevelopmentAgentSessionOptions = {}) {
     const env=options.environment??process.env;
@@ -109,10 +132,14 @@ export class DevelopmentAgentSessions {
     this.codexHome=resolve(cwd,options.codexHome??(env.CODEX_HOME||join(home,'.codex')));
     const openCodeData=options.opencodeDataDir??(env.OPENCODE_DATA_DIR||join(env.XDG_DATA_HOME||join(home,'.local','share'),'opencode'));
     this.openCodeDb=resolve(cwd,options.opencodeDataDir?join(openCodeData,'opencode.db'):env.OPENCODE_DB||join(openCodeData,'opencode.db'));
+    const piAgentDir=env.PI_CODING_AGENT_DIR||join(home,'.pi','agent');
+    const configuredPiSessions=options.piSessionDir??env.PI_CODING_AGENT_SESSION_DIR;
+    this.customPiSessionsDir=configuredPiSessions!==undefined;
+    this.piSessionsDir=resolve(cwd,configuredPiSessions??join(piAgentDir,'sessions'));
   }
 
   async list(agent: AgentId, cwd: string): Promise<Extract<DevelopmentResult, { action: 'sessions' }>> {
-    const result = agent==='codex' ? await this.listCodex(cwd) : agent==='opencode' ? await this.listOpenCode(cwd) : {sessions:[],truncated:false};
+    const result = agent==='codex' ? await this.listCodex(cwd) : agent==='opencode' ? await this.listOpenCode(cwd) : agent==='pi' ? await this.listPi(cwd) : {sessions:[],truncated:false};
     return {action: 'sessions', path: cwd, ...result};
   }
 
@@ -125,19 +152,19 @@ export class DevelopmentAgentSessions {
   }
 
   private async listAgents(cwd?:string,limit=SESSION_LIST_LIMIT):Promise<SessionList> {
-    const [codex, opencode] = await Promise.all([this.listCodex(cwd,limit), this.listOpenCode(cwd,limit)]);
-    const sessions = [...codex.sessions, ...opencode.sessions].sort(sessionOrder);
-    return {sessions: sessions.slice(0,limit), truncated:sessions.length>limit||codex.truncated||opencode.truncated};
+    const [codex, opencode, pi] = await Promise.all([this.listCodex(cwd,limit), this.listOpenCode(cwd,limit), this.listPi(cwd,limit)]);
+    const sessions = [...codex.sessions, ...opencode.sessions, ...pi.sessions].sort(sessionOrder);
+    return {sessions: sessions.slice(0,limit), truncated:sessions.length>limit||codex.truncated||opencode.truncated||pi.truncated};
   }
 
   async history(agent: AgentId, cwd: string, id: string, cursor?:DevelopmentHistoryCursor):Promise<DevelopmentHistory> {
-    if(agent==='pi'||agent==='claude_code')return new AgentHistory().result(id,cursor);
-    const history = agent === 'codex' ? await this.codexHistory(cwd, id) : this.openCodeHistory(cwd, id);
+    const history = agent === 'codex' ? await this.codexHistory(cwd, id) : agent === 'opencode' ? this.openCodeHistory(cwd, id) : agent === 'pi' ? await this.piHistory(cwd,id) : new AgentHistory();
     return history.result(id,cursor);
   }
 
   async hasSavedSession(agent:AgentId,cwd:string,id:string):Promise<boolean> {
-    if(agent==='pi'||agent==='claude_code')return false;
+    if(agent==='pi')return Boolean(await this.piSession(cwd,id));
+    if(agent==='claude_code')return false;
     if (agent==='codex') return Boolean(await this.savedCodexSession(cwd,id));
     let db:Database.Database|undefined;
     try {
@@ -148,7 +175,8 @@ export class DevelopmentAgentSessions {
   }
 
   async savedHistory(agent:AgentId,cwd:string,id:string,copies?:HistoryCopies):Promise<DevelopmentHistory> {
-    if(agent==='pi'||agent==='claude_code')return new AgentHistory().result(id);
+    if(agent==='pi')return (await this.piHistory(cwd,id,copies)).result(id);
+    if(agent==='claude_code')return new AgentHistory().result(id);
     if (agent==='opencode') return this.openCodeHistory(cwd,id,copies).result(id);
     const session=await this.savedCodexSession(cwd,id);
     if (!session) throw unavailableSession();
@@ -184,6 +212,124 @@ export class DevelopmentAgentSessions {
         })();
       }).immediate();
     } finally {destination?.close();source.close();}
+  }
+
+  private async piFilesInDirectory(directory:string):Promise<string[]> {
+    try {
+      const entries=await readdir(directory);
+      return (await Promise.all(entries.filter(name=>name.endsWith('.jsonl')).map(async name=>{
+        const file=join(directory,name);
+        return (await stat(file).then(value=>value.isFile(),()=>false))?file:undefined;
+      }))).filter((file):file is string=>file!==undefined);
+    } catch { return []; }
+  }
+
+  private async piSessionFiles(cwd?:string):Promise<string[]> {
+    if (this.customPiSessionsDir || cwd!==undefined) {
+      const directory=cwd===undefined?this.piSessionsDir:join(this.piSessionsDir,piSessionDirectoryName(resolve(cwd)));
+      return this.piFilesInDirectory(directory);
+    }
+    try {
+      const entries=await readdir(this.piSessionsDir,{withFileTypes:true});
+      const direct=entries.filter(entry=>entry.isFile()&&entry.name.endsWith('.jsonl')).map(entry=>join(this.piSessionsDir,entry.name));
+      const directories=entries.filter(entry=>entry.isDirectory()||entry.isSymbolicLink()).map(entry=>join(this.piSessionsDir,entry.name));
+      const nested=(await Promise.all(directories.map(directory=>this.piFilesInDirectory(directory)))).flat();
+      return [...direct,...nested];
+    } catch { return []; }
+  }
+
+  private async readPiSession(file:string,includeEntries=false):Promise<PiSessionInfo|undefined> {
+    let raw:string;
+    try { raw=await readFile(file,'utf8'); } catch { return; }
+    let header:PiSessionEntry|undefined;
+    let name:string|undefined;
+    let firstUser:string|undefined;
+    let updated=0;
+    const entries:PiSessionEntry[]=[];
+    for (const line of raw.split(/\r?\n/u)) {
+      const entry=parseRecord(line);
+      if (!entry) continue;
+      if (!header) {
+        if (entry.type!=='session'||typeof entry.id!=='string'||typeof entry.cwd!=='string') return;
+        header=entry;
+        continue;
+      }
+      if (includeEntries) entries.push(entry);
+      if (entry.type==='session_info') name=typeof entry.name==='string'?entry.name:undefined;
+      if (entry.type!=='message'||!entry.message||typeof entry.message!=='object'||Array.isArray(entry.message)) continue;
+      const message=entry.message as PiSessionEntry;
+      const role=message.role;
+      const text=piMessageText(message);
+      const at=piTime(message.timestamp??entry.timestamp);
+      if ((role==='user'||role==='assistant')&&at>updated) updated=at;
+      if (!firstUser&&role==='user'&&text.trim()) firstUser=text;
+    }
+    if (!header) return;
+    const fileTime=await stat(file).then(value=>Math.round(value.mtimeMs),()=>0);
+    const created=piTime(header.timestamp)||fileTime;
+    const parsed=developmentAgentSessionSummarySchema.safeParse({
+      id:header.id,agent:'pi',cwd:header.cwd,title:title(name??firstUser,'Pi Session'),
+      created_at:created,updated_at:updated||created||fileTime,
+    });
+    if (!parsed.success) return;
+    return {...parsed.data,file,...(includeEntries?{entries}: {})};
+  }
+
+  private async piSession(cwd:string,id:string):Promise<PiSessionInfo|undefined> {
+    const expected=resolve(cwd);
+    for (const file of await this.piSessionFiles(cwd)) {
+      const session=await this.readPiSession(file);
+      if (session?.id===id&&resolve(session.cwd)===expected) return session;
+    }
+  }
+
+  private async piHistory(cwd:string,id:string,copies?:HistoryCopies):Promise<AgentHistory> {
+    const session=await this.piSession(cwd,id);
+    if (!session) throw unavailableSession();
+    const full=await this.readPiSession(session.file,true);
+    if (!full?.entries) throw unavailableSession();
+    const byId=new Map<string,PiSessionEntry>();
+    for (const entry of full.entries) if (typeof entry.id==='string') byId.set(entry.id,entry);
+    const leaf=[...full.entries].reverse().find(entry=>typeof entry.id==='string');
+    const active:PiSessionEntry[]=[];
+    if (leaf) {
+      const seen=new Set<string>();
+      let current:PiSessionEntry|undefined=leaf;
+      while (current&&typeof current.id==='string'&&!seen.has(current.id)) {
+        seen.add(current.id);
+        active.push(current);
+        current=typeof current.parentId==='string'?byId.get(current.parentId):undefined;
+      }
+      active.reverse();
+    } else active.push(...full.entries);
+    const history=new AgentHistory();
+    for (const [index,entry] of active.entries()) {
+      if (entry.type!=='message'||!entry.message||typeof entry.message!=='object'||Array.isArray(entry.message)) continue;
+      const message=entry.message as PiSessionEntry;
+      const role=message.role;
+      const text=piMessageText(message);
+      if (role!=='user'&&role!=='assistant'||!text) continue;
+      const idValue=typeof entry.id==='string'?entry.id:`pi-${index}`;
+      if (isHistoryCopy(copies,typeof entry.id==='string'?entry.id:undefined,role,text)) continue;
+      history.append(idValue,role,text,piTime(message.timestamp??entry.timestamp),copies?.has(idValue)?idValue:undefined);
+    }
+    return history;
+  }
+
+  private async listPi(cwd?:string,limit=SESSION_LIST_LIMIT):Promise<SessionList> {
+    const expected=cwd===undefined?undefined:resolve(cwd);
+    const files=await this.piSessionFiles(cwd);
+    const sessions:AgentSessionSummary[]=[];
+    const seen=new Set<string>();
+    for (const file of files) {
+      const session=await this.readPiSession(file);
+      if (!session||expected!==undefined&&resolve(session.cwd)!==expected||seen.has(session.id)) continue;
+      seen.add(session.id);
+      const {file:_,entries:__,...summary}=session;
+      sessions.push(summary);
+    }
+    sessions.sort(sessionOrder);
+    return {sessions:sessions.slice(0,limit),truncated:files.length>limit||sessions.length>limit};
   }
 
   private async savedCodexSession(cwd:string,id:string):Promise<{rollout_path?:string}|undefined> {
