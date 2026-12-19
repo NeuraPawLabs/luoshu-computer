@@ -18,7 +18,7 @@ luoshu-computer doctor
 
 Get a registration code from **Devices → Add device**. Once the device is online, select it to open the development workspace. The installer needs curl, OpenSSL with Ed25519 support, Python 3, tar and flock; Node.js is bundled in the release. No GitHub login or user-managed signing key is needed.
 
-`uninstall` removes the local Worker registration and credentials together with the service and program files. Use `setup --replace` when a new pairing code must replace an existing local registration.
+`uninstall` removes the local Worker registration, credentials, service, program files, historical versions and all other files under `~/.local/share/luoshu-computer`. Use `setup --replace` when a new pairing code must replace an existing local registration.
 
 ## Local model catalog
 

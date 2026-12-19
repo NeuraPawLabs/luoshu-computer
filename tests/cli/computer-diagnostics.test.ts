@@ -36,20 +36,24 @@ test('doctor reports Agents from the current environment report', async () => {
 
 const uninstallPaths=resolveComputerPaths('/home/test');
 
-test('uninstall skips a missing Worker unit and removes local state', async () => {
-  const removed:string[]=[],commands:string[][]=[];
+test('uninstall skips a missing Worker unit and removes the complete local installation', async () => {
+  const removed:Array<{path:string;recursive?:boolean}>=[],commands:string[][]=[];
   const run=async (_program:string,args:string[])=>{
     commands.push(args);
     if(args[1]==='show')return args.at(-1)==='luoshu-computer.service'?'LoadState=not-found\nActiveState=inactive':'LoadState=loaded\nActiveState=active';
     if(args.at(-1)==='luoshu-computer.service')throw Error('Unit file luoshu-computer.service does not exist');
     return '';
   };
-  const options={paths:uninstallPaths,run,remove:async(path:string)=>{removed.push(path);}};
+  const options={paths:uninstallPaths,run,remove:async(path:string,recursive?:boolean)=>{removed.push({path,recursive});}};
   await uninstallComputer(options);
   expect(commands).not.toContainEqual(['--user','disable','--now','luoshu-computer.service']);
-  expect(removed).toEqual([uninstallPaths.service,uninstallPaths.executable,uninstallPaths.state]);
+  expect(removed).toEqual([
+    {path:uninstallPaths.service,recursive:undefined},
+    {path:uninstallPaths.executable,recursive:undefined},
+    {path:uninstallPaths.root,recursive:true},
+  ]);
   await uninstallComputer({...options,purge:true});
-  expect(removed.filter(path=>path===uninstallPaths.state)).toHaveLength(2);
+  expect(removed.filter(entry=>entry.path===uninstallPaths.root&&entry.recursive===true)).toHaveLength(2);
 });
 
 test('uninstall reports real service control errors before removing files',async()=>{
