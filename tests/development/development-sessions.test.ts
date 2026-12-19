@@ -3,7 +3,7 @@ import Database from 'better-sqlite3';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { DevelopmentSessions } from '../../src/development/sessions.js';
+import { DevelopmentSessions, resolveDevelopmentAgent } from '../../src/development/sessions.js';
 
 function seedCodexSession(codexHome:string,cwd:string,id='native-fixture') {
   const db=new Database(join(codexHome,'state_1.sqlite'));
@@ -12,6 +12,15 @@ function seedCodexSession(codexHome:string,cwd:string,id='native-fixture') {
     db.prepare('INSERT INTO threads VALUES (?, ?, NULL, 0)').run(id,cwd);
   } finally {db.close();}
 }
+
+test('resolves Claude Code through its claude executable name', async () => {
+  const root=await mkdtemp(join(tmpdir(),'luoshu-claude-resolution-'));
+  const bin=join(root,'bin');
+  await mkdir(bin);
+  await writeFile(join(bin,'claude'),'#!/bin/sh\necho 2.1.296\n',{mode:0o700});
+  await expect(resolveDevelopmentAgent('claude_code',{},root,{PATH:bin})).resolves.toBe(join(bin,'claude'));
+  await rm(root,{recursive:true,force:true});
+});
 
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), 'luoshu-development-pty-')); const executable = join(root, 'codex-fixture');

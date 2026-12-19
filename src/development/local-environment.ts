@@ -13,8 +13,9 @@ export class DevelopmentEnvironmentError extends Error {}
 
 export async function findLocalExecutable(name:string,cwd:string,environment:NodeJS.ProcessEnv):Promise<string|undefined> {
   if(environment.PATH===undefined)return undefined;
+  const executable=name==='claude_code'?'claude':name;
   for(const directory of environment.PATH.split(delimiter)){
-    const candidate=resolve(cwd,directory,name);
+    const candidate=resolve(cwd,directory,executable);
     try {
       await access(candidate,constants.X_OK);
       if((await stat(candidate)).isFile())return candidate;

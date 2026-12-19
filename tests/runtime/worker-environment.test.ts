@@ -47,7 +47,8 @@ describe('worker environment and identity', () => {
     const { mkdir, writeFile } = await import('node:fs/promises');
     await mkdir(bin);
     for (const agent of ['codex', 'opencode']) await writeFile(join(bin, agent), '#!/bin/sh\nprintf "%s\\n" "1.2.3"\n', { mode: 0o700 });
-    expect(await resolveAgentPaths({ envPath: bin, home: dir })).toEqual({ codex: join(bin, 'codex'), opencode: join(bin, 'opencode') });
+    await writeFile(join(bin, 'claude'), '#!/bin/sh\necho 2.1.296\n', { mode: 0o700 });
+    expect(await resolveAgentPaths({ envPath: bin, home: dir })).toEqual({ codex: join(bin, 'codex'), opencode: join(bin, 'opencode'), claude_code: join(bin, 'claude') });
   });
 
   test('refreshes configured paths when an installed Agent moved', async () => {

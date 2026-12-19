@@ -17,6 +17,7 @@ import {requiredDeviceEngineFeatures,type DeviceEngineFeature} from '../protocol
 
 const execFileAsync = promisify(execFile);
 const TOOLS = { git: ['--version'], node: ['--version'], codex: ['--version'], opencode: ['--version'], pi: ['--version'], claude_code: ['--version'] } as const;
+const AGENT_COMMANDS: Partial<Record<AgentId,string>> = {claude_code:'claude'};
 
 export interface EnvironmentOptions {
   computerVersion?: string;
@@ -72,7 +73,8 @@ export type WorkerConfig = z.infer<typeof workerConfigSchema>;
 export type WorkerIdentity = z.infer<typeof identitySchema>;
 
 async function defaultProbe(tool: keyof typeof TOOLS): Promise<string | undefined> {
-  try { return (await execFileAsync(tool, TOOLS[tool], { timeout: 5_000, maxBuffer: 16_384 })).stdout.trim(); }
+  const command=AGENT_COMMANDS[tool as AgentId]??tool;
+  try { return (await execFileAsync(command, TOOLS[tool], { timeout: 5_000, maxBuffer: 16_384 })).stdout.trim(); }
   catch { return undefined; }
 }
 
@@ -93,10 +95,11 @@ export async function resolveAgentPaths(options: { agentPaths?: Partial<Record<A
   }
   const result: Partial<Record<AgentId, string>> = {};
   for (const agent of ['codex', 'opencode', 'pi', 'claude_code'] as AgentId[]) {
+    const command=AGENT_COMMANDS[agent]??agent;
     const configured = options.agentPaths?.[agent];
     if (configured && !options.refreshMissing || configured && await executable(resolve(configured))) { result[agent] = resolve(configured); continue; }
     for (const directory of directories) {
-      const candidate = join(directory, agent);
+      const candidate = join(directory, command);
       if (await executable(candidate)) { result[agent] = candidate; break; }
     }
   }
@@ -141,7 +144,7 @@ export async function describeWorker(config: WorkerConfig, options: {nativeAudit
   const env = {...environment, PATH: agentEnvironmentPath(agentPaths, environment.PATH)};
   return buildEnvironmentReport({nativeAudit: agentPaths.codex && options.nativeAudit ? () => options.nativeAudit!({executable:agentPaths.codex!,cwd:home,env}) : undefined, probe: async tool => {
     try {
-      const executable = agentPaths[tool as AgentId] ?? tool;
+      const executable = agentPaths[tool as AgentId] ?? AGENT_COMMANDS[tool as AgentId] ?? tool;
       return (await execFileAsync(executable, TOOLS[tool], {cwd: home, env, timeout: 5_000, maxBuffer: 16_384})).stdout.trim();
     } catch { return undefined; }
   }});
