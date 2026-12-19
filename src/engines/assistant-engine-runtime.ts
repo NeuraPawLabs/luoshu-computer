@@ -8,6 +8,7 @@ import {
   engineWireRequestSchema,engineWireResponseSchema,type EngineBinding,type EngineEventPayload,
   type EngineWireEvent,type EngineWireRequest,type EngineWireResponse,type NativeCodebaseSpec,type NativeDelivery,
   nativeFileManifestSchema,type NativeFileEntry,engineNativeResultSchema,engineWaitingInputSchema,engineWaitingApprovalSchema,
+  NATIVE_FILE_LIMIT,
   nativeTaskTools,nativeTitleTools,nativeKnowledgeTools,nativeCheckTools,parseNativeTaskTool,parseNativeTitleTool,
   parseNativeKnowledgeTool,parseNativeCheckTool,nativeCodebaseSpecSchema,
 } from '../protocol/index.js';
@@ -134,7 +135,8 @@ export class AssistantEngineRuntime implements AssistantEngineTransport {
     }
     if(!session.client){
       const runId=request.resources?.run_id??request.execution_workspace_id;
-      session.workspace=this.workspaces.get(runId)??await this.createWorkspace(runId,request.execution_workspace_id,undefined);
+      const existing=this.workspaces.get(runId);if(existing&&resolve(existing.root)!==resolve(join(this.options.stateDir,'assistant-runs',request.execution_workspace_id)))throw Error('Assistant workspace identity changed');
+      session.workspace=existing??await this.createWorkspace(runId,request.execution_workspace_id,undefined);
       session.workspace.leaseUntil=Date.now()+120_000;
       await this.startNativeSession(session,request.developer_instructions);
     }
@@ -191,6 +193,8 @@ export class AssistantEngineRuntime implements AssistantEngineTransport {
 
   private async inputChunk(request:Extract<EngineWireRequest,{action:'input_chunk'}>):Promise<EngineWireResponse> {
     const workspace=this.workspace(request);
+    if(workspace.manifest.length&&JSON.stringify(workspace.manifest)!==JSON.stringify(request.manifest))throw Error('Input manifest changed after workspace preparation');
+    if(!workspace.manifest.length)workspace.manifest=request.manifest;
     const entry=request.manifest.find(file=>file.file_key===request.file_key);if(!entry)throw Error('Unknown input file');
     const bytes=Buffer.from(request.content_base64,'base64');if(bytes.length>chunkBytes)throw Error('Input chunk exceeds limit');
     const current=workspace.inputFiles.get(entry.file_key);const existing=current?.bytes??Buffer.alloc(0);
@@ -207,7 +211,16 @@ export class AssistantEngineRuntime implements AssistantEngineTransport {
     session.currentSubmission=request.submission;session.leaseUntil=Date.now()+request.lease_ms;session.status='starting';
     const inputText=request.input.map(item=>item.text).join('\n\n');
     const attachments=[...(request.input_files??[])].map(file=>{const staged=session.workspace?.inputFiles.get(file.file_key);return staged?`\nAttachment ${file.name}: ${join(session.workspace!.root,'.luoshu','input',file.name)}`:''}).join('');
-    if(session.workspace)for(const staged of session.workspace.inputFiles.values()){const target=join(session.workspace.root,'.luoshu','input',staged.entry.name);await mkdir(dirname(target),{recursive:true,mode:0o700});await writeFile(target,staged.bytes,{mode:0o600});}
+    if(session.workspace){
+      if(session.workspace.manifest.length&&JSON.stringify(session.workspace.manifest)!==JSON.stringify(request.input_files??[]))throw Error('Submit input manifest changed after staging');
+      if(!session.workspace.manifest.length&&request.input_files?.length)session.workspace.manifest=request.input_files;
+      for(const file of request.input_files??[]){
+        const staged=session.workspace.inputFiles.get(file.file_key);
+        if(!staged&&file.size_bytes!==0)throw Error('Input file was not fully staged');
+        if(!staged)session.workspace.inputFiles.set(file.file_key,{entry:file,bytes:Buffer.alloc(0)});
+      }
+      for(const staged of session.workspace.inputFiles.values()){const target=join(session.workspace.root,'.luoshu','input',staged.entry.name);await mkdir(dirname(target),{recursive:true,mode:0o700});await writeFile(target,staged.bytes,{mode:0o600});}
+    }
     const turn=await session.client!.startTurn({threadId:session.thread!.id,input:[{type:'text',text:inputText+attachments}],runtimeWorkspaceRoots:session.permission!.runtimeWorkspaceRoots,permissions:session.permission!.id,outputSchema:request.submission.output_schema});
     session.turnId=turn.id;session.projection=new CodexTurnProjection(session.thread!.id,turn.id);
     session.interactions=new CodexInteractions(session.thread!.id,turn.id,event=>this.publish(session,event),()=>{try{this.options.assertAuthorized();return session.status==='running'||session.status==='starting';}catch{return false;}},params=>session.client!.steerTurn(params));
@@ -234,8 +247,9 @@ export class AssistantEngineRuntime implements AssistantEngineTransport {
 
   private outputChunk(request:Extract<EngineWireRequest,{action:'output_chunk'}>):EngineWireResponse {
     const session=this.scoped(request),delivery=session.delivery;if(!delivery)throw Error('Assistant delivery is unavailable');
+    if(delivery.value.delivery_id!==request.delivery_id)throw Error('Assistant delivery identity changed');
     const entry=delivery.value.manifest.find(file=>file.file_key===request.file_key);if(!entry)throw Error('Unknown output file');
-    const bytes=delivery.files.get(request.file_key);if(!bytes||request.offset>bytes.length)throw Error('Output offset is invalid');
+    const bytes=delivery.files.get(request.file_key);if(!bytes||request.offset>bytes.length||request.offset>entry.size_bytes)throw Error('Output offset is invalid');
     return {action:'output_chunk',request_id:request.request_id,engine_session_id:request.engine_session_id,submission_id:request.submission_id,run_id:request.run_id,authorization_revision:request.authorization_revision,delivery_id:request.delivery_id,file_key:request.file_key,offset:request.offset,content_base64:bytes.subarray(request.offset,request.offset+chunkBytes).toString('base64')};
   }
 
@@ -373,7 +387,8 @@ export class AssistantEngineRuntime implements AssistantEngineTransport {
   }
 
   private async prepareWorkspace(runId:string,executionWorkspaceId:string,codebases:NativeCodebaseSpec[],manifest:NativeFileEntry[]):Promise<Workspace> {
-    const workspace=this.workspaces.get(runId)??await this.createWorkspace(runId,executionWorkspaceId,codebases);
+    const existing=this.workspaces.get(runId);if(existing&&resolve(existing.root)!==resolve(join(this.options.stateDir,'assistant-runs',executionWorkspaceId)))throw Error('Assistant workspace identity changed');
+    const workspace=existing??await this.createWorkspace(runId,executionWorkspaceId,codebases);
     if(workspace.codebases.size&&JSON.stringify([...workspace.codebases.values()].map(item=>item.spec))!==JSON.stringify(codebases))throw Error('Assistant workspace Codebase assignment changed');
     if(!workspace.codebases.size&&codebases.length)await this.populateCodebases(workspace,codebases);
     nativeFileManifestSchema.parse(manifest);workspace.manifest=manifest;workspace.leaseUntil=Date.now()+120_000;return workspace;
@@ -402,7 +417,9 @@ export class AssistantEngineRuntime implements AssistantEngineTransport {
     await execFileAsync('git',['clone','--no-hardlinks','--branch',branch,source,target],{timeout:120_000,maxBuffer:64*1024});
   }
   private async copyLocal(source:string,target:string):Promise<void> {
-    const real=resolve(source);await cp(real,target,{recursive:true,force:false,errorOnExist:true});
+    const real=resolve(source);if((await lstat(real)).isSymbolicLink())throw Error('Local Codebase source must not be a symlink');
+    const links=await execFileAsync('find',[real,'-type','l','-print'],{timeout:30_000,maxBuffer:64*1024});if(links.stdout.trim())throw Error('Local Codebase source contains symlinks');
+    await cp(real,target,{recursive:true,force:false,errorOnExist:true});
   }
   private async git(cwd:string,args:string[]):Promise<string> {
     const result=await execFileAsync('git',['-C',cwd,...args],{timeout:30_000,maxBuffer:64*1024});return result.stdout.trim();
@@ -421,7 +438,7 @@ export class AssistantEngineRuntime implements AssistantEngineTransport {
   }
   private async collectOutputFiles(codebases:Iterable<WorkspaceCodebase>):Promise<{manifest:NativeFileEntry[];files:Map<string,Buffer>}> {
     const manifest:NativeFileEntry[]=[];
-    const files=new Map<string,Buffer>();
+    const files=new Map<string,Buffer>();let totalBytes=0;
     for(const codebase of codebases){
       if(codebase.spec.access_mode==='read'||manifest.length>=maxDeliveryFiles)continue;
       const paths=await this.changedPaths(codebase.path);
@@ -433,12 +450,12 @@ export class AssistantEngineRuntime implements AssistantEngineTransport {
         const info=await lstat(absolute).catch(()=>undefined);
         if(!info?.isFile()||info.isSymbolicLink())continue;
         const bytes=await readFile(absolute);
-        if(bytes.length>128*1024*1024)continue;
+        if(bytes.length>NATIVE_FILE_LIMIT||totalBytes+bytes.length>NATIVE_FILE_LIMIT)continue;
         const fileKey=('file_'+manifest.length) as NativeFileEntry['file_key'];
         const safePath=relativePath.replaceAll('/', '__');
         const name=(codebase.spec.alias+'__'+safePath).slice(0,240).replace(/[. ]$/u,'_');
         const entry={file_key:fileKey,name,mime_type:this.mimeType(name),size_bytes:bytes.length,sha256:sha256(bytes)};
-        files.set(fileKey,bytes);manifest.push(entry);
+        files.set(fileKey,bytes);manifest.push(entry);totalBytes+=bytes.length;
       }
     }
     nativeFileManifestSchema.parse(manifest);
@@ -457,7 +474,7 @@ export class AssistantEngineRuntime implements AssistantEngineTransport {
   }
   private async codebaseReceipt(codebase:WorkspaceCodebase):Promise<import('../protocol/index.js').NativeCodebaseReceipt> {
     if(codebase.spec.access_mode==='read')return {codebase_id:codebase.spec.id,base_commit:codebase.baseCommit,access_mode:'read',head_commit:null,branch:null,result:'unchanged',changed_paths:[],read_isolation:'enforced'};
-    const status=await this.git(codebase.path,['status','--porcelain']).catch(()=>''),changed=status.split('\n').filter(Boolean).map(line=>line.slice(3).trim()).filter(Boolean).slice(0,500);
+    const changed=(await this.changedPaths(codebase.path)).slice(0,500);
     const head=await this.git(codebase.path,['rev-parse','HEAD']).catch(()=>codebase.baseCommit);
     return {codebase_id:codebase.spec.id,base_commit:codebase.baseCommit,access_mode:'write',head_commit:head,branch:codebase.branch,result:changed.length?'changed':'unchanged',changed_paths:changed};
   }
