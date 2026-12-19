@@ -114,6 +114,18 @@ export class ChatJournal {
         output_sequence:(this.db.prepare('SELECT max(sequence) AS sequence FROM chat_output WHERE turn_id=?').get(id) as {sequence:number|null}).sequence??0}];
     });
   }
+  branchContext(chatId:string,excludeTurnId:string):string {
+    const rows=this.db.prepare(`SELECT i.payload,t.snapshot FROM chat_inputs i JOIN chat_turns t ON t.id=i.id
+      WHERE i.chat_id=? AND i.id<>? ORDER BY t.rowid DESC LIMIT 24`).all(chatId,excludeTurnId) as {payload:string;snapshot:string}[];
+    const entries=rows.reverse().flatMap(row=>{
+      const input=JSON.parse(row.payload) as ChatInput;
+      const turn=JSON.parse(row.snapshot) as ChatTurn;
+      const reply=turn.reply?.trim();
+      return [`User: ${input.text}`,...(reply?[`Assistant: ${reply}`]:[])];
+    });
+    const text=entries.join('\n\n');
+    return text.length>24_000?text.slice(-24_000):text;
+  }
   appendOutput(id:string,chunk:ChatOutputChunk){
     this.db.prepare('INSERT INTO chat_output VALUES (?,?,?)').run(id,chunk.sequence,JSON.stringify(chunk));
   }
@@ -155,23 +167,6 @@ export class ChatJournal {
     if (!existing) return this.cancelledBeforeStart(command.turn_id);
     if (existing.fingerprint!==this.turnFingerprint(command)) throw new ChatRequestError('Turn ID is already bound to different input.');
     return this.recover(existing);
-  }
-  hasThread(id:string):boolean {
-    return Boolean(this.db.prepare('SELECT 1 FROM chat_threads WHERE id=?').get(id));
-  }
-  managedSessions():Set<string> {
-    const rows=this.db.prepare('SELECT native_session_id FROM chat_threads WHERE native_session_id IS NOT NULL').all() as {native_session_id:string}[];
-    return new Set(rows.map(row=>row.native_session_id));
-  }
-  historyCopies(chatId:string,sessionId:string){
-    const rows=this.db.prepare(`SELECT t.snapshot,i.payload FROM chat_turns t JOIN chat_threads c ON c.id=t.chat_id
-      LEFT JOIN chat_inputs i ON i.id=t.id WHERE c.id=? AND c.native_session_id=?`).all(chatId,sessionId) as {snapshot:string;payload:string|null}[];
-    const copies=new Map<string,{text:string;reply:string}>();
-    for(const row of rows){
-      const turn=JSON.parse(row.snapshot) as ChatTurn;
-      if(turn.native_turn_id)copies.set(turn.native_turn_id,{text:row.payload?(JSON.parse(row.payload) as ChatInput).text:'',reply:turn.reply});
-    }
-    return copies;
   }
   private cancelledBeforeStart(id:string):ChatTurn|null {
     return this.db.prepare('SELECT 1 FROM chat_cancellations WHERE id=?').get(id)?cancelled(id):null;
@@ -217,7 +212,7 @@ export class ChatJournal {
       }
     }
   }
-  admit(command:ChatStart,verifiedSessionId?:string,assertTerminalAvailable?:(nativeSessionId?:string)=>void):{turn:ChatTurn;created:boolean} {
+  admit(command:ChatStart,assertTerminalAvailable?:(nativeSessionId?:string)=>void):{turn:ChatTurn;created:boolean} {
     return this.db.transaction(()=>{
       const existing=this.replay(command);
       if (existing) return {turn:existing,created:false};
@@ -226,17 +221,18 @@ export class ChatJournal {
       const thread=this.db.prepare('SELECT path,agent,native_session_id FROM chat_threads WHERE id=?').get(command.chat_id) as ThreadRow|undefined;
       if (thread&&(thread.path!==command.path||thread.agent!==command.agent)) throw new ChatRequestError('This chat is bound to another project or Agent.');
       const id=command.native_session_id;
-      if (id!==undefined&&(thread?id!==thread.native_session_id:id!==verifiedSessionId)) {
-        throw new ChatRequestError('The native session does not belong to this chat.');
-      }
-      const attachedId=thread?.native_session_id??id;
+      const attachedId=id===null?undefined:id??thread?.native_session_id??undefined;
       assertTerminalAvailable?.(attachedId);
       this.assertWriterAvailable(command.path,command.agent,attachedId);
       if (!thread) {
         if (id&&this.db.prepare('SELECT 1 FROM chat_threads WHERE native_session_id=?').get(id)) {
           throw new ChatRequestError('The native session already belongs to a development chat.');
         }
-        this.db.prepare('INSERT INTO chat_threads VALUES (?,?,?,?)').run(command.chat_id,command.path,command.agent,id??null);
+        this.db.prepare('INSERT INTO chat_threads VALUES (?,?,?,?)').run(command.chat_id,command.path,command.agent,id===null?null:id??null);
+      } else if (id&&thread.native_session_id!==id) {
+        const owner=this.db.prepare('SELECT id FROM chat_threads WHERE native_session_id=? AND id<>?').get(id,command.chat_id) as {id:string}|undefined;
+        if(owner)throw new ChatRequestError('The native session already belongs to another development chat.');
+        this.db.prepare('UPDATE chat_threads SET native_session_id=? WHERE id=?').run(id,command.chat_id);
       }
       this.prepare(command);
       const turn:ChatTurn={id:command.turn_id,status:'running',reply:'',progress:'',
@@ -249,14 +245,9 @@ export class ChatJournal {
   private turnFingerprint(command:ChatStart):string {
     return digest([command.chat_id,command.path,command.agent,command.text,command.native_session_id??null,command.input_kind??'message']);
   }
-  save(turn:ChatTurn,chatId:string,files?:CapturedChatFile[],expectedNativeSessionId?:string):void {
+  save(turn:ChatTurn,chatId:string,files?:CapturedChatFile[]):void {
     this.db.transaction(()=>{
-      if (turn.native_session_id) {
-        const expected=expectedNativeSessionId??turn.native_session_id;
-        const attached=this.db.prepare('UPDATE chat_threads SET native_session_id=? WHERE id=? AND (native_session_id IS NULL OR native_session_id=?)')
-          .run(turn.native_session_id,chatId,expected);
-        if (attached.changes!==1) throw Error('Native chat session changed during execution');
-      }
+      if (turn.native_session_id) this.db.prepare('UPDATE chat_threads SET native_session_id=? WHERE id=?').run(turn.native_session_id,chatId);
       const updated=this.db.prepare('UPDATE chat_turns SET status=?,snapshot=? WHERE id=? AND owner=?')
         .run(turn.status,JSON.stringify(turn),turn.id,this.owner);
       if (updated.changes!==1) throw Error('Chat turn ownership changed during execution');

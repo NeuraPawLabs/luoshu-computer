@@ -1,5 +1,5 @@
 import {execFile} from 'node:child_process';
-import {access,stat} from 'node:fs/promises';
+import {access,chmod,mkdir,stat} from 'node:fs/promises';
 import {constants} from 'node:fs';
 import {userInfo} from 'node:os';
 import {basename,delimiter,resolve} from 'node:path';
@@ -8,6 +8,13 @@ import {promisify} from 'node:util';
 const exec=promisify(execFile);
 const envProgram='/usr/bin/env';
 const marker='\0luoshu-environment\0';
+
+export async function managedDevelopmentEnvironment(stateDir:string,environment:NodeJS.ProcessEnv):Promise<NodeJS.ProcessEnv> {
+  const root=resolve(stateDir,'managed-agents');
+  const paths=[root,resolve(root,'codex'),resolve(root,'pi'),resolve(root,'claude-code'),resolve(root,'opencode'),resolve(root,'xdg-data')];
+  await Promise.all(paths.map(async path=>{await mkdir(path,{recursive:true,mode:0o700});await chmod(path,0o700);}));
+  return {...environment,HOME:root,CODEX_HOME:resolve(root,'codex'),PI_CODING_AGENT_DIR:resolve(root,'pi'),PI_CODING_AGENT_SESSION_DIR:resolve(root,'pi','sessions'),CLAUDE_CONFIG_DIR:resolve(root,'claude-code'),OPENCODE_DATA_DIR:resolve(root,'opencode'),XDG_DATA_HOME:resolve(root,'xdg-data')};
+}
 
 export class DevelopmentEnvironmentError extends Error {}
 

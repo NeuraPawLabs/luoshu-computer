@@ -4,7 +4,7 @@ import {WorkerClient} from '../runtime/client.js';
 import {tryLockWorkerDaemon} from '../runtime/config-lock.js';
 import {DevelopmentChat} from '../development/development-chat.js';
 import {createDevelopmentRelay} from '../development/development-relay.js';
-import {readDevelopmentEnvironment} from '../development/local-environment.js';
+import {managedDevelopmentEnvironment,readDevelopmentEnvironment} from '../development/local-environment.js';
 import {OwnerAccess} from '../development/owner-access.js';
 import {startOwnerDevelopmentServer} from '../development/owner-server.js';
 import type {ComputerPaths} from './paths.js';
@@ -61,6 +61,7 @@ export async function runComputerDaemon({paths, signal}: {paths: ComputerPaths; 
     const relayToken=randomBytes(32).toString('base64url');
     native = await startOwnerDevelopmentServer({
       stateDir: paths.state, loadAgentPaths, relayToken,
+      loadEnvironment: async cwd=>managedDevelopmentEnvironment(paths.state,await readDevelopmentEnvironment(cwd)),
       acquireTerminalWriter: session => workspace.acquireTerminalWriter(session),
       onNoticesChanged: () => relay?.noticesChanged(),
     });

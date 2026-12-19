@@ -1,9 +1,9 @@
 import {z} from 'zod';
-import type {DevelopmentAgentSessionSummary,DevelopmentHistoryMessage} from './development.js';
 
 const path = z.string().min(1).max(4096).startsWith('/').regex(/^[^\x00-\x1f\x7f]+$/u);
 const id = z.uuid();
 const nativeId = z.string().min(1).max(100).regex(/^[a-zA-Z0-9_-]+$/u);
+const nativeSession = nativeId.nullable().optional();
 const interactionId = z.string().min(1).max(200);
 const description = z.string().max(8000);
 export const chatFilePath = z.string().min(1).max(4096).refine(value=>
@@ -31,12 +31,10 @@ const responseFields={turn_id:id,request_id:id,interaction_id:interactionId,resp
 export const developmentChatCommand = z.discriminatedUnion('action',[
   z.strictObject({action:z.literal('chat_worker_info')}),
   z.strictObject({action:z.literal('chat_project_check'),path}),
-  z.strictObject({action:z.literal('chat_saved_catalog')}),
-  z.strictObject({action:z.literal('chat_saved_history'),path,agent:chatAgentSchema,native_session_id:nativeId,chat_id:id.optional()}),
-  z.strictObject({action:z.literal('chat_commands'),chat_id:id,path,agent:chatAgentSchema,native_session_id:nativeId.optional()}),
-  z.strictObject({action:z.literal('chat_turn_start'),...turnInput,native_session_id:nativeId.optional(),model_session_id:id.optional()}),
+  z.strictObject({action:z.literal('chat_commands'),chat_id:id,path,agent:chatAgentSchema,native_session_id:nativeSession}),
+  z.strictObject({action:z.literal('chat_turn_start'),...turnInput,native_session_id:nativeSession,model_session_id:id.optional()}),
   z.strictObject({action:z.literal('chat_turn_prepare'),...turnInput}),
-  z.strictObject({action:z.literal('chat_turn_dispatch'),...turnRef,native_session_id:nativeId.optional(),model_session_id:id.optional()}),
+  z.strictObject({action:z.literal('chat_turn_dispatch'),...turnRef,native_session_id:nativeSession,model_session_id:id.optional()}),
   z.strictObject({action:z.literal('chat_turn_content'),chat_id:id,turn_ids:z.array(id).min(1).max(4)}),
   z.strictObject({action:z.literal('chat_turn_output'),turn_id:id,after:z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER)}),
   z.strictObject({action:z.literal('chat_content_delete'),chat_id:id}),
@@ -68,11 +66,9 @@ export interface ChatTurn {
   interaction?:ChatInteraction;
   files?:ChatFile[];
 }
-export interface ChatSavedCatalog {sessions:DevelopmentAgentSessionSummary[];truncated:boolean}
-export interface ChatSavedHistory {messages:DevelopmentHistoryMessage[];truncated:boolean}
 export interface ChatWorkerInfo {
   workspace:{agents:ChatAgent[];platform:{os:string;arch:string;computer_version:string}};
 }
 export type ChatResult = {path:string;agents:ChatAgent[]} | {commands:Array<{name:string;description:string}>} | {turn:ChatTurn|null} | {file:ChatFile&{content_base64:string}} |
   {prepared:true} | {deleted:true} | {items:Array<{id:string;text:string;turn:ChatTurn|null;output_sequence:number}>} |
-  {chunks:ChatOutputChunk[];next_after:number;more:boolean} | ChatSavedCatalog | ChatSavedHistory | ChatWorkerInfo;
+  {chunks:ChatOutputChunk[];next_after:number;more:boolean} | ChatWorkerInfo;

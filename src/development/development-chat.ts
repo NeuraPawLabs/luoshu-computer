@@ -6,8 +6,7 @@ import {COMPUTER_VERSION} from '../cli/version.js';
 import {assertSystemdUserAvailable} from '../engines/native-systemd-supervisor.js';
 import type {DevelopmentSession} from '../protocol/development.js';
 import {chatAgentSchema,chatInteractionSchema,developmentChatCommand,type ChatAgent,type ChatInteraction,type ChatRespond,type ChatResponse,
-  type ChatCommandList,type ChatResult,type ChatSavedCatalog,type ChatStart,type ChatTurn} from '../protocol/development-chat.js';
-import {DevelopmentAgentSessions,SESSION_LIST_LIMIT} from './agent-sessions.js';
+  type ChatCommandList,type ChatResult,type ChatStart,type ChatTurn} from '../protocol/development-chat.js';
 import {activeTurn,ChatJournal,ChatRequestError,type CapturedChatFile} from './chat-journal.js';
 import {chatFileCandidates,collectChatFiles,fileDigest} from './chat-files.js';
 import {DevelopmentFiles} from './files.js';
@@ -19,6 +18,7 @@ import {listOpenCodeCommands,runOpenCodeChat} from './chat-opencode.js';
 import {runPiChat} from './chat-pi.js';
 import {runClaudeCodeChat} from './chat-claude-code.js';
 import {chatText,UnknownChatOutcome,type ChatAgentContext,type ChatNativeAgent} from './chat-native.js';
+import {managedDevelopmentEnvironment} from './local-environment.js';
 import type {ModelProxy} from '../runtime/model-sessions.js';
 
 interface ChatOptions {
@@ -143,21 +143,7 @@ export class DevelopmentChat {
         return {prepared:true};
       }
       case 'chat_response_dispatch': return {turn:await this.respond(this.journal.preparedResponse(command.turn_id,command.request_id),assertRequest)};
-      case 'chat_saved_catalog': return this.savedCatalog(assertRequest);
       case 'chat_commands': return this.commands(command,assertRequest);
-      case 'chat_saved_history': {
-        const path=await this.canonicalProject(command.path);
-        assertRequest();
-        const environment=await this.environment(path);
-        assertRequest();
-        const store=new DevelopmentAgentSessions({cwd:path,environment});
-        const copies=command.chat_id?this.journal.historyCopies(command.chat_id,command.native_session_id):undefined;
-        const {messages,truncated}=await store.savedHistory(command.agent,path,command.native_session_id,copies)
-          .catch(()=>{throw new ChatRequestError('The saved session history is unavailable for this directory.');});
-        await this.canonicalProject(path);
-        assertRequest();
-        return {messages,truncated};
-      }
       case 'chat_turn_read': return {turn:this.journal.read(command.turn_id)};
       case 'chat_turn_cancel': return {turn:await this.cancel(command.turn_id)};
       case 'chat_turn_respond': return {turn:await this.respond(command,assertRequest)};
@@ -169,24 +155,6 @@ export class DevelopmentChat {
         return {file:{...file.file,content_base64:file.bytes.toString('base64')}};
       }
     }
-  }
-  private async savedCatalog(assertRequest:()=>void):Promise<ChatSavedCatalog> {
-    const cwd=userInfo().homedir;
-    const environment=await this.options.loadEnvironment(cwd).catch(()=>undefined);
-    assertRequest();
-    const store=new DevelopmentAgentSessions({cwd,environment});
-    // Leave room for historical entries whose directories were removed or replaced.
-    // Include managed native threads too: Engine uses their native thread ID
-    // to refresh the persisted Luoshu chat title in place.
-    const catalog=await store.catalog(2*SESSION_LIST_LIMIT);
-    const directories=[...new Set(catalog.sessions.map(session=>session.cwd))];
-    const checked=await Promise.all(directories.map(path=>this.canonicalProject(path).then(()=>path,()=>undefined)));
-    assertRequest();
-    const available=new Set(checked);
-    const managed=this.journal.managedSessions();
-    const sessions=catalog.sessions.filter(session=>available.has(session.cwd)&&(!managed.has(session.id)||
-      !/^(?:Codex Session$|OpenCode Session$|Luoshu development chat$|New session(?: - |$))/i.test(session.title)));
-    return {sessions:sessions.slice(0,SESSION_LIST_LIMIT),truncated:catalog.truncated||sessions.length>SESSION_LIST_LIMIT};
   }
   private async commands(command:ChatCommandList,assertRequest:()=>void):Promise<{commands:Array<{name:string;description:string}>}> {
     const cwd=await this.canonicalProject(command.path);
@@ -222,7 +190,7 @@ export class DevelopmentChat {
     return path;
   }
   private async environment(path:string):Promise<NodeJS.ProcessEnv> {
-    try { return await this.options.loadEnvironment(path); }
+    try { return await managedDevelopmentEnvironment(this.options.stateDir,await this.options.loadEnvironment(path)); }
     catch (error) { throw new ChatRequestError(errorText(error)); }
   }
   private async agentPaths() { return this.options.loadAgentPaths?.() ?? this.options.agentPaths ?? {}; }
@@ -241,18 +209,7 @@ export class DevelopmentChat {
     if (replay) return replay;
     const cwd=await this.canonicalProject(command.path);
     assertRequest();
-    let verifiedSessionId:string|undefined,savedEnvironment:NodeJS.ProcessEnv|undefined;
-    if (command.native_session_id&&!this.journal.hasThread(command.chat_id)) {
-      savedEnvironment=await this.environment(cwd);
-      assertRequest();
-      const store=new DevelopmentAgentSessions({cwd,environment:savedEnvironment});
-      if (!await store.hasSavedSession(command.agent,cwd,command.native_session_id)) {
-        throw new ChatRequestError('The saved native session is unavailable for this project and Agent.');
-      }
-      verifiedSessionId=command.native_session_id;
-      await this.canonicalProject(cwd);
-      assertRequest();
-    }
+    let savedEnvironment:NodeJS.ProcessEnv|undefined;
     const queuedReplay=this.journal.replay(command);
     if (queuedReplay) return queuedReplay;
     if (this.active.size>=(this.options.maxTurns??16)) throw new ChatRequestError('Development chat capacity is full.');
@@ -261,7 +218,7 @@ export class DevelopmentChat {
     catch (error) { throw new ChatRequestError(errorText(error)); }
     let admission:ReturnType<ChatJournal['admit']>;
     try {
-      admission=this.journal.admit(command,verifiedSessionId,nativeSessionId=>{
+      admission=this.journal.admit(command,nativeSessionId=>{
         if ([...this.terminalWriters.keys()].some(session=>overlapsDirectory(cwd,session.cwd))||
           (nativeSessionId&&this.hasTerminalWriter(command.agent,nativeSessionId))) {
           throw new DevelopmentWriterConflict('An owner terminal still owns this project or native session.');
@@ -302,7 +259,7 @@ export class DevelopmentChat {
       if (next.reply) next.reply=chatText(next.reply,128*1024);
       if (next.progress) next.progress=chatText(next.progress,16*1024);
       if (next.error) next.error=chatText(next.error,2048);
-      this.journal.save(next,command.chat_id,files,active.turn.native_session_id);
+      this.journal.save(next,command.chat_id,files);
       active.turn=next;
     };
     const assertCurrent=()=>{
@@ -322,8 +279,10 @@ export class DevelopmentChat {
         model=await this.options.modelProxy(command.model_session_id,command.turn_id,active.controller.signal,command.agent);
         assertCurrent();
       }
+      const priorContext=command.native_session_id===null?this.journal.branchContext(command.chat_id,command.turn_id):'';
+      const prompt=priorContext?`Previous Luoshu development conversation. Use it as context only.\n\n${priorContext}\n\nCurrent request:\n${command.text}`:command.text;
       const context:ChatAgentContext={id:command.turn_id,chatId:command.chat_id,cwd:command.path,agent:command.agent,
-        prompt:command.text,executable,environment,stateDir:join(this.options.stateDir,'native-development',`chat-${this.options.binding}`),
+        prompt,executable,environment,stateDir:join(this.options.stateDir,'native-development',`chat-${this.options.binding}`),
         nativeSessionId:active.turn.native_session_id,inputKind:command.input_kind,signal:active.controller.signal,assertCurrent,
         nativeLease:()=>this.journal.units.acquire(command.chat_id),publish:patch=>{
           if (patch.status&&!activeTurn(patch.status)) {terminal=patch;return;}

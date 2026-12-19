@@ -12,6 +12,7 @@ export type OwnerServerOptions = Pick<DevelopmentSessionOptions,'acquireTerminal
  relayToken?:string;
  agentPaths?:Partial<Record<AgentId,string>>; maxSessions?:number;
  shell?:string; environment?:NodeJS.ProcessEnv;
+  loadEnvironment?:(cwd:string)=>Promise<NodeJS.ProcessEnv>;
  onNoticesChanged?:()=>void;
 };
 class HttpFailure extends Error {constructor(readonly status:number,message:string){super(message);}}
@@ -41,7 +42,7 @@ export async function startOwnerDevelopmentServer(options:OwnerServerOptions):Pr
    if(access.binding()?.generation!==generation)throw unauthorized();
    return new DevelopmentService({acquireTerminalWriter:options.acquireTerminalWriter,
     agentPaths:options.agentPaths,loadAgentPaths:options.loadAgentPaths,maxSessions:options.maxSessions,leaseMs:null,onNoticesChanged:options.onNoticesChanged,
-    loadEnvironment:cwd=>readDevelopmentEnvironment(cwd,options)});
+    loadEnvironment:options.loadEnvironment??(cwd=>readDevelopmentEnvironment(cwd,options))});
   });transitions=service;services.set(generation,service);}
   return service;
  };
