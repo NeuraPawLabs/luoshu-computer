@@ -67,6 +67,11 @@ export class DevelopmentChat {
       this.authorizationTimer.unref();
     }
   }
+  async acquireNativeLease(owner:string) {
+    if (this.closing) throw new ChatRequestError('The development Worker is shutting down.');
+    return this.journal.units.acquire(owner);
+  }
+
   acquireTerminalWriter(session:DevelopmentSession):()=>void {
     if (this.closing) throw new ChatRequestError('The development Worker is shutting down.');
     const {cwd,agent,engine_session_id:id}=session;

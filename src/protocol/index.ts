@@ -8,6 +8,7 @@ export * from './assistant-engine-titles.js';
 export * from './project-knowledge.js';
 export * from './assistant-engine-native-tools.js';
 export * from './assistant-engine-files.js';
+export * from './assistant-engine-files-hash.js';
 export * from './assistant-engine-evidence.js';
 export * from './assistant-engine-checks.js';
 export * from './assistant-engine-codebases.js';
@@ -18,6 +19,7 @@ import {idSchema,text,positive,PROTOCOL_VERSION} from './wire-base.js';
 import {deviceObservationSchema} from './device.js';
 import {workerModelCatalogSchema} from './model-catalog.js';
 import {modelSessionPrepareSchema, modelSessionOpenSchema, modelSessionOfferSchema, modelSessionJoinSchema, modelSessionPeerSchema, modelSessionReadySchema, modelSessionRelaySchema, modelSessionCloseSchema} from './model-session.js';
+import {engineWireRequestMessageSchema,engineWireResponseMessageSchema,engineWireErrorMessageSchema,engineWireEventSchema} from './assistant-engine-wire.js';
 export * from './model-catalog.js';
 export * from './model-session.js';
 export * from './wire-base.js';
@@ -33,6 +35,9 @@ export const workerMessageSchema = z.union([
   modelSessionJoinSchema,
   modelSessionReadySchema,
   modelSessionCloseSchema,
+  engineWireResponseMessageSchema,
+  engineWireErrorMessageSchema,
+  engineWireEventSchema,
   workerDevelopmentMessageSchema,
 ]);
 export type WorkerMessage = z.infer<typeof workerMessageSchema>;
@@ -47,6 +52,7 @@ export const serverMessageSchema = z.discriminatedUnion('type', [
   modelSessionReadySchema,
   modelSessionRelaySchema,
   modelSessionCloseSchema,
+  engineWireRequestMessageSchema,
   workerDevelopmentMessageSchema,
 ]);
 export type ServerMessage = z.infer<typeof serverMessageSchema>;

@@ -8,6 +8,7 @@ import {loadWorkerConfig, type WorkerConfig} from './environment.js';
 import {discoverLocalModelProviders,type ModelInventory} from './model-providers.js';
 import {readDevelopmentEnvironment} from '../development/local-environment.js';
 import {WorkerModelSessions} from './model-sessions.js';
+import type {AssistantEngineTransport} from '../engines/assistant-engine-runtime.js';
 
 type DevelopmentRelay = ReturnType<typeof createDevelopmentRelay>;
 interface WorkerClientOptions {
@@ -18,6 +19,7 @@ interface WorkerClientOptions {
   assertAuthorized: () => void;
   onReady: () => void;
   onRevoked: () => void;
+  assistantEngine?: AssistantEngineTransport;
 }
 interface Link {
   socket: WebSocket;
@@ -45,6 +47,7 @@ export class WorkerClient {
 
   constructor(private readonly options: WorkerClientOptions) {
     this.key = createPrivateKey(options.config.identity.privateKey);
+    options.assistantEngine?.setSender(event => this.sendAssistantEvent(event));
   }
 
   start(): void { void this.connect(); }
@@ -60,6 +63,7 @@ export class WorkerClient {
     clearTimeout(this.reconnect);
     this.link?.abort.abort();
     this.link?.socket.terminate();
+    void this.options.assistantEngine?.disconnect();
   }
 
   private scheduleReconnect(): void {
@@ -86,20 +90,21 @@ export class WorkerClient {
     socket.on('error', () => socket.terminate());
     socket.on('message', (raw, binary) => {
       if (!this.isCurrent(link)) return;
-      try {
+      void (async()=>{
         this.options.assertAuthorized();
-        this.receive(link, raw, binary);
+        await this.receive(link, raw, binary);
         if (link.ready) clearTimeout(handshake);
-      } catch {
+      })().catch(()=>{
         link.abort.abort('invalid-protocol-frame');
         socket.close(1008, `Invalid Worker protocol v${PROTOCOL_VERSION} message`);
-      }
+      });
     });
     socket.once('close', code => {
       clearTimeout(handshake);
       clearInterval(link.heartbeat);
       clearInterval(link.catalogTimer);
       link.abort.abort('connection-lost');
+      this.options.assistantEngine?.clearConnection();
       link.modelSessions?.close();
       link.models=undefined;
       link.development?.detach();
@@ -129,13 +134,14 @@ export class WorkerClient {
     return true;
   }
 
-  private receive(link: Link, raw: RawData, binary: boolean): void {
+  private async receive(link: Link, raw: RawData, binary: boolean): Promise<void> {
     if (binary) throw Error('Expected a JSON Worker frame');
     const data = raw.toString();
     const message = serverMessageSchema.parse(JSON.parse(data));
     const deviceId = this.options.config.worker_id;
     if (message.type === 'challenge' && link.generation === undefined) {
       link.generation = message.connection_generation;
+      this.options.assistantEngine?.setConnectionGeneration(link.generation);
       const payload = `luoshu:device:v${PROTOCOL_VERSION}:${message.nonce}:${deviceId}:${link.generation}`;
       const signature = sign(null, Buffer.from(payload), this.key).toString('base64url');
       this.send(link, {type: 'auth', device_id: deviceId, connection_generation: link.generation, signature, report: link.report});
@@ -156,6 +162,17 @@ export class WorkerClient {
       return;
     }
     if (!link.welcomed) throw Error('Worker must authenticate first');
+    if(message.type==='assistant_engine_request'){
+      const runtime=this.options.assistantEngine;
+      if(!runtime)throw Error('Assistant engine is unavailable');
+      try {
+        const response=await runtime.handle(message.request);
+        this.send(link,{type:'assistant_engine_response',response});
+      } catch(error) {
+        this.send(link,{type:'assistant_engine_error',request_id:message.request.request_id,code:'ENGINE_REQUEST_FAILED',message:String(error instanceof Error?error.message:error).slice(0,2000),retryable:false});
+      }
+      return;
+    }
     if('session_id' in message){link.modelSessions!.receive(message);return;}
     if (message.type === 'development') {
       if (Buffer.byteLength(data) > MAX_DEVELOPMENT_FRAME_BYTES) throw Error('Development frame exceeds wire limit');
@@ -168,6 +185,11 @@ export class WorkerClient {
       return;
     }
     throw Error('Unexpected Worker frame');
+  }
+
+  private sendAssistantEvent(event:import('../protocol/index.js').EngineWireEvent):void {
+    const link=this.link;if(!link||!link.welcomed)return;
+    this.send(link,event);
   }
 
   private refreshModels(link:Link){

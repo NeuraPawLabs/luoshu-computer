@@ -1,5 +1,5 @@
 import {randomBytes} from 'node:crypto';
-import {describeWorker, loadWorkerConfig} from '../runtime/environment.js';
+import {auditCodexEngine, describeWorker, loadWorkerConfig} from '../runtime/environment.js';
 import {WorkerClient} from '../runtime/client.js';
 import {tryLockWorkerDaemon} from '../runtime/config-lock.js';
 import {DevelopmentChat} from '../development/development-chat.js';
@@ -10,6 +10,7 @@ import {startOwnerDevelopmentServer} from '../development/owner-server.js';
 import type {ComputerPaths} from './paths.js';
 import {assertWorkerEnrollment, assertWorkerStateDirectory} from './setup.js';
 import {confirmComputerUpdate} from './update.js';
+import {AssistantEngineRuntime} from '../engines/assistant-engine-runtime.js';
 
 export async function runComputerDaemon({paths, signal}: {paths: ComputerPaths; signal?: AbortSignal}): Promise<void> {
   if (process.getuid?.() === 0) throw Error('Run Computer as the owner account without sudo');
@@ -27,6 +28,7 @@ export async function runComputerDaemon({paths, signal}: {paths: ComputerPaths; 
   let relay: ReturnType<typeof createDevelopmentRelay> | undefined;
   let chat: DevelopmentChat | undefined;
   let client: WorkerClient | undefined;
+  let assistant: AssistantEngineRuntime | undefined;
   let enrollmentTimer: ReturnType<typeof setInterval> | undefined;
   try {
     if (shutdown.aborted) return;
@@ -48,6 +50,13 @@ export async function runComputerDaemon({paths, signal}: {paths: ComputerPaths; 
       modelProxy: (id,task,signal,agent) => client!.modelProxy(id,task,signal,agent),
     });
     chat = workspace;
+    assistant = new AssistantEngineRuntime({
+      stateDir: paths.state,
+      deviceId: config.worker_id,
+      loadAgentPaths,
+      assertAuthorized,
+      nativeLease: owner => workspace.acquireNativeLease(owner),
+    });
     const relayToken=randomBytes(32).toString('base64url');
     native = await startOwnerDevelopmentServer({
       stateDir: paths.state, loadAgentPaths, relayToken,
@@ -58,7 +67,9 @@ export async function runComputerDaemon({paths, signal}: {paths: ComputerPaths; 
     relay = createDevelopmentRelay({issuer: config.url, deviceId: config.worker_id, bindingId: config.binding_id,
       listenerUrl: native.url, relayToken, chat: command => workspace.handle(command)});
     client = new WorkerClient({
-      stateDir: paths.state, config, assertAuthorized, development: relay, describe: describeWorker,
+      stateDir: paths.state, config, assertAuthorized, development: relay,
+      assistantEngine: assistant,
+      describe: current => describeWorker(current, {nativeAudit: auditCodexEngine}),
       onReady: () => { confirmation ??= confirmComputerUpdate(paths).catch(error => { console.error('Could not confirm Computer update:', error.message); }); },
       onRevoked: halt,
     });

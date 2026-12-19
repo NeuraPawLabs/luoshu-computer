@@ -25,7 +25,7 @@ interface RpcRequest {id?:RpcId;method:string;params?:unknown}
 export interface CodexRpcServerRequest {id:RpcId;method:string;params:unknown}
 export interface CodexRpcOptions {spawn?:()=>CodexRpcProcess;executable?:string;cwd?:string;env?:NodeJS.ProcessEnv;nativeLease?:()=>Promise<NativeUnitLease>;requestTimeoutMs?:number;onClosed?:()=>void;onServerRequest?:(request:CodexRpcServerRequest)=>Promise<unknown>;onNotification?:(method:string,params:unknown)=>void}
 const unknownError=()=>Object.assign(new Error('Codex request was accepted or may have executed, but its response was lost; reconciliation is required'),{code:'CODEX_RPC_UNKNOWN'});
-interface ThreadOptions {cwd:string;permissionScope:NativePermissions;model?:string;modelProvider?:string;config?:Record<string,unknown>;approvalPolicy?:NativeApprovalPolicy;approvalsReviewer?:'user';developerInstructions?:string}
+interface ThreadOptions {cwd:string;permissionScope:NativePermissions;model?:string;modelProvider?:string;config?:Record<string,unknown>;approvalPolicy?:NativeApprovalPolicy;approvalsReviewer?:'user';developerInstructions?:string;dynamicTools?:Array<{type:'function';name:string;description:string;inputSchema:unknown}>}
 type NativeModelOptions=Pick<ThreadOptions,'model'|'modelProvider'|'config'>;
 export type NativeAccountRead={requiresOpenaiAuth:boolean;accountPresent:boolean};
 // Verified Codex 0.160.x GetAccountResponse. Only this small projection is returned;
@@ -39,6 +39,7 @@ const nativeAccountSchema=z.discriminatedUnion('type',[
 /** Minimal JSON-RPC transport for the local Codex App Server. It never retries
  * a request after a lost response; the caller must reconcile native state. */
 export class CodexAppServerClient {
+ onServerRequest?:(request:CodexRpcServerRequest)=>Promise<unknown>;
  private process?:CodexRpcProcess;private sequence=0;private buffer='';private decoder=new TextDecoder();private closed=false;private initialized=false;private initializePromise?:Promise<unknown>;private readonly pending=new Map<RpcId,{resolve:(v:any)=>void;reject:(e:unknown)=>void;timer:ReturnType<typeof setTimeout>}>();
  onNotification?:(method:string,params:unknown)=>void;
  private exited:Promise<void>=Promise.resolve();
@@ -69,7 +70,7 @@ export class CodexAppServerClient {
  get isClosed(){return this.closed;}
  get hasExited(){return !this.process;}
  private notifyClosed(){if(this.closeNotified)return;this.closeNotified=true;try{this.options.onClosed?.();}catch{/* Native outcome remains unknown even if its observer fails. */}}
- constructor(private readonly options:CodexRpcOptions={}){this.onNotification=options.onNotification;}
+ constructor(private readonly options:CodexRpcOptions={}){this.onNotification=options.onNotification;this.onServerRequest=options.onServerRequest;}
  private ensure(){
   if(this.closed)throw new Error('Codex RPC connection is closed');if(this.process)return this.process;
   if(!this.options.spawn&&!this.executablePath)throw Error('Native Codex executable has not been resolved');
@@ -135,7 +136,7 @@ export class CodexAppServerClient {
    }
   }
  }
- private async handleServerRequest(request:RpcRequest&{id:RpcId}){let response:unknown;try{response=await this.options.onServerRequest?.({id:request.id,method:request.method,params:request.params});if(response===undefined)throw Object.assign(new Error('Unsupported Codex server request'),{code:-32601});this.write({id:request.id,result:response});}catch(error){if(this.closed)return;const code=(error as any)?.code;this.write({id:request.id,error:{code:typeof code==='number'?code:-32601,message:code===-32601?'Unsupported Codex server request':error instanceof Error?error.message:'Request denied'}});}}
+ private async handleServerRequest(request:RpcRequest&{id:RpcId}){let response:unknown;try{response=await this.onServerRequest?.({id:request.id,method:request.method,params:request.params});if(response===undefined)throw Object.assign(new Error('Unsupported Codex server request'),{code:-32601});this.write({id:request.id,result:response});}catch(error){if(this.closed)return;const code=(error as any)?.code;this.write({id:request.id,error:{code:typeof code==='number'?code:-32601,message:code===-32601?'Unsupported Codex server request':error instanceof Error?error.message:'Request denied'}});}}
  private write(value:unknown){if(this.closed)throw new Error('Codex RPC client is closed');this.ensure().stdin.write(JSON.stringify(value)+'\n');}
  private request<T=unknown>(method:string,params?:unknown,allowBeforeInit=false):Promise<T>{if(!allowBeforeInit&&!this.initialized)throw Object.assign(new Error('Codex RPC client is not initialized'),{code:'CODEX_RPC_NOT_INITIALIZED'});const id=++this.sequence;const promise=new Promise<T>((resolve,reject)=>{const timer=setTimeout(()=>{this.pending.delete(id);reject(unknownError());},this.options.requestTimeoutMs??30_000);timer.unref?.();this.pending.set(id,{resolve,reject,timer});});try{this.write({id,method,params});}catch(error){const pending=this.pending.get(id);if(pending){clearTimeout(pending.timer);this.pending.delete(id);pending.reject(error);}}return promise;}
  initialize(params:{clientInfo:{name:string;version:string};capabilities?:unknown}):Promise<unknown>{

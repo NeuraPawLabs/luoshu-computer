@@ -11,6 +11,9 @@ import {deviceObservationSchema, PROTOCOL_VERSION, type AgentId, type DeviceObse
 import { COMPUTER_VERSION } from '../cli/version.js';
 import {readDevelopmentEnvironment} from '../development/local-environment.js';
 import {validateComputerReleaseSource} from '../cli/releases.js';
+import {assertSystemdUserAvailable} from '../engines/native-systemd-supervisor.js';
+import {CodexAppServerClient} from '../engines/codex-rpc.js';
+import {requiredDeviceEngineFeatures,type DeviceEngineFeature} from '../protocol/assistant-engine.js';
 
 const execFileAsync = promisify(execFile);
 const TOOLS = { git: ['--version'], node: ['--version'], codex: ['--version'], opencode: ['--version'], pi: ['--version'], claude_code: ['--version'] } as const;
@@ -19,6 +22,29 @@ export interface EnvironmentOptions {
   computerVersion?: string;
   probe?: (tool: keyof typeof TOOLS) => Promise<string | undefined>;
   agentPaths?: Partial<Record<AgentId, string>>;
+  nativeAudit?: () => Promise<AssistantAuditStatus>;
+}
+
+export type AssistantAuditStatus = 'ready' | 'login_required' | 'permissions_unavailable' | 'protocol_unsupported' | 'supervisor_unavailable';
+
+export async function auditCodexEngine(options: {executable: string; cwd: string; env: NodeJS.ProcessEnv}): Promise<AssistantAuditStatus> {
+  try { await assertSystemdUserAvailable(); }
+  catch { return 'supervisor_unavailable'; }
+  const client = new CodexAppServerClient({executable: options.executable, cwd: options.cwd, env: options.env});
+  try {
+    await client.runtimeExecutable();
+    await client.initialize({clientInfo: {name: 'luoshu-computer', version: COMPUTER_VERSION}, capabilities: {experimentalApi: true}});
+    await client.readAccount();
+    return 'ready';
+  } catch (error) {
+    const code = (error as {code?: unknown}).code;
+    if (code === 'CODEX_LOGIN_REQUIRED') return 'login_required';
+    if (code === 'SUPERVISOR_UNAVAILABLE') return 'supervisor_unavailable';
+    if (code === 'CODEX_RPC_PROTOCOL_ERROR' || code === 'CODEX_PROTOCOL_ERROR') return 'protocol_unsupported';
+    return 'permissions_unavailable';
+  } finally {
+    await client.close().catch(() => undefined);
+  }
 }
 
 const identitySchema = z.strictObject({publicKey: z.string(), privateKey: z.string()}).refine(identity => {
@@ -91,16 +117,29 @@ export async function buildEnvironmentReport(options: EnvironmentOptions): Promi
   const ids:AgentId[]=['codex','opencode','pi','claude_code'];
   const agents=ids.map(id=>({id,version:detected[id]??null,detected:Boolean(detected[id])}));
   const software=Object.entries(detected).map(([id,ver])=>({id,version:ver,detected:true}));
-  const report={protocol_version:PROTOCOL_VERSION,report_revision:1,platform:{os:platform(),arch:arch(),computer_version:options.computerVersion??COMPUTER_VERSION},software,agents};
+  const assistant_engines: DeviceObservation['assistant_engines']=detected.codex ? [{
+    agent:'codex' as const,
+    agent_version:detected.codex,
+    adapter_version:null,
+    status:'unavailable' as const,
+    reason:'adapter_missing' as const,
+    features:[] as DeviceEngineFeature[],
+  }] : [];
+  if (detected.codex && options.nativeAudit) {
+    const status=await options.nativeAudit();
+    const ready=status==='ready';
+    assistant_engines[0]={agent:'codex',agent_version:detected.codex,adapter_version:ready?1:null,status:ready?'ready':'unavailable',reason:ready?null:status,features:ready?[...requiredDeviceEngineFeatures]:[]};
+  }
+  const report={protocol_version:PROTOCOL_VERSION,report_revision:1,platform:{os:platform(),arch:arch(),computer_version:options.computerVersion??COMPUTER_VERSION},software,agents,assistant_engines};
   return deviceObservationSchema.parse(report);
 }
 
-export async function describeWorker(config: WorkerConfig): Promise<DeviceObservation> {
+export async function describeWorker(config: WorkerConfig, options: {nativeAudit?: (params: {executable: string; cwd: string; env: NodeJS.ProcessEnv}) => Promise<AssistantAuditStatus>} = {}): Promise<DeviceObservation> {
   const home = userInfo().homedir;
   const environment = await readDevelopmentEnvironment(home).catch(() => process.env);
   const agentPaths = await resolveAgentPaths({agentPaths: config.agent_paths, envPath: environment.PATH});
   const env = {...environment, PATH: agentEnvironmentPath(agentPaths, environment.PATH)};
-  return buildEnvironmentReport({probe: async tool => {
+  return buildEnvironmentReport({nativeAudit: agentPaths.codex && options.nativeAudit ? () => options.nativeAudit!({executable:agentPaths.codex!,cwd:home,env}) : undefined, probe: async tool => {
     try {
       const executable = agentPaths[tool as AgentId] ?? tool;
       return (await execFileAsync(executable, TOOLS[tool], {cwd: home, env, timeout: 5_000, maxBuffer: 16_384})).stdout.trim();

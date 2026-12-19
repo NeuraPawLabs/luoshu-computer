@@ -22,6 +22,17 @@ describe('worker environment and identity', () => {
     expect(report.protocol_version).toBe(15);
   });
 
+  test('reports the v15 direct assistant engine only after the native audit succeeds', async () => {
+    const report = await buildEnvironmentReport({
+      probe: async tool => ({codex: 'codex-cli 0.160.0'} as Record<string, string>)[tool],
+      nativeAudit: async () => 'ready',
+    });
+    expect(report.assistant_engines).toEqual([{
+      agent: 'codex', agent_version: '0.160.0', adapter_version: 1, status: 'ready', reason: null,
+      features: ['session_resume','turn_status','turn_interrupt','interaction_response','structured_events','attachments','task_operations','delivery'],
+    }]);
+  });
+
   test('persists private identity and policy config with owner-only mode', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'luoshu-worker-'));
     const {identity} = await saveWorkerConfig(dir, { worker_id: 'worker_1', url: 'https://example.test', name: 'desk', capacity: 2 });
