@@ -23,6 +23,8 @@ type NativeModel={
  reasoning?:boolean;
  structured_output?:boolean;
  tool_use?:boolean;
+ reasoning_efforts?:string[];
+ default_protocols?:ModelProtocol[];
 };
 
 type TomlTable=Record<string,string>;
@@ -118,6 +120,17 @@ function modalities(value:unknown):ModelModality[] {
  return [...new Set(value.map(item=>typeof item==='string'?item.toLowerCase():''))].filter((item):item is ModelModality=>['text','image','audio','video','pdf','embedding'].includes(item));
 }
 
+function reasoningEfforts(value:unknown):string[] {
+ const allowed=new Set(['none','minimal','low','medium','high','xhigh','max']);
+ const normalize=(item:unknown)=>{
+  const raw=typeof item==='string'?item:item&&typeof item==='object'&&typeof (item as {effort?:unknown}).effort==='string'?(item as {effort:string}).effort:'';
+  return raw==='off'?'none':allowed.has(raw)?raw:'';
+ };
+ if(Array.isArray(value))return [...new Set(value.map(normalize).filter(Boolean))].slice(0,7);
+ if(value&&typeof value==='object')return [...new Set(Object.keys(value).map(normalize).filter(Boolean))].slice(0,7);
+ return [];
+}
+
 function operationsFor(protocol:ModelProtocol):ModelOperation[] {
  return protocol==='openai_images'?['image_generation']:protocol==='openai_embeddings'?['embedding']:protocol==='openai_audio_speech'?['speech']:protocol==='openai_audio_transcriptions'?['transcription']:protocol==='openai_videos'?['video_generation']:protocol==='typesafe_system_one'?['classifier']:['chat'];
 }
@@ -152,6 +165,7 @@ function inventoryFromNative(models:readonly NativeModel[]):ModelInventory {
   if(model.max_output_tokens!==undefined)prior.max_output_tokens=Math.max(prior.max_output_tokens??0,model.max_output_tokens);
   prior.vision=prior.vision||model.vision;
   prior.reasoning=prior.reasoning||model.reasoning;
+  prior.reasoning_efforts=[...new Set([...(prior.reasoning_efforts??[]),...(model.reasoning_efforts??[])])];
   prior.structured_output=prior.structured_output||model.structured_output;
   prior.tool_use=prior.tool_use!==false||model.tool_use!==false;
   if(!prior.api_key&&model.api_key)prior.api_key=model.api_key;
@@ -162,6 +176,8 @@ function inventoryFromNative(models:readonly NativeModel[]):ModelInventory {
   reports.push({
    model_id:model.model_id,canonical_id:model.model_id,revision:'native',deployment_fingerprint,aliases:[],operations:model.operations??operationsFor(model.protocol),input_modalities:model.input_modalities??['text'],output_modalities:model.output_modalities??['text'],protocols,
    capabilities:{tool_use:model.tool_use??true,streaming:true,vision:model.vision??false,structured_output:model.structured_output??false,reasoning:model.reasoning??false},
+   ...(model.reasoning_efforts?.length?{reasoning_efforts:[...model.reasoning_efforts]}:{}),
+   ...(model.default_protocols?.length?{default_protocols:[...model.default_protocols]}:{}),
    limits:{context_tokens:number(model.context_tokens,8192),max_output_tokens:number(model.max_output_tokens,2048)},status:'ready',
   });
   for(const protocol of protocols){
@@ -291,10 +307,12 @@ async function discoverCodex(environment:NodeJS.ProcessEnv):Promise<NativeModel[
   const id=modelId(entry?.slug??entry?.id);
   if(!id||syntheticRoutingModel(id)||seen.has(id))return;
   seen.add(id);
-  out.push(nativeModel({model_id:id,base_url:base!,api_key:apiKey,protocol:protocol(entry?.wire_api??entry?.api,providerName)||wire,
+  const entryProtocol=protocol(entry?.wire_api??entry?.api,providerName)||wire;
+  out.push(nativeModel({model_id:id,base_url:base!,api_key:apiKey,protocol:entryProtocol,default_protocols:config.top.model===id?[entryProtocol]:undefined,
    context_tokens:number(entry?.context_window??entry?.contextWindow,8192),max_output_tokens:number(entry?.max_output_tokens??entry?.maxTokens,2048),
    input_modalities:modalities(entry?.input_modalities??entry?.input),output_modalities:['text'],operations:['chat'],
    vision:inputHasImage(entry?.input_modalities??entry?.input),reasoning:Boolean(entry?.reasoning)||Array.isArray(entry?.supported_reasoning_levels)&&entry.supported_reasoning_levels.length>0,
+   reasoning_efforts:reasoningEfforts(entry?.supported_reasoning_levels),
    structured_output:Boolean(entry?.structured_output),tool_use:entry?.capabilities?.tools?.supported!==false})!);
  };
  for(const entry of entries)add(entry);
@@ -321,7 +339,7 @@ async function discoverPi(environment:NodeJS.ProcessEnv):Promise<NativeModel[]> 
    const base=validBaseURL(entry?.baseUrl??entry?.base_url)||providerBase;
    const id=modelId(entry?.id);
    if(!id||syntheticRoutingModel(id)||!base)continue;
-   out.push(nativeModel({model_id:id,base_url:base,api_key:providerKey,protocol:api,operations:['chat'],input_modalities:modalities(entry?.input),output_modalities:['text'],context_tokens:number(entry?.contextWindow,8192),max_output_tokens:number(entry?.maxTokens,2048),vision:inputHasImage(entry?.input),reasoning:Boolean(entry?.reasoning)||Boolean(entry?.thinkingLevelMap),structured_output:entry?.compat?.supportsStrictMode===true,tool_use:true})!);
+   out.push(nativeModel({model_id:id,base_url:base,api_key:providerKey,protocol:api,operations:['chat'],input_modalities:modalities(entry?.input),output_modalities:['text'],context_tokens:number(entry?.contextWindow,8192),max_output_tokens:number(entry?.maxTokens,2048),vision:inputHasImage(entry?.input),reasoning:Boolean(entry?.reasoning)||Boolean(entry?.thinkingLevelMap),reasoning_efforts:reasoningEfforts(entry?.thinkingLevelMap),structured_output:entry?.compat?.supportsStrictMode===true,tool_use:true})!);
   }
  }
  const extension=await readText(join(dir,'extensions','magpie.ts'));
@@ -419,7 +437,7 @@ async function discoverClaude(environment:NodeJS.ProcessEnv):Promise<NativeModel
   const id=claudeModelID(value);
   if(!id||syntheticRoutingModel(id))return;
   const existing=found.get(id);
-  const model=nativeModel({model_id:id,base_url:base,api_key:apiKey,protocol:'anthropic_messages',operations:['chat'],input_modalities:metadata.runtime?.capabilities?.includes('mm_images')?['text','image']:['text'],output_modalities:['text'],context_tokens:number(metadata.runtime?.max_input_tokens??metadata.context_tokens,8192),max_output_tokens:number(metadata.runtime?.max_output_tokens??metadata.max_output_tokens,2048),vision:Array.isArray(metadata.runtime?.capabilities)&&metadata.runtime.capabilities.includes('mm_images'),reasoning:Array.isArray(metadata.runtime?.effort_levels)&&metadata.runtime.effort_levels.length>0,tool_use:true});
+  const model=nativeModel({model_id:id,base_url:base,api_key:apiKey,protocol:'anthropic_messages',operations:['chat'],input_modalities:metadata.runtime?.capabilities?.includes('mm_images')?['text','image']:['text'],output_modalities:['text'],context_tokens:number(metadata.runtime?.max_input_tokens??metadata.context_tokens,8192),max_output_tokens:number(metadata.runtime?.max_output_tokens??metadata.max_output_tokens,2048),vision:Array.isArray(metadata.runtime?.capabilities)&&metadata.runtime.capabilities.includes('mm_images'),reasoning:Array.isArray(metadata.runtime?.effort_levels)&&metadata.runtime.effort_levels.length>0,reasoning_efforts:reasoningEfforts(metadata.runtime?.effort_levels),tool_use:true});
   if(model&&!existing)found.set(id,model);
  };
  for(const [key,value] of Object.entries(environment))if(/^(ANTHROPIC_MODEL|ANTHROPIC_DEFAULT_.*_MODEL|ANTHROPIC_SMALL_FAST_MODEL|CLAUDE_CODE_SUBAGENT_MODEL|CLAUDE_CODE_AUTO_MODE_MODEL)$/u.test(key))add(value);

@@ -37,9 +37,10 @@ export function runStreamJsonChat(context:ChatAgentContext,kind:Kind):ChatNative
  const stop=async()=>{stopSignal.abort();child?.stdin.end();child?.kill('SIGTERM');if(child)await child.confirmNativeExit().catch(()=>undefined);};
  return {run:async()=>{
   try{
-   const args=kind==='pi'?['--mode','rpc',...(context.nativeSessionId?['--session',context.nativeSessionId]:['--no-session']),...(context.model?['--model',context.model.modelId]:[])] :
+   const effort=context.model?.reasoningEffort&&context.model.reasoningEffort!=='none'?context.model.reasoningEffort:context.model?.reasoningEffort==='none'?'off':undefined;
+   const args=kind==='pi'?['--mode','rpc',...(context.nativeSessionId?['--session',context.nativeSessionId]:['--no-session']),...(context.model?['--model',context.model.modelId]:[]),...(effort?['--thinking',effort]:[])] :
     ['-p','--output-format','stream-json','--input-format','stream-json','--dangerously-skip-permissions',...(context.nativeSessionId?['--resume',context.nativeSessionId]:['--session-id',context.id]),
-      ...(context.model?['--model',context.model.modelId]:[])];
+      ...(context.model?['--model',context.model.modelId]:[]),...(effort?['--effort',effort]:[])];
    const env=context.model?{...context.environment,
     ...(kind==='claude_code'?{ANTHROPIC_BASE_URL:`${context.model.origin}/v1`,ANTHROPIC_API_KEY:context.model.token}:{OPENAI_BASE_URL:`${context.model.origin}/v1`,OPENAI_API_KEY:context.model.token}),
    }:context.environment;

@@ -13,6 +13,7 @@ const route = {
   deployment_fingerprint: fingerprint,
   operation: modelOperationSchema,
   client_protocol: modelProtocolSchema,
+  reasoning_effort: z.string().min(1).max(32).optional(),
 };
 export const workerModelSelectionSchema = z.strictObject({worker_id: idSchema, ...route});
 export type WorkerModelSelection = z.infer<typeof workerModelSelectionSchema>;

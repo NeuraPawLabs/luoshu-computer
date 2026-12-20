@@ -7,7 +7,7 @@ import {NativeUnitRegistry} from '../engines/native-unit-registry.js';
 import {DevelopmentWriterConflict,overlapsDirectory} from './workspace-writer.js';
 
 interface TurnRow {id:string;chat_id:string;fingerprint:string;owner:string;status:ChatTurn['status'];snapshot:string}
-interface ThreadRow {path:string;agent:string;native_session_id:string|null}
+interface ThreadRow {path:string;agent:ChatAgent;native_session_id:string|null}
 interface ResponseRow {fingerprint:string;state:'pending'|'applied'|'unknown'}
 export interface CapturedChatFile {file:ChatFile;bytes:Buffer;sha256:string}
 
@@ -148,6 +148,9 @@ export class ChatJournal {
       this.db.prepare('DELETE FROM chat_turns WHERE chat_id=?').run(chatId);
       this.db.prepare('DELETE FROM chat_inputs WHERE chat_id=?').run(chatId);
     }).immediate();
+  }
+  thread(chatId:string):ThreadRow|undefined {
+    return this.db.prepare('SELECT path,agent,native_session_id FROM chat_threads WHERE id=?').get(chatId) as ThreadRow|undefined;
   }
   prepareResponse(command:ChatRespond){
     const {turn_id,request_id,interaction_id,response}=command;

@@ -15,7 +15,7 @@ type WorkerFrame=Extract<WorkerMessage,{session_id:string}>;
 type OpenSession={abort:AbortController;task:string;close:()=>void};
 type Provider=OpenSession&{grant:ModelSessionPrepare;keyPair:ReturnType<typeof keys>;psk?:Buffer;port?:number;loopback:string};
 type Consumer=OpenSession&{grant:ModelSessionOpen;psk:Buffer;ready:boolean;proxyOpen:boolean;useRelay:boolean};
-export type ModelProxy={origin:string;token:string;protocol:ModelProtocol;operation:ModelOperation;modelId:string;close:()=>void};
+export type ModelProxy={origin:string;token:string;protocol:ModelProtocol;operation:ModelOperation;modelId:string;reasoningEffort?:string;close:()=>void};
 interface Options {
  origin:string;
  send:(frame:WorkerFrame)=>void;
@@ -138,7 +138,7 @@ export class WorkerModelSessions {
   signal.addEventListener('abort',()=>{server.closeAllConnections();close();},{once:true});
   try{
    const port=await listen(server,'127.0.0.1',signal);
-   return {origin:`http://127.0.0.1:${port}`,token,protocol:session.grant.client_protocol,operation:session.grant.operation,modelId:session.grant.model_id,close};
+   return {origin:`http://127.0.0.1:${port}`,token,protocol:session.grant.client_protocol,operation:session.grant.operation,modelId:session.grant.model_id,...(session.grant.reasoning_effort?{reasoningEffort:session.grant.reasoning_effort}:{}),close};
   }catch(error){close();throw error;}
  }
 

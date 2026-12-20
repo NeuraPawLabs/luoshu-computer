@@ -10,6 +10,7 @@ import {chatAgentSchema,chatInteractionSchema,developmentChatCommand,type ChatAg
 import {activeTurn,ChatJournal,ChatRequestError,type CapturedChatFile} from './chat-journal.js';
 import {chatFileCandidates,collectChatFiles,fileDigest} from './chat-files.js';
 import {DevelopmentFiles} from './files.js';
+import {DevelopmentAgentSessions} from './agent-sessions.js';
 import {containsDirectory} from '../shared/local-path.js';
 import {DevelopmentWriterConflict,overlapsDirectory} from './workspace-writer.js';
 import {resolveDevelopmentAgent} from './sessions.js';
@@ -131,7 +132,20 @@ export class DevelopmentChat {
       }
       case 'chat_turn_content': return {items:this.journal.content(command.chat_id,command.turn_ids)};
       case 'chat_turn_output': return this.journal.output(command.turn_id,command.after);
-      case 'chat_content_delete': this.journal.deleteContent(command.chat_id);return {deleted:true};
+      case 'chat_content_delete': {
+        await this.journal.units.quiesce(command.chat_id);
+        const thread=this.journal.thread(command.chat_id);
+        if (!thread&&command.native_session_ids.length) throw new ChatRequestError('The Worker could not locate the native session binding.');
+        if (thread) {
+          const baseEnvironment=await this.options.loadEnvironment(thread.path).catch(()=>process.env);
+          const sessions=new DevelopmentAgentSessions({cwd:thread.path,environment:await managedDevelopmentEnvironment(this.options.stateDir,baseEnvironment)});
+          const nativeIds=new Set(command.native_session_ids);
+          if (thread.native_session_id) nativeIds.add(thread.native_session_id);
+          for (const nativeId of nativeIds) await sessions.delete(thread.agent,thread.path,nativeId);
+        }
+        this.journal.deleteContent(command.chat_id);
+        return {deleted:true};
+      }
       case 'chat_response_prepare': {
         const response={...command,action:'chat_turn_respond' as const};
         const turn=this.require(command.turn_id);

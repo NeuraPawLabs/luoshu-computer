@@ -1,10 +1,11 @@
 import {realpath} from 'node:fs/promises';
-import {isAbsolute} from 'node:path';
+import {dirname,isAbsolute} from 'node:path';
 import {z} from 'zod';
 import {COMPUTER_VERSION} from '../cli/version.js';
 import {CodexAppServerClient} from '../engines/codex-rpc.js';
 import {CodexInteractions} from '../engines/codex-interactions.js';
 import {CodexTurnProjection} from '../engines/codex-events.js';
+import {nativePermissions} from '../engines/native-permissions.js';
 import type {EngineEventPayload} from '../protocol/index.js';
 import {chatLatch,chatText,UnknownChatOutcome,type ChatAgentContext,type ChatNativeAgent} from './chat-native.js';
 
@@ -137,7 +138,7 @@ export function runCodexChat(context:ChatAgentContext):ChatNativeAgent {
   const model=context.model;
   const modelOptions=model?{model:model.modelId,modelProvider:'luoshu_worker',config:{'model_providers.luoshu_worker':{
     name:'Luoshu Worker',base_url:`${model.origin}/v1`,wire_api:'responses',env_key:'LUOSHU_WORKER_MODEL_KEY',requires_openai_auth:true,
-  }}}:{};
+  },...(model.reasoningEffort?{model_reasoning_effort:model.reasoningEffort}:{} )}}:{};
   const client=new CodexAppServerClient({cwd:context.cwd,env:model?{...context.environment,LUOSHU_WORKER_MODEL_KEY:model.token}:context.environment,executable:context.executable,nativeLease:context.nativeLease,
     onNotification:notification,onClosed:()=>done.resolve(),onServerRequest:async request=>{
       await acknowledged.promise;
@@ -154,14 +155,15 @@ export function runCodexChat(context:ChatAgentContext):ChatNativeAgent {
   return {
     run:async()=>{
       try {
-        await client.runtimeExecutable();
+        const executablePath=await client.runtimeExecutable();
+        const permissionScope=nativePermissions({session:`development:${context.chatId}`,cwd:context.cwd,runtime:dirname(executablePath),read:[],write:[],mode:'danger-full-access'});
         context.assertCurrent();
         await client.initialize({clientInfo,capabilities:{experimentalApi:true}});
         context.assertCurrent();
         if(context.inputKind==='native_command')throw Error('Codex App Server does not expose this TUI slash command.');
         const thread=context.nativeSessionId?
-          await client.resumeNativeThread({cwd:context.cwd,threadId:context.nativeSessionId,...modelOptions}):
-          await client.startNativeThread({cwd:context.cwd,serviceName:'luoshu-development',...modelOptions});
+          await client.resumeNativeThread({cwd:context.cwd,threadId:context.nativeSessionId,permissionScope,...modelOptions}):
+          await client.startNativeThread({cwd:context.cwd,serviceName:'luoshu-development',permissionScope,...modelOptions});
         threadId=nativeId.parse(thread.id);
         if (context.nativeSessionId&&context.nativeSessionId!==threadId) throw Error('Codex resumed another native thread');
         context.publish({native_session_id:threadId});

@@ -47,6 +47,9 @@ test('invalid unit names are rejected before spawning',()=>{expect(()=>spawnSyst
 test('target environment does not permit service secrets or runtime injection',()=>{
  expect(nativeTargetEnvironment({HOME:'/fixture',CODEX_HOME:'/fixture/codex',PATH:'/usr/bin',LANG:'zh_CN.UTF-8',LC_CTYPE:'UTF-8',XDG_CONFIG_HOME:'/fixture/config',LUOSHU_SERVICES_KEY:'synthetic',LUOSHU_TOKEN:'synthetic',NODE_OPTIONS:'--require unsafe',LD_PRELOAD:'/unsafe',XDG_ARBITRARY_SECRET:'synthetic',DBUS_SESSION_BUS_ADDRESS:'private',TMPDIR:'bad\nvalue'})).toEqual({HOME:'/fixture',CODEX_HOME:'/fixture/codex',PATH:'/usr/bin',LANG:'zh_CN.UTF-8',LC_CTYPE:'UTF-8',XDG_CONFIG_HOME:'/fixture/config'});
 });
+test('Codex receives only the temporary Luoshu model credential',()=>{
+ expect(nativeTargetEnvironment({HOME:'/fixture',PATH:'/usr/bin',LUOSHU_WORKER_MODEL_KEY:'temporary-model-token',LUOSHU_ENGINE_CREDENTIALS_KEY:'must-not-forward'},'codex')).toEqual({HOME:'/fixture',PATH:'/usr/bin',LUOSHU_WORKER_MODEL_KEY:'temporary-model-token'});
+});
 test('missing systemd executable yields a bounded launch error without an unhandled stack',async()=>{
  const root=await mkdtemp(join(tmpdir(),'native-no-systemd-'));
  const child=spawn(process.execPath,[...nativeModuleArguments('native-systemd-supervisor'),'--run'],{env:{PATH:root},stdio:['pipe','pipe','pipe','ipc']});

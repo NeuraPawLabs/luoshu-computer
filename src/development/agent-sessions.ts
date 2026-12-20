@@ -2,8 +2,8 @@ import Database from 'better-sqlite3';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { open, readdir, readFile, stat } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { open, readdir, readFile, rm, stat, unlink } from 'node:fs/promises';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import {developmentAgentSessionSummarySchema, type AgentId, type DevelopmentHistory, type DevelopmentHistoryCursor, type DevelopmentHistoryMessage, type DevelopmentResult} from '../protocol/index.js';
 
@@ -187,6 +187,23 @@ export class DevelopmentAgentSessions {
       return this.hasOpenCodeSession(db,cwd,id);
     } catch {return false;}
     finally {db?.close();}
+  }
+
+  async delete(agent:AgentId,cwd:string,id:string):Promise<void> {
+    if(agent==='codex') {
+      await this.deleteCodex(cwd,id);
+      return;
+    }
+    if(agent==='opencode') {
+      this.deleteOpenCode(cwd,id);
+      return;
+    }
+    const session=agent==='pi'?await this.piSession(cwd,id):await this.claudeSession(cwd,id);
+    if (!session) return;
+    await unlink(session.file).catch(error=>{
+      if ((error as NodeJS.ErrnoException).code!=='ENOENT') throw error;
+    });
+    if (agent==='claude_code') await rm(join(dirname(session.file),id),{recursive:true,force:true});
   }
 
   async savedHistory(agent:AgentId,cwd:string,id:string,copies?:HistoryCopies):Promise<DevelopmentHistory> {
@@ -599,6 +616,62 @@ export class DevelopmentAgentSessions {
 
   private hasOpenCodeSession(db:Database.Database,cwd:string,id:string):boolean {
     return Boolean(db.prepare('SELECT 1 FROM session WHERE id = ? AND directory = ? AND (time_archived IS NULL OR time_archived = 0)').get(id,cwd));
+  }
+
+  private deleteOpenCode(cwd:string,id:string):void {
+    let db:Database.Database|undefined;
+    try {
+      db=new Database(this.openCodeDb,{fileMustExist:true,timeout:200});
+      if (!this.hasOpenCodeSession(db,cwd,id)) return;
+      db.transaction(()=>{
+        db!.prepare('DELETE FROM part WHERE session_id=?').run(id);
+        db!.prepare('DELETE FROM message WHERE session_id=?').run(id);
+        db!.prepare('DELETE FROM session WHERE id=? AND directory=?').run(id,cwd);
+      })();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code!=='SQLITE_CANTOPEN') throw error;
+    } finally { db?.close(); }
+  }
+
+  private async deleteCodex(cwd:string,id:string):Promise<void> {
+    const rollouts=new Set<string>();
+    let found=false;
+    for (const file of await this.codexStateFiles()) {
+      let db:Database.Database|undefined;
+      try {
+        db=new Database(file,{fileMustExist:true,timeout:200});
+        const columns=db.pragma('table_info(threads)') as {name:string}[];
+        if (!columns.some(column=>column.name==='id')||!columns.some(column=>column.name==='cwd')) continue;
+        const rollout=columns.some(column=>column.name==='rollout_path')?'rollout_path':'NULL AS rollout_path';
+        const row=db.prepare(`SELECT ${rollout} FROM threads WHERE id=? AND cwd=?`).get(id,cwd) as {rollout_path?:string}|undefined;
+        if (row) found=true;
+        if (row?.rollout_path) rollouts.add(row.rollout_path);
+        db.transaction(()=>{db!.prepare('DELETE FROM threads WHERE id=? AND cwd=?').run(id,cwd);})();
+      } finally { db?.close(); }
+    }
+
+    const history=join(this.codexHome,'thread_history_1.sqlite');
+    let historyDb:Database.Database|undefined;
+    try {
+      historyDb=new Database(history,{fileMustExist:true,timeout:200});
+      if (found&&historyDb.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_items'").get()) {
+        historyDb.transaction(()=>{historyDb!.prepare('DELETE FROM thread_items WHERE thread_id=?').run(id);})();
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code!=='SQLITE_CANTOPEN') throw error;
+    } finally { historyDb?.close(); }
+
+    const root=resolve(this.codexHome);
+    for (const rollout of rollouts) {
+      const path=resolve(this.codexHome,rollout);
+      const fromRoot=relative(root,path);
+      if (!fromRoot||fromRoot==='..'||fromRoot.startsWith(`..${sep}`)||isAbsolute(fromRoot)) {
+        throw Error('Codex session rollout is outside the managed Codex home');
+      }
+      await unlink(path).catch(error=>{
+        if ((error as NodeJS.ErrnoException).code!=='ENOENT') throw error;
+      });
+    }
   }
 
   private async listCodex(cwd?:string,limit=SESSION_LIST_LIMIT):Promise<SessionList> {

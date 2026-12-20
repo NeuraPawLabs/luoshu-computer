@@ -130,3 +130,51 @@ test('returns an empty list when an Agent has no native session store', async ()
   await expect(sessions.list('codex', '/workspace/project')).resolves.toMatchObject({ sessions: [], truncated: false });
   await expect(sessions.list('opencode', '/workspace/project')).resolves.toMatchObject({ sessions: [], truncated: false });
 });
+
+test('deletes managed native sessions while keeping sessions from another project', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'luoshu-session-delete-'));
+  const project = join(root, 'project');
+  const other = join(root, 'other');
+  const codexHome = join(root, '.codex');
+  const opencodeDataDir = join(root, 'opencode');
+  const piSessions = join(root, '.pi', 'agent', 'sessions', '--' + project.slice(1).replaceAll('/', '-') + '--');
+  const claudeProjects = join(root, '.claude', 'projects', project.replaceAll('/', '-'));
+  await mkdir(project, { recursive: true });
+  await mkdir(other, { recursive: true });
+  await mkdir(codexHome, { recursive: true });
+  await mkdir(opencodeDataDir, { recursive: true });
+  await mkdir(piSessions, { recursive: true });
+  await mkdir(claudeProjects, { recursive: true });
+
+  const rollout = join(codexHome, 'rollout.jsonl');
+  const codex = new Database(join(codexHome, 'state_1.sqlite'));
+  codex.exec('CREATE TABLE threads (id TEXT, cwd TEXT, rollout_path TEXT, archived INTEGER)');
+  codex.prepare('INSERT INTO threads VALUES (?, ?, ?, ?)').run('codex-project', project, rollout, 0);
+  codex.prepare('INSERT INTO threads VALUES (?, ?, ?, ?)').run('codex-other', other, join(codexHome, 'other.jsonl'), 0);
+  codex.close();
+  await writeFile(rollout, 'project rollout');
+
+  const opencode = new Database(join(opencodeDataDir, 'opencode.db'));
+  opencode.exec('CREATE TABLE session (id TEXT, title TEXT, time_created INTEGER, time_updated INTEGER, time_archived INTEGER, directory TEXT); CREATE TABLE message (id TEXT, session_id TEXT); CREATE TABLE part (id TEXT, message_id TEXT, session_id TEXT)');
+  opencode.prepare('INSERT INTO session VALUES (?, ?, ?, ?, ?, ?)').run('opencode-project', 'Project', 1, 1, null, project);
+  opencode.prepare('INSERT INTO session VALUES (?, ?, ?, ?, ?, ?)').run('opencode-other', 'Other', 1, 1, null, other);
+  opencode.prepare('INSERT INTO message VALUES (?, ?)').run('message-project', 'opencode-project');
+  opencode.prepare('INSERT INTO part VALUES (?, ?, ?)').run('part-project', 'message-project', 'opencode-project');
+  opencode.close();
+
+  await writeFile(join(piSessions, '2026-01-01_pi-project.jsonl'), JSON.stringify({ type: 'session', id: 'pi-project', cwd: project }));
+  await writeFile(join(claudeProjects, 'claude-project.jsonl'), JSON.stringify({ type: 'session', sessionId: 'claude-project', cwd: project }));
+
+  const sessions = new DevelopmentAgentSessions({ codexHome, opencodeDataDir, environment: { HOME: root } });
+  await sessions.delete('codex', project, 'codex-project');
+  await sessions.delete('opencode', project, 'opencode-project');
+  await sessions.delete('pi', project, 'pi-project');
+  await sessions.delete('claude_code', project, 'claude-project');
+
+  await expect(sessions.hasSavedSession('codex', project, 'codex-project')).resolves.toBe(false);
+  await expect(sessions.hasSavedSession('codex', other, 'codex-other')).resolves.toBe(true);
+  await expect(sessions.hasSavedSession('opencode', project, 'opencode-project')).resolves.toBe(false);
+  await expect(sessions.hasSavedSession('opencode', other, 'opencode-other')).resolves.toBe(true);
+  await expect(sessions.hasSavedSession('pi', project, 'pi-project')).resolves.toBe(false);
+  await expect(sessions.hasSavedSession('claude_code', project, 'claude-project')).resolves.toBe(false);
+});

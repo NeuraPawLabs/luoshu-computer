@@ -28,6 +28,8 @@ test('discovers native Codex and Pi catalogs without exposing credentials',async
   expect(JSON.stringify(inventory.models)).not.toContain('private-pi-key');
   expect(JSON.stringify(inventory.models)).not.toContain('private-codex-key');
   const pi=inventory.models.find(model=>model.model_id==='qwen-local')!;
+  expect(inventory.models.find(model=>model.model_id==='llama-local')?.reasoning_efforts).toEqual(['medium']);
+  expect(inventory.models.find(model=>model.model_id==='qwen-local')?.reasoning_efforts).toEqual(['high']);
   expect(pi.protocols).toEqual(['openai_responses','openai_chat_completions']);
   expect(pi.limits.context_tokens).toBe(32768);
   expect(pi.limits.max_output_tokens).toBe(4096);

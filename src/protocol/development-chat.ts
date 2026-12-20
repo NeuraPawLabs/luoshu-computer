@@ -37,7 +37,7 @@ export const developmentChatCommand = z.discriminatedUnion('action',[
   z.strictObject({action:z.literal('chat_turn_dispatch'),...turnRef,native_session_id:nativeSession,model_session_id:id.optional()}),
   z.strictObject({action:z.literal('chat_turn_content'),chat_id:id,turn_ids:z.array(id).min(1).max(4)}),
   z.strictObject({action:z.literal('chat_turn_output'),turn_id:id,after:z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER)}),
-  z.strictObject({action:z.literal('chat_content_delete'),chat_id:id}),
+  z.strictObject({action:z.literal('chat_content_delete'),chat_id:id,native_session_ids:z.array(nativeId).max(64).default([])}),
   z.strictObject({action:z.literal('chat_turn_read'),turn_id:id}),
   z.strictObject({action:z.literal('chat_turn_cancel'),turn_id:id}),
   z.strictObject({action:z.literal('chat_turn_file'),turn_id:id,path:chatFilePath}),

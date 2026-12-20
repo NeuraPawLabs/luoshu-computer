@@ -26,7 +26,7 @@ export interface CodexRpcServerRequest {id:RpcId;method:string;params:unknown}
 export interface CodexRpcOptions {spawn?:()=>CodexRpcProcess;executable?:string;cwd?:string;env?:NodeJS.ProcessEnv;nativeLease?:()=>Promise<NativeUnitLease>;requestTimeoutMs?:number;onClosed?:()=>void;onServerRequest?:(request:CodexRpcServerRequest)=>Promise<unknown>;onNotification?:(method:string,params:unknown)=>void}
 const unknownError=()=>Object.assign(new Error('Codex request was accepted or may have executed, but its response was lost; reconciliation is required'),{code:'CODEX_RPC_UNKNOWN'});
 interface ThreadOptions {cwd:string;permissionScope:NativePermissions;model?:string;modelProvider?:string;config?:Record<string,unknown>;approvalPolicy?:NativeApprovalPolicy;approvalsReviewer?:'user';developerInstructions?:string;dynamicTools?:Array<{type:'function';name:string;description:string;inputSchema:unknown}>}
-type NativeModelOptions=Pick<ThreadOptions,'model'|'modelProvider'|'config'>;
+type NativeModelOptions=Pick<ThreadOptions,'model'|'modelProvider'|'config'>&{permissionScope?:NativePermissions};
 export type NativeAccountRead={requiresOpenaiAuth:boolean;accountPresent:boolean};
 // Verified Codex 0.160.x GetAccountResponse. Only this small projection is returned;
 // account fields never enter Worker reports or the execution journal.
@@ -103,7 +103,7 @@ export class CodexAppServerClient {
    const args=['app-server','--listen','stdio://'];
    // Preflight is intentionally asynchronous in production initialization;
    // spawnSystemdSupervisor itself fails closed if user systemd is unavailable.
-   return spawnSystemdSupervisor({executable:this.executablePath!,args,cwd:this.options.cwd,env,lease:this.unitLease});
+   return spawnSystemdSupervisor({executable:this.executablePath!,args,cwd:this.options.cwd,env,lease:this.unitLease,agent:'codex'});
   }
   const source=import.meta.url.endsWith('.ts'),guardian=fileURLToPath(new URL(source?'./native-guardian.ts':'./native-guardian.js',import.meta.url));
   const args=[...(source?['--import',import.meta.resolve('tsx')]:[]),guardian,this.executablePath!,'app-server','--listen','stdio://'];
@@ -169,9 +169,13 @@ export class CodexAppServerClient {
   * In particular, do not attach a transient named permission profile: the CLI must be able to resume the
   * resulting rollout after the App Server process exits. */
  startNativeThread(params:NativeModelOptions&{cwd:string;serviceName?:string;dynamicTools?:Array<{type:'function';name:string;description:string;inputSchema:unknown}>}){
+  const scope=params.permissionScope;
+  if(scope)return this.request<unknown>('thread/start',this.threadParams({...params,permissionScope:scope})).then(value=>this.threadObject(value,{...params,permissionScope:scope}));
   return this.request<unknown>('thread/start',params).then(value=>this.nativeThreadIdentity(value,params.cwd));
  }
  resumeNativeThread(params:NativeModelOptions&{cwd:string;threadId:string}){
+  const scope=params.permissionScope;
+  if(scope)return this.request<unknown>('thread/resume',this.threadParams({...params,permissionScope:scope})).then(value=>this.threadObject(value,{...params,permissionScope:scope}));
   return this.request<unknown>('thread/resume',params).then(value=>this.nativeThreadIdentity(value,params.cwd));
  }
  private nativeThreadIdentity(value:unknown,cwd:string){
@@ -215,12 +219,12 @@ export class CodexAppServerClient {
  });}
  private protocolFail(message:string){const error=Object.assign(new Error(message),{code:'CODEX_RPC_PROTOCOL_ERROR'});this.failPending(error);this.closed=true;this.notifyClosed();void this.close().catch(()=>undefined);}
  private failPending(error:unknown){for(const [id,pending] of this.pending){clearTimeout(pending.timer);pending.reject(error);}this.pending.clear();}
- private nativeObject(value:unknown,key:'thread'|'turn'):{id:string;sessionId?:string;status?:string}{
+ private nativeObject(value:unknown,key:'thread'|'turn'):{id:string;sessionId?:string;status?:string;name?:string}{
   const record=value&&typeof value==='object'?(value as Record<string,unknown>)[key]:null;
   if(!record||typeof record!=='object'||typeof (record as {id?:unknown}).id!=='string'||!(record as {id:string}).id)throw Object.assign(Error('Invalid Codex native '+key+' response'),{code:'CODEX_RPC_PROTOCOL_ERROR'});
-  return record as {id:string;sessionId?:string;status?:string};
+  return record as {id:string;sessionId?:string;status?:string;name?:string};
  }
- private threadObject(value:unknown,{cwd,permissionScope:expected,approvalPolicy}:ThreadOptions){const native=this.nativeObject(value,'thread'),policy=validateNativePolicy(value,cwd,expected,approvalPolicy);return{id:native.id,...(native.sessionId?{sessionId:native.sessionId}:{}),policy,activePermissionProfile:{id:expected.id,extends:null},runtimeWorkspaceRoots:expected.runtimeWorkspaceRoots};}
+ private threadObject(value:unknown,{cwd,permissionScope:expected,approvalPolicy}:ThreadOptions){const native=this.nativeObject(value,'thread'),policy=validateNativePolicy(value,cwd,expected,approvalPolicy);return{id:native.id,...(native.sessionId?{sessionId:native.sessionId}:{}),...(typeof (native as {name?:unknown}).name==='string'?{name:(native as {name:string}).name}:{}),policy,activePermissionProfile:{id:expected.id,extends:null},runtimeWorkspaceRoots:expected.runtimeWorkspaceRoots};}
  close():Promise<void>{
   this.closed=true;this.failPending(new Error('Codex RPC client closed'));this.notifyClosed();
   const child=this.process;if(!child)return this.preparingProcess?this.preparingProcess.catch(()=>undefined).then(()=>this.exited):this.exited;
