@@ -5,7 +5,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {z} from 'zod';
 import {assertSystemdUserAvailable,spawnSystemdSupervisor,type NativeSystemdProcess} from '../engines/native-systemd-supervisor.js';
 import type {NativeUnitLease} from '../engines/native-unit-registry.js';
-import {chatLatch,chatText,providerTelemetry,UnknownChatOutcome,type ChatAgentContext,type ChatNativeAgent} from './chat-native.js';
+import {chatLatch,chatText,openCodeTelemetry,UnknownChatOutcome,type ChatAgentContext,type ChatNativeAgent} from './chat-native.js';
 import type {ChatResponse} from '../protocol/development-chat.js';
 
 const sessionId=z.string().regex(/^ses[a-zA-Z0-9_]{1,190}$/u);
@@ -16,7 +16,7 @@ const questionSchema=z.object({id:z.string().regex(/^que[a-zA-Z0-9_]{1,190}$/u),
   question:z.string(),options:z.array(z.object({label:z.string().max(4096)})).max(32),multiple:z.boolean().optional(),
 })).min(1).max(32)});
 const textPart=z.object({id:z.string(),type:z.literal('text'),text:z.string(),synthetic:z.boolean().optional(),ignored:z.boolean().optional()});
-const messageSchema=z.object({info:z.object({id:z.string(),sessionID:sessionId,parentID:z.string(),role:z.literal('assistant'),error:z.unknown().optional()}),parts:z.array(z.unknown())});
+const messageSchema=z.object({info:z.object({id:z.string(),sessionID:sessionId,parentID:z.string(),role:z.literal('assistant'),error:z.unknown().optional(),tokens:z.unknown().optional()}),parts:z.array(z.unknown())});
 const completedFileTool=z.object({type:z.literal('tool'),tool:z.enum(['write','edit','multiedit','apply_patch']),state:z.object({
   status:z.literal('completed'),input:z.object({filePath:z.string().optional()}),metadata:z.unknown().optional(),
 })});
@@ -142,7 +142,6 @@ export function runOpenCodeChat(context:ChatAgentContext):ChatNativeAgent {
     const parsed=eventSchema.safeParse(raw);
     if (!parsed.success) return;
     const {type,properties}=parsed.data;
-    const telemetry=providerTelemetry(properties);if(telemetry)context.publish({telemetry});
     if (type==='server.connected') {connected.resolve();return;}
     if (!session||!submitted) return;
     if(type==='session.updated'){
@@ -152,7 +151,10 @@ export function runOpenCodeChat(context:ChatAgentContext):ChatNativeAgent {
     }
     if (type==='message.updated') {
       const info=object(properties.info);
-      if (info?.sessionID===session&&info.role==='assistant'&&info.parentID===nativeMessage&&typeof info.id==='string') assistantIds.add(info.id);
+      if (info?.sessionID===session&&info.role==='assistant'&&info.parentID===nativeMessage&&typeof info.id==='string') {
+        assistantIds.add(info.id);
+        const exact=openCodeTelemetry(info);if(exact)context.publish({telemetry:exact});
+      }
       return;
     }
     if (type==='message.part.updated') {
@@ -292,6 +294,7 @@ export function runOpenCodeChat(context:ChatAgentContext):ChatNativeAgent {
         const message=messageSchema.parse(await response.json());
         if (message.info.parentID!==nativeMessage||message.info.sessionID!==session) throw Error('OpenCode returned another turn result.');
         postFinished=true;
+        const exact=openCodeTelemetry(message.info);if(exact)context.publish({telemetry:exact});
         const answer=message.parts.map(raw=>textPart.safeParse(raw)).flatMap(part=>part.success&&!part.data.synthetic&&!part.data.ignored?[part.data.text]:[]).join('\n\n');
         const error=object(message.info.error),data=object(error?.data);
         for (const part of message.parts) recordFile(part);

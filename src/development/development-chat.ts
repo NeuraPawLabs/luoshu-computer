@@ -265,12 +265,14 @@ export class DevelopmentChat {
     let terminal:Partial<Omit<ChatTurn,'id'>>|undefined;
     let model:ModelProxy|undefined;
     let telemetryPlugin=new DevelopmentTelemetryPlugin();
-    let telemetryInput=command.text;
     const save=(patch:Partial<Omit<ChatTurn,'id'>>,files?:CapturedChatFile[]) => {
       if (!activeTurn(active.turn.status)) return;
       const {interaction:_old,...previous}=active.turn;
       const interaction=active.interactions.values().next().value;
       const next={...previous,...patch};
+      if (patch.telemetry&&previous.telemetry) {
+        next.telemetry={...previous.telemetry,...patch.telemetry,...(patch.telemetry.context?{context:patch.telemetry.context}: {})};
+      }
       if (activeTurn(next.status)) {
         next.status=interaction?'waiting':'running';
         if (interaction) next.interaction=interaction;
@@ -280,12 +282,9 @@ export class DevelopmentChat {
       if (next.error) next.error=chatText(next.error,2048);
       next.started_at??=active.turn.started_at??Date.now();
       if ((next.reply||next.progress)&&next.first_output_at===undefined) next.first_output_at=Date.now();
-      if (next.status&&!activeTurn(next.status)) {
-        next.finished_at??=Date.now();
-        next.telemetry??=telemetryPlugin.snapshot(telemetryInput,next.reply??'',next.finished_at);
-      } else if (next.telemetry===undefined) {
-        next.telemetry=telemetryPlugin.snapshot(telemetryInput,next.reply??'');
-      }
+      if (next.status&&!activeTurn(next.status)) next.finished_at??=Date.now();
+      const timing=telemetryPlugin.snapshot(next.finished_at??Date.now());
+      next.telemetry={...timing,...next.telemetry};
       const windowTokens=model&&this.options.modelContextWindow?.(model.modelId);
       if (next.telemetry?.context&&next.telemetry.context.window_tokens==null&&windowTokens)
         next.telemetry={...next.telemetry,context:{...next.telemetry.context,window_tokens:windowTokens}};
@@ -308,11 +307,10 @@ export class DevelopmentChat {
         if(!this.options.modelProxy)throw Error('Temporary model transport is unavailable');
         model=await this.options.modelProxy(command.model_session_id,command.turn_id,active.controller.signal,command.agent);
         assertCurrent();
-        telemetryPlugin=new DevelopmentTelemetryPlugin(this.options.modelContextWindow?.(model.modelId));
+        telemetryPlugin=new DevelopmentTelemetryPlugin();
       }
       const priorContext=command.native_session_id===null?this.journal.branchContext(command.chat_id,command.turn_id):'';
       const prompt=priorContext?`Previous Luoshu development conversation. Use it as context only.\n\n${priorContext}\n\nCurrent request:\n${command.text}`:command.text;
-      telemetryInput=prompt;
       const context:ChatAgentContext={id:command.turn_id,chatId:command.chat_id,cwd:command.path,agent:command.agent,
         prompt,executable,environment,stateDir:join(this.options.stateDir,'native-development',`chat-${this.options.binding}`),
         nativeSessionId:active.turn.native_session_id,inputKind:command.input_kind,signal:active.controller.signal,assertCurrent,
