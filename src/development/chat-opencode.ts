@@ -5,7 +5,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {z} from 'zod';
 import {assertSystemdUserAvailable,spawnSystemdSupervisor,type NativeSystemdProcess} from '../engines/native-systemd-supervisor.js';
 import type {NativeUnitLease} from '../engines/native-unit-registry.js';
-import {chatLatch,chatText,UnknownChatOutcome,type ChatAgentContext,type ChatNativeAgent} from './chat-native.js';
+import {chatLatch,chatText,providerTelemetry,UnknownChatOutcome,type ChatAgentContext,type ChatNativeAgent} from './chat-native.js';
 import type {ChatResponse} from '../protocol/development-chat.js';
 
 const sessionId=z.string().regex(/^ses[a-zA-Z0-9_]{1,190}$/u);
@@ -142,6 +142,7 @@ export function runOpenCodeChat(context:ChatAgentContext):ChatNativeAgent {
     const parsed=eventSchema.safeParse(raw);
     if (!parsed.success) return;
     const {type,properties}=parsed.data;
+    const telemetry=providerTelemetry(properties);if(telemetry)context.publish({telemetry});
     if (type==='server.connected') {connected.resolve();return;}
     if (!session||!submitted) return;
     if(type==='session.updated'){

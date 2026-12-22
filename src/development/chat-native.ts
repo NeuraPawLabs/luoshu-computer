@@ -1,7 +1,7 @@
 import {realpath,stat} from 'node:fs/promises';
 import {delimiter,dirname,isAbsolute,relative} from 'node:path';
 import type {NativeUnitLease} from '../engines/native-unit-registry.js';
-import type {ChatAgent,ChatInteraction,ChatOutputBatch,ChatResponse,ChatTurn} from '../protocol/development-chat.js';
+import type {ChatAgent,ChatInteraction,ChatOutputBatch,ChatResponse,ChatTelemetry,ChatTurn} from '../protocol/development-chat.js';
 import {redact} from '../shared/security.js';
 import type {ModelProxy} from '../runtime/model-sessions.js';
 
@@ -36,6 +36,18 @@ export interface ChatNativeAgent {
 }
 
 export const chatText=(value:string,max:number)=>redact(value).slice(0,max);
+
+const record=(value:unknown):Record<string,unknown>|undefined=>value&&typeof value==='object'&&!Array.isArray(value)?value as Record<string,unknown>:undefined;
+const integer=(value:unknown)=>typeof value==='number'&&Number.isSafeInteger(value)&&value>=0?value:undefined;
+export function providerTelemetry(raw:unknown):ChatTelemetry|undefined {
+  const value=record(raw),turn=record(value?.turn),usage=record(value?.usage)??record(turn?.usage)??record(record(value?.message)?.usage);
+  if(!usage)return undefined;
+  const used=integer(usage.input_tokens)??integer(usage.prompt_tokens)??integer(usage.total_tokens);
+  const cached=integer(usage.cached_input_tokens)??integer(usage.cache_read_input_tokens)??integer(usage.cache_read_tokens);
+  const window=integer(usage.context_tokens)??integer(usage.context_window)??integer(usage.max_context_tokens);
+  if(used===undefined&&cached===undefined&&window===undefined)return undefined;
+  return {context:{used_tokens:used??null,window_tokens:window??null,cached_input_tokens:cached??null,source:'provider',at:Date.now()}};
+}
 
 export function chatLatch() {
   let resolve!:()=>void,reject!:(reason:unknown)=>void;

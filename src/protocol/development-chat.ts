@@ -20,6 +20,16 @@ export const chatOutputBatchSchema=z.strictObject({turn_id:id,chunks:z.array(z.s
   channel:z.enum(['progress','command','stdout','stderr','result']),text:z.string().min(1).max(32768),continuation:z.boolean()})).min(1).max(12)});
 export type ChatOutputBatch=z.infer<typeof chatOutputBatchSchema>;
 export type ChatOutputChunk=ChatOutputBatch['chunks'][number];
+const telemetrySource=z.enum(['provider','agent','estimated','unavailable']);
+export const chatTelemetrySchema=z.strictObject({
+  plugin_id:z.string().min(1).max(120).optional(),plugin_version:z.string().min(1).max(120).optional(),
+  capabilities:z.array(z.string().regex(/^[a-z][a-z0-9_]{0,63}$/u)).max(16).optional(),
+  elapsed_ms:z.number().int().min(0).max(7_200_000).nullable().optional(),
+  queue_ms:z.number().int().min(0).max(7_200_000).nullable().optional(),
+  execution_ms:z.number().int().min(0).max(7_200_000).nullable().optional(),
+  context:z.strictObject({used_tokens:z.number().int().min(0).max(100_000_000).nullable(),window_tokens:z.number().int().positive().nullable(),cached_input_tokens:z.number().int().min(0).max(100_000_000).nullable(),source:telemetrySource,at:z.number().int().min(0)}).optional(),
+});
+export type ChatTelemetry=z.infer<typeof chatTelemetrySchema>;
 const response = z.discriminatedUnion('kind',[
   z.strictObject({kind:z.literal('approval'),decision}),
   z.strictObject({kind:z.literal('input'),answers:z.record(interactionId,z.array(z.string().min(1).max(4000)).min(1).max(32))
@@ -65,6 +75,10 @@ export interface ChatTurn {
   error?:string;
   interaction?:ChatInteraction;
   files?:ChatFile[];
+  started_at?:number;
+  first_output_at?:number;
+  finished_at?:number;
+  telemetry?:ChatTelemetry;
 }
 export interface ChatWorkerInfo {
   workspace:{agents:ChatAgent[];platform:{os:string;arch:string;computer_version:string}};

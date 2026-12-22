@@ -1,5 +1,5 @@
 import {spawnSystemdSupervisor,type NativeSystemdProcess} from '../engines/native-systemd-supervisor.js';
-import {chatLatch,chatText,type ChatAgentContext,type ChatNativeAgent} from './chat-native.js';
+import {chatLatch,chatText,providerTelemetry,type ChatAgentContext,type ChatNativeAgent} from './chat-native.js';
 
 type Kind='pi'|'claude_code';
 export const parseStreamJsonLines=(buffer:string)=>{
@@ -14,6 +14,7 @@ export function runStreamJsonChat(context:ChatAgentContext,kind:Kind):ChatNative
  const emit=(value:unknown)=>{
   if(!value||typeof value!=='object'||Array.isArray(value))return;
   const item=value as Record<string,unknown>;
+  const telemetry=providerTelemetry(value);if(telemetry)context.publish({telemetry});
   const nested=item.assistantMessageEvent&&typeof item.assistantMessageEvent==='object'&&!Array.isArray(item.assistantMessageEvent)?item.assistantMessageEvent as Record<string,unknown>:undefined;
   const message=item.message&&typeof item.message==='object'&&!Array.isArray(item.message)?item.message as Record<string,unknown>:undefined;
   const type=typeof nested?.type==='string'?nested.type:typeof item.type==='string'?item.type:'';

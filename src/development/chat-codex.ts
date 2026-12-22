@@ -7,7 +7,7 @@ import {CodexInteractions} from '../engines/codex-interactions.js';
 import {CodexTurnProjection} from '../engines/codex-events.js';
 import {nativePermissions} from '../engines/native-permissions.js';
 import type {EngineEventPayload} from '../protocol/index.js';
-import {chatLatch,chatText,UnknownChatOutcome,type ChatAgentContext,type ChatNativeAgent} from './chat-native.js';
+import {chatLatch,chatText,providerTelemetry,UnknownChatOutcome,type ChatAgentContext,type ChatNativeAgent} from './chat-native.js';
 
 const nativeScope=z.object({threadId:z.string(),threadName:z.string().optional(),turnId:z.string().optional(),requestId:z.union([z.string(),z.number()]).optional(),
   item:z.unknown().optional(),itemId:z.string().optional(),delta:z.string().optional(),turn:z.unknown().optional()});
@@ -102,6 +102,7 @@ export function runCodexChat(context:ChatAgentContext):ChatNativeAgent {
     const parsed=nativeScope.safeParse(raw);
     if (!parsed.success||!threadId||parsed.data.threadId!==threadId) return;
     const params=parsed.data;
+    const telemetry=providerTelemetry(params);if(telemetry)context.publish({telemetry});
     if(method==='thread/name/updated'&&params.threadName?.trim()) {
       context.publish({title:chatText(params.threadName,1000)});
       return;

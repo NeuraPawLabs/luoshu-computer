@@ -48,6 +48,7 @@ export async function runComputerDaemon({paths, signal}: {paths: ComputerPaths; 
     const workspace = new DevelopmentChat({
       stateDir: paths.state, binding: config.binding_id, loadEnvironment: readDevelopmentEnvironment, loadAgentPaths, assertAuthorized,
       modelProxy: (id,task,signal,agent) => client!.modelProxy(id,task,signal,agent),
+      modelContextWindow: modelId => client?.modelContextWindow(modelId),
     });
     chat = workspace;
     await workspace.recoverNativeUnits();

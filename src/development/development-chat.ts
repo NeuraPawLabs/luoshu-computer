@@ -1,6 +1,7 @@
 import {realpath} from 'node:fs/promises';
 import {arch,platform,userInfo} from 'node:os';
 import {join} from 'node:path';
+import {setTimeout as delay} from 'node:timers/promises';
 import {z} from 'zod';
 import {COMPUTER_VERSION} from '../cli/version.js';
 import {assertSystemdUserAvailable} from '../engines/native-systemd-supervisor.js';
@@ -20,6 +21,7 @@ import {runPiChat} from './chat-pi.js';
 import {runClaudeCodeChat} from './chat-claude-code.js';
 import {chatText,UnknownChatOutcome,type ChatAgentContext,type ChatNativeAgent} from './chat-native.js';
 import {managedDevelopmentEnvironment} from './local-environment.js';
+import {DevelopmentTelemetryPlugin} from './telemetry-plugin.js';
 import type {ModelProxy} from '../runtime/model-sessions.js';
 
 interface ChatOptions {
@@ -32,6 +34,7 @@ interface ChatOptions {
   native?:(context:ChatAgentContext)=>ChatNativeAgent;
   maxTurns?:number;
   modelProxy?:(sessionId:string,taskId:string,signal:AbortSignal,agent:ChatAgent)=>Promise<ModelProxy>;
+  modelContextWindow?:(modelId:string)=>number|undefined;
 }
 interface Active {
   turn:ChatTurn;
@@ -261,6 +264,8 @@ export class DevelopmentChat {
     let outputSequence=0;
     let terminal:Partial<Omit<ChatTurn,'id'>>|undefined;
     let model:ModelProxy|undefined;
+    let telemetryPlugin=new DevelopmentTelemetryPlugin();
+    let telemetryInput=command.text;
     const save=(patch:Partial<Omit<ChatTurn,'id'>>,files?:CapturedChatFile[]) => {
       if (!activeTurn(active.turn.status)) return;
       const {interaction:_old,...previous}=active.turn;
@@ -273,6 +278,17 @@ export class DevelopmentChat {
       if (next.reply) next.reply=chatText(next.reply,128*1024);
       if (next.progress) next.progress=chatText(next.progress,16*1024);
       if (next.error) next.error=chatText(next.error,2048);
+      next.started_at??=active.turn.started_at??Date.now();
+      if ((next.reply||next.progress)&&next.first_output_at===undefined) next.first_output_at=Date.now();
+      if (next.status&&!activeTurn(next.status)) {
+        next.finished_at??=Date.now();
+        next.telemetry??=telemetryPlugin.snapshot(telemetryInput,next.reply??'',next.finished_at);
+      } else if (next.telemetry===undefined) {
+        next.telemetry=telemetryPlugin.snapshot(telemetryInput,next.reply??'');
+      }
+      const windowTokens=model&&this.options.modelContextWindow?.(model.modelId);
+      if (next.telemetry?.context&&next.telemetry.context.window_tokens==null&&windowTokens)
+        next.telemetry={...next.telemetry,context:{...next.telemetry.context,window_tokens:windowTokens}};
       this.journal.save(next,command.chat_id,files);
       active.turn=next;
     };
@@ -292,9 +308,11 @@ export class DevelopmentChat {
         if(!this.options.modelProxy)throw Error('Temporary model transport is unavailable');
         model=await this.options.modelProxy(command.model_session_id,command.turn_id,active.controller.signal,command.agent);
         assertCurrent();
+        telemetryPlugin=new DevelopmentTelemetryPlugin(this.options.modelContextWindow?.(model.modelId));
       }
       const priorContext=command.native_session_id===null?this.journal.branchContext(command.chat_id,command.turn_id):'';
       const prompt=priorContext?`Previous Luoshu development conversation. Use it as context only.\n\n${priorContext}\n\nCurrent request:\n${command.text}`:command.text;
+      telemetryInput=prompt;
       const context:ChatAgentContext={id:command.turn_id,chatId:command.chat_id,cwd:command.path,agent:command.agent,
         prompt,executable,environment,stateDir:join(this.options.stateDir,'native-development',`chat-${this.options.binding}`),
         nativeSessionId:active.turn.native_session_id,inputKind:command.input_kind,signal:active.controller.signal,assertCurrent,
@@ -367,12 +385,16 @@ export class DevelopmentChat {
     if (turn.status!=='unknown') return turn;
     const chat=this.journal.latestUnknownChat(id);
     if (!chat) return this.require(id);
-    await this.journal.units.quiesce(chat);
+    try { await this.journal.units.quiesce(chat); }
+    catch { return this.require(id); }
     return this.journal.confirmUnknownStopped(id);
   }
   private async stop(active:Active):Promise<void> {
     if (!active.stop) {
-      active.stop=Promise.resolve().then(()=>active.native?.stop());
+      active.stop=Promise.race([
+        Promise.resolve().then(()=>active.native?.stop()),
+        delay(8_000,undefined,{ref:false}).then(()=>{throw new ChatRequestError('The native agent exit could not be confirmed.');}),
+      ]);
       active.controller.abort();
     }
     await active.done;

@@ -238,7 +238,7 @@ export class ChatJournal {
         this.db.prepare('UPDATE chat_threads SET native_session_id=? WHERE id=?').run(id,command.chat_id);
       }
       this.prepare(command);
-      const turn:ChatTurn={id:command.turn_id,status:'running',reply:'',progress:'',
+      const turn:ChatTurn={id:command.turn_id,status:'running',reply:'',progress:'',started_at:Date.now(),
         ...(attachedId?{native_session_id:attachedId}:{})};
       this.db.prepare('INSERT INTO chat_turns VALUES (?,?,?,?,?,?)')
         .run(turn.id,command.chat_id,this.turnFingerprint(command),this.owner,turn.status,JSON.stringify(turn));
