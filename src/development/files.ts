@@ -121,8 +121,9 @@ export class DevelopmentFiles {
 
   private async discardCreatedWorktree(repositoryPath:string,workspaceRoot:string,branch:string,env:NodeJS.ProcessEnv):Promise<void> {
     await execute('git',['-C',repositoryPath,'worktree','remove','--force',workspaceRoot],{encoding:'utf8',env,timeout:120_000,maxBuffer:64*1024}).catch(()=>undefined);
-    await execute('git',['-C',repositoryPath,'branch','-D',branch],{encoding:'utf8',env,timeout:30_000,maxBuffer:64*1024}).catch(()=>undefined);
     await rm(workspaceRoot,{recursive:true,force:true});
+    await execute('git',['-C',repositoryPath,'worktree','prune'],{encoding:'utf8',env,timeout:30_000,maxBuffer:64*1024}).catch(()=>undefined);
+    await execute('git',['-C',repositoryPath,'branch','-D',branch],{encoding:'utf8',env,timeout:30_000,maxBuffer:64*1024}).catch(()=>undefined);
     await rm(`${workspaceRoot}.json`,{force:true});
   }
 
