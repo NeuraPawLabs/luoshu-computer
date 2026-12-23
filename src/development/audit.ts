@@ -86,11 +86,12 @@ export class DevelopmentAudit {
     this.lastHash=latest?.event_hash??'';
     collector?.setEventSink(event=>this.recordKernelEvent(event));
   }
-  begin(scopeId:string,turnId:string,metadata:Record<string,unknown>={}):AuditScope {
+  begin(scopeId:string,turnId:string,metadata:Record<string,unknown>={},modeOverride?:AuditCollectorMode):AuditScope {
     const traceDir=join(this.traceRoot,scopeKey(scopeId,turnId));
     mkdirSync(traceDir,{recursive:true,mode:0o700});
-    const scope={scope_id:scopeId,turn_id:turnId,trace_dir:traceDir,mode:this.capability.mode};
-    this.append(scope,'turn_started',{payload:JSON.parse(redact(JSON.stringify({...metadata,audit_mode:this.capability.mode}))) as Record<string,unknown>});
+    const mode=modeOverride??this.capability.mode;
+    const scope={scope_id:scopeId,turn_id:turnId,trace_dir:traceDir,mode};
+    this.append(scope,'turn_started',{payload:JSON.parse(redact(JSON.stringify({...metadata,audit_mode:mode}))) as Record<string,unknown>});
     return scope;
   }
   registerRuntime(scope:AuditScope,runtime:AuditCollectorRuntime):void { void this.collector?.register(scope,runtime); }

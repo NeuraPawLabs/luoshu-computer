@@ -74,7 +74,7 @@ export class DevelopmentSessions {
     };
     let child: pty.IPty;
     let auditScope:AuditScope|undefined;
-    try { auditScope=this.options.audit?.begin(command.session_id,command.session_id,{agent:command.agent,cwd:command.cwd,mode:'pty'}); } catch { auditScope=undefined; }
+    try { auditScope=this.options.audit?.begin(command.session_id,command.session_id,{agent:command.agent,cwd:command.cwd,mode:'pty'},'strace'); } catch { auditScope=undefined; }
     try {
       await assertDirectory();
       authorize();
