@@ -5,6 +5,7 @@ import type {ChatAgent,ChatInteraction,ChatOutputBatch,ChatResponse,ChatTelemetr
 import {redact} from '../shared/security.js';
 import type {ModelProxy} from '../runtime/model-sessions.js';
 import type {AuditScope} from './audit.js';
+import type {AuditCollectorRuntime} from './audit-collector.js';
 
 export class UnknownChatOutcome extends Error {}
 
@@ -29,6 +30,7 @@ export interface ChatAgentContext {
   artifact:(path:string)=>void;
   model?:ModelProxy;
   audit?:AuditScope;
+  auditRuntime?:(runtime:AuditCollectorRuntime)=>void;
 }
 
 export interface ChatNativeAgent {

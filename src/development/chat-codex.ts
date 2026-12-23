@@ -154,7 +154,7 @@ export function runCodexChat(context:ChatAgentContext):ChatNativeAgent {
     name:'Luoshu Worker',base_url:`${model.origin}/v1`,wire_api:'responses',env_key:'LUOSHU_WORKER_MODEL_KEY',requires_openai_auth:true,
   },...(model.reasoningEffort?{model_reasoning_effort:model.reasoningEffort}:{} )}}:{};
   const baseEnvironment=auditEnvironment(context.environment,context.audit);
-  const client=new CodexAppServerClient({cwd:context.cwd,env:model?{...baseEnvironment,LUOSHU_WORKER_MODEL_KEY:model.token}:baseEnvironment,executable:context.executable,nativeLease:context.nativeLease,
+  const client=new CodexAppServerClient({cwd:context.cwd,env:model?{...baseEnvironment,LUOSHU_WORKER_MODEL_KEY:model.token}:baseEnvironment,executable:context.executable,nativeLease:context.nativeLease,onRuntime:runtime=>{if(context.audit)context.auditRuntime?.(runtime)},
     onNotification:notification,onClosed:()=>done.resolve(),onServerRequest:async request=>{
       await acknowledged.promise;
       context.assertCurrent();

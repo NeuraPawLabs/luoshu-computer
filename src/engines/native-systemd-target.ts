@@ -20,7 +20,7 @@ const read=(part:Buffer)=>{
  // buffered native output or wait for descendants holding those descriptors.
  const environment=nativeTargetEnvironment(spec.env,spec.agent);
  const traceDir=environment.LUOSHU_AUDIT_TRACE_DIR;
- const tracing=Boolean(traceDir&&isAbsolute(traceDir)&&existsSync('/usr/bin/strace'));
+ const tracing=Boolean(environment.LUOSHU_AUDIT_MODE==='strace'&&traceDir&&isAbsolute(traceDir)&&existsSync('/usr/bin/strace'));
  if(tracing)mkdirSync(traceDir!,{recursive:true,mode:0o700});
  const launch=tracing?{executable:'/usr/bin/strace',args:['-ff','-qq','-ttt','-yy','-s','256','-e','trace=process,file,network','-o',join(traceDir!,'trace'),spec.executable,...spec.args]}:{executable:spec.executable,args:spec.args};
  const child=spawn(launch.executable,launch.args,{cwd:spec.cwd,env:environment,stdio:['pipe','inherit','inherit']});

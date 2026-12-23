@@ -21,6 +21,12 @@ The owner must have a valid Console session. The Engine issues a 60-second signe
 
 Terminal output is read by cursor. Losing the relay temporarily interrupts input and output in Console, while PTYs continue on the device. Console can reconnect to running sessions. Input with unknown delivery is never automatically resent. Stopping the Computer service stops its active PTYs. Codex and OpenCode session history remains available for explicit resume.
 
+## Operation audit
+
+Computer records development turn, Agent output, process, command, file, network, and interaction events in the local development audit journal. On Linux, a protected system audit collector can be configured with `LUOSHU_AUDIT_COLLECTOR_SOCKET`. Computer registers each supervised systemd cgroup with that collector. The collector is expected to attach kernel-level eBPF programs to the cgroup, append events to its own protected journal, and send normalized `kernel_event` frames back over the socket. Computer uses the `strace` fallback when the collector socket is unavailable and marks the turn audit mode as `strace`.
+
+The collector socket uses newline-delimited JSON. Computer sends `register` frames with `scope_id`, `turn_id`, `cgroup`, and `invocation`, and `worker_event` frames for Worker-observed events. The collector can send `{ "type": "kernel_event", "event": { ... } }` frames. Protected collector logs should be owned by a service account outside the Agent's user account and retained independently from the Worker state directory.
+
 ## Service commands
 
 ```sh

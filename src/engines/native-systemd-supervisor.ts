@@ -7,8 +7,8 @@ import type {NativeUnitLease} from './native-unit-registry.js';
 
 const execFile=promisify(execFileCallback);
 const unitNameSchema=/^luoshu-codex-[a-z0-9-]{1,90}$/u;
-export interface NativeSystemdSpec {executable:string;args:string[];cwd?:string;env?:NodeJS.ProcessEnv;unitName?:string;ownerToken?:string;lease?:NativeUnitLease;agent?:NativeLaunch['agent']}
-export type NativeSystemdProcess=ChildProcessWithoutNullStreams&{confirmNativeExit:()=>Promise<void>};
+export interface NativeSystemdSpec {executable:string;args:string[];cwd?:string;env?:NodeJS.ProcessEnv;unitName?:string;ownerToken?:string;lease?:NativeUnitLease;agent?:NativeLaunch['agent'];onRuntime?:(runtime:{invocation:string;cgroup:string})=>void}
+export type NativeSystemdProcess=ChildProcessWithoutNullStreams&{confirmNativeExit:()=>Promise<void>;onRuntime?:(runtime:{invocation:string;cgroup:string})=>void};
 const unknownExit=()=>Object.assign(Error('Native systemd exit remains unconfirmed'),{code:'CODEX_RPC_UNKNOWN'});
 const delay=()=>new Promise<void>(resolve=>setTimeout(resolve,50));
 
@@ -28,10 +28,12 @@ export function spawnSystemdSupervisor(spec:NativeSystemdSpec):NativeSystemdProc
  const unitName=spec.lease?.unitName??spec.unitName??`luoshu-codex-${randomUUID().replaceAll('-','')}`;
  if(!unitNameSchema.test(unitName))throw Error('Invalid transient native systemd unit name');
  const ownerToken=spec.lease?.ownerToken??spec.ownerToken??randomUUID(),authority=new NativeSystemdUnit({unitName,ownerToken});
- const {lease,...parameters}=spec;
+ const {lease,onRuntime,...parameters}=spec;
  const launch=nativeLaunchSchema.safeParse({...parameters,unitName,ownerToken,cwd:spec.cwd??process.cwd(),env:nativeTargetEnvironment(spec.env,spec.agent)});
  if(!launch.success)throw Error('Invalid native launch specification');
  const child=spawnProcess(process.execPath,[...nativeModuleArguments('native-systemd-supervisor'),'--run'],{env:nativeControlEnvironment(process.env),detached:false,stdio:['pipe','pipe','pipe','ipc']});
+ const managed=child as unknown as NativeSystemdProcess;
+ managed.onRuntime=onRuntime;
  let committed=false,confirmation:Promise<void>|undefined,exited=false,released=false;
  const release=()=>{if(!released){lease?.released();released=true;}};
  child.once('exit',()=>{exited=true;});child.once('error',()=>{exited=true;});
@@ -43,12 +45,11 @@ export function spawnSystemdSupervisor(spec:NativeSystemdSpec):NativeSystemdProc
   if(message&&typeof message==='object'&&(message as any).type==='native_systemd_cgroup'){
    void authority.inspect().then(snapshot=>{
     const value=message as any;
-    if(snapshot.state==='active'&&snapshot.runtime&&value.unit===unitName&&value.cgroup===snapshot.runtime.cgroup&&value.invocation===snapshot.runtime.invocation&&child.connected){lease?.observed(snapshot.runtime);child.send({type:'native_runtime_commit',invocation:snapshot.runtime.invocation},()=>{});}
+     if(snapshot.state==='active'&&snapshot.runtime&&value.unit===unitName&&value.cgroup===snapshot.runtime.cgroup&&value.invocation===snapshot.runtime.invocation&&child.connected){lease?.observed(snapshot.runtime);managed.onRuntime?.(snapshot.runtime);child.send({type:'native_runtime_commit',invocation:snapshot.runtime.invocation},()=>{});}
    }).catch(()=>{if(child.connected)child.disconnect();});
   }
  });
  child.send({type:'native_launch',spec:launch.data},error=>{if(error&&child.connected)child.disconnect();});
- const managed=child as unknown as NativeSystemdProcess;
  managed.confirmNativeExit=()=>{
   if(confirmation)return confirmation;
   confirmation=(async()=>{

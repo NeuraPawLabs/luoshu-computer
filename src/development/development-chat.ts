@@ -376,7 +376,7 @@ export class DevelopmentChat {
       const prompt=priorContext?`Previous Luoshu development conversation. Use it as context only.\n\n${priorContext}\n\nCurrent request:\n${command.text}`:command.text;
       const context:ChatAgentContext={id:command.turn_id,chatId:command.chat_id,cwd:command.path,agent:command.agent,
         prompt,executable,environment,stateDir:join(this.options.stateDir,'native-development',`chat-${this.options.binding}`),
-        nativeSessionId:active.turn.native_session_id,inputKind:command.input_kind,signal:active.controller.signal,assertCurrent,...(auditScope?{audit:auditScope}:{}),
+        nativeSessionId:active.turn.native_session_id,inputKind:command.input_kind,signal:active.controller.signal,assertCurrent,...(auditScope?{audit:auditScope,auditRuntime:(runtime:import('./audit-collector.js').AuditCollectorRuntime)=>this.audit.registerRuntime(auditScope!,runtime)}:{}),
         nativeLease:()=>this.journal.units.acquire(command.chat_id),publish:patch=>{
           if (patch.status&&!activeTurn(patch.status)) {terminal=patch;return;}
           save(patch);

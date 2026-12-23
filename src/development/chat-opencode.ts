@@ -242,7 +242,7 @@ export function runOpenCodeChat(context:ChatAgentContext):ChatNativeAgent {
           context.assertCurrent();
           child=spawnSystemdSupervisor({executable,args:['serve','--hostname','127.0.0.1','--port',String(port)],cwd:context.cwd,lease,agent:'opencode',env:{
             ...auditEnvironment({...context.environment,...modelEnvironment},context.audit),OPENCODE_SERVER_USERNAME:'luoshu',OPENCODE_SERVER_PASSWORD:password,
-          }});
+          },onRuntime:runtime=>{if(context.audit)context.auditRuntime?.(runtime)}});
         } catch (error) {lease.released();throw error;}
         const native=child;
         exited=new Promise(resolve=>native.once('close',()=>{transport.abort();resolve();}));

@@ -12,7 +12,7 @@ export type NativeLaunch=z.infer<typeof nativeLaunchSchema>;
 export function nativeTargetEnvironment(env:NodeJS.ProcessEnv={},agent?:NativeLaunch['agent']):Record<string,string>{
  const result:Record<string,string>={};
  for(const [key,value] of Object.entries(env)){
-  const shared=/^(?:HOME|PATH|CODEX_HOME|TMPDIR|LANG|LANGUAGE|LC_[A-Z0-9_]+|XDG_CONFIG_HOME|XDG_CACHE_HOME|XDG_DATA_HOME|LUOSHU_AUDIT_TRACE_DIR|LUOSHU_AUDIT_SCOPE)$/u.test(key);
+  const shared=/^(?:HOME|PATH|CODEX_HOME|TMPDIR|LANG|LANGUAGE|LC_[A-Z0-9_]+|XDG_CONFIG_HOME|XDG_CACHE_HOME|XDG_DATA_HOME|LUOSHU_AUDIT_TRACE_DIR|LUOSHU_AUDIT_SCOPE|LUOSHU_AUDIT_MODE)$/u.test(key);
   const agentEnv=(agent==='codex'&&key==='LUOSHU_WORKER_MODEL_KEY') ||
     (agent==='opencode'&&/^(?:OPENCODE_SERVER_(?:USERNAME|PASSWORD)|OPENCODE_DISABLE_(?:AUTOUPDATE|DEFAULT_PLUGINS|PROJECT_CONFIG|EXTERNAL_SKILLS|LSP_DOWNLOAD|CLAUDE_CODE)|OPENCODE_ENABLE_QUESTION_TOOL|(?:ANTHROPIC|OPENAI|GOOGLE|GEMINI|AZURE_OPENAI|GOOGLE_GENERATIVE_AI|GROQ|DEEPSEEK|OPENROUTER|MISTRAL|XAI|OPENCODE)_API_KEY)$/u.test(key)) ||
     (agent==='pi'&&/^(?:PI_|ANTHROPIC|OPENAI|GOOGLE|GEMINI|OPENROUTER|DEEPSEEK)_API_KEY$/u.test(key)) ||

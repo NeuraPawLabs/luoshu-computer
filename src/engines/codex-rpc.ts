@@ -8,6 +8,7 @@ import {snapshotNativeExecutable,type NativeExecutableSnapshot} from './native-e
 import {assertSystemdUserAvailable,spawnSystemdSupervisor} from './native-systemd-supervisor.js';
 import type {NativeUnitLease} from './native-unit-registry.js';
 import {restrictedTaskToolConfig} from './task-tool-config.js';
+import type {AuditCollectorRuntime} from '../development/audit-collector.js';
 
 export interface CodexRpcProcess {
  confirmNativeExit?:()=>Promise<void>;
@@ -23,7 +24,7 @@ type RpcId=number|string;
 interface RpcResponse {id:RpcId;result?:unknown;error?:{code:number;message:string;data?:unknown}}
 interface RpcRequest {id?:RpcId;method:string;params?:unknown}
 export interface CodexRpcServerRequest {id:RpcId;method:string;params:unknown}
-export interface CodexRpcOptions {spawn?:()=>CodexRpcProcess;executable?:string;cwd?:string;env?:NodeJS.ProcessEnv;nativeLease?:()=>Promise<NativeUnitLease>;requestTimeoutMs?:number;onClosed?:()=>void;onServerRequest?:(request:CodexRpcServerRequest)=>Promise<unknown>;onNotification?:(method:string,params:unknown)=>void}
+export interface CodexRpcOptions {spawn?:()=>CodexRpcProcess;executable?:string;cwd?:string;env?:NodeJS.ProcessEnv;nativeLease?:()=>Promise<NativeUnitLease>;requestTimeoutMs?:number;onClosed?:()=>void;onServerRequest?:(request:CodexRpcServerRequest)=>Promise<unknown>;onNotification?:(method:string,params:unknown)=>void;onRuntime?:(runtime:AuditCollectorRuntime)=>void}
 const unknownError=()=>Object.assign(new Error('Codex request was accepted or may have executed, but its response was lost; reconciliation is required'),{code:'CODEX_RPC_UNKNOWN'});
 interface ThreadOptions {cwd:string;permissionScope:NativePermissions;model?:string;modelProvider?:string;config?:Record<string,unknown>;approvalPolicy?:NativeApprovalPolicy;approvalsReviewer?:'user';developerInstructions?:string;dynamicTools?:Array<{type:'function';name:string;description:string;inputSchema:unknown}>}
 type NativeModelOptions=Pick<ThreadOptions,'model'|'modelProvider'|'config'>&{permissionScope?:NativePermissions};
@@ -103,7 +104,7 @@ export class CodexAppServerClient {
    const args=['app-server','--listen','stdio://'];
    // Preflight is intentionally asynchronous in production initialization;
    // spawnSystemdSupervisor itself fails closed if user systemd is unavailable.
-   return spawnSystemdSupervisor({executable:this.executablePath!,args,cwd:this.options.cwd,env,lease:this.unitLease,agent:'codex'});
+    return spawnSystemdSupervisor({executable:this.executablePath!,args,cwd:this.options.cwd,env,lease:this.unitLease,agent:'codex',onRuntime:this.options.onRuntime});
   }
   const source=import.meta.url.endsWith('.ts'),guardian=fileURLToPath(new URL(source?'./native-guardian.ts':'./native-guardian.js',import.meta.url));
   const args=[...(source?['--import',import.meta.resolve('tsx')]:[]),guardian,this.executablePath!,'app-server','--listen','stdio://'];

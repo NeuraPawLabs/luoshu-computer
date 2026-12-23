@@ -2,7 +2,9 @@ import {expect,test} from 'vitest';
 import {mkdtemp,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {createServer} from 'node:net';
 import {DevelopmentAudit,auditedCommand} from '../../src/development/audit.js';
+import {AuditCollectorClient} from '../../src/development/audit-collector.js';
 
 test('persists process and filesystem events from a trace',async()=>{
  const root=await mkdtemp(join(tmpdir(),'luoshu-audit-'));
@@ -32,4 +34,17 @@ test('recovers an unfinished trace after a Worker restart',async()=>{
  await second.recover();
  expect(second.read('chat-2').events.map(event=>event.kind)).toEqual(['turn_started','command_executed','turn_finished']);
  second.close();
+});
+
+test('registers a cgroup audit scope with the protected collector socket',async()=>{
+ const root=await mkdtemp(join(tmpdir(),'luoshu-audit-socket-')),socketPath=join(root,'collector.sock');
+ const server=createServer(),frames:string[]=[];
+ await new Promise<void>((resolve,reject)=>{server.once('error',reject);server.listen(socketPath,resolve);});
+ server.on('connection',socket=>socket.on('data',chunk=>frames.push(chunk.toString('utf8'))));
+ const client=new AuditCollectorClient({mode:'kernel',socket:socketPath});
+ const audit=new DevelopmentAudit(root,{mode:'kernel'},client),scope=audit.begin('chat-3','turn-3');
+ await client.register(scope,{cgroup:'/user.slice/luoshu.scope',invocation:'a'.repeat(32)});
+ await new Promise(resolve=>setTimeout(resolve,10));
+ expect(frames.join('')).toContain('"type":"register"');
+ client.close();server.close();audit.close();
 });

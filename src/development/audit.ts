@@ -5,11 +5,13 @@ import {mkdirSync} from 'node:fs';
 import {join, resolve} from 'node:path';
 import {createHash} from 'node:crypto';
 import {redact} from '../shared/security.js';
+import type {AuditCollectorCapability,AuditCollectorClient,AuditCollectorRuntime,AuditCollectorMode} from './audit-collector.js';
 
 export interface AuditScope {
   scope_id:string;
   turn_id:string;
   trace_dir:string;
+  mode:AuditCollectorMode;
 }
 
 export interface AuditEvent extends Record<string,unknown> {
@@ -28,6 +30,8 @@ export interface AuditEvent extends Record<string,unknown> {
   exit_code:number|null;
   bytes:number|null;
   payload:Record<string,unknown>;
+  previous_hash:string|null;
+  event_hash:string|null;
 }
 
 const quoted=(value:string):string[]=>{
@@ -44,11 +48,11 @@ const scopeKey=(scope:string,turn:string)=>createHash('sha256').update(`${scope}
 
 export function auditEnvironment(environment:NodeJS.ProcessEnv,scope?:AuditScope):NodeJS.ProcessEnv {
   if(!scope)return environment;
-  return {...environment,LUOSHU_AUDIT_TRACE_DIR:scope.trace_dir,LUOSHU_AUDIT_SCOPE:scope.scope_id};
+  return {...environment,LUOSHU_AUDIT_TRACE_DIR:scope.trace_dir,LUOSHU_AUDIT_SCOPE:scope.scope_id,LUOSHU_AUDIT_MODE:scope.mode};
 }
 
 export function auditedCommand(executable:string,args:string[],scope?:AuditScope):{executable:string;args:string[]} {
-  if(!scope||process.platform!=='linux'||!existsSync('/usr/bin/strace'))return {executable,args};
+  if(!scope||scope.mode==='kernel'||process.platform!=='linux'||!existsSync('/usr/bin/strace'))return {executable,args};
   return {executable:'/usr/bin/strace',args:['-ff','-qq','-ttt','-yy','-s','256','-e','trace=process,file,network','-o',join(scope.trace_dir,'trace'),executable,...args]};
 }
 
@@ -56,7 +60,8 @@ export class DevelopmentAudit {
   private readonly db:Database.Database;
   private readonly traceRoot:string;
   private readonly sequences=new Map<string,number>();
-  constructor(stateDir:string){
+  private lastHash='';
+  constructor(stateDir:string,private readonly capability:AuditCollectorCapability={mode:'strace'},private readonly collector?:AuditCollectorClient){
     const root=join(stateDir,'native-development');
     mkdirSync(root,{recursive:true,mode:0o700});
     this.traceRoot=join(root,'audit-traces');
@@ -70,18 +75,28 @@ export class DevelopmentAudit {
         scope_id TEXT NOT NULL, turn_id TEXT NOT NULL, sequence INTEGER NOT NULL,
         at INTEGER NOT NULL, kind TEXT NOT NULL, pid INTEGER, executable TEXT,
         cwd TEXT, path TEXT, operation TEXT, command TEXT, exit_code INTEGER,
-        bytes INTEGER, payload TEXT NOT NULL
+        bytes INTEGER, payload TEXT NOT NULL, previous_hash TEXT, event_hash TEXT
       );
       CREATE UNIQUE INDEX IF NOT EXISTS audit_events_scope_sequence ON audit_events(scope_id,turn_id,sequence);
       CREATE INDEX IF NOT EXISTS audit_events_scope_id ON audit_events(scope_id,turn_id,id);
     `);
+    try { this.db.exec('ALTER TABLE audit_events ADD COLUMN previous_hash TEXT'); } catch { /* Existing schema already has the column. */ }
+    try { this.db.exec('ALTER TABLE audit_events ADD COLUMN event_hash TEXT'); } catch { /* Existing schema already has the column. */ }
+    const latest=this.db.prepare('SELECT event_hash FROM audit_events ORDER BY id DESC LIMIT 1').get() as {event_hash:string|null}|undefined;
+    this.lastHash=latest?.event_hash??'';
+    collector?.setEventSink(event=>this.recordKernelEvent(event));
   }
   begin(scopeId:string,turnId:string,metadata:Record<string,unknown>={}):AuditScope {
     const traceDir=join(this.traceRoot,scopeKey(scopeId,turnId));
     mkdirSync(traceDir,{recursive:true,mode:0o700});
-    const scope={scope_id:scopeId,turn_id:turnId,trace_dir:traceDir};
-    this.append(scope,'turn_started',{payload:JSON.parse(redact(JSON.stringify(metadata))) as Record<string,unknown>});
+    const scope={scope_id:scopeId,turn_id:turnId,trace_dir:traceDir,mode:this.capability.mode};
+    this.append(scope,'turn_started',{payload:JSON.parse(redact(JSON.stringify({...metadata,audit_mode:this.capability.mode}))) as Record<string,unknown>});
     return scope;
+  }
+  registerRuntime(scope:AuditScope,runtime:AuditCollectorRuntime):void { void this.collector?.register(scope,runtime); }
+  private recordKernelEvent(event:AuditEvent):void {
+    const scope={scope_id:event.scope_id,turn_id:event.turn_id,trace_dir:'',mode:'kernel' as const};
+    this.append(scope,event.kind,{at:event.at,pid:event.pid??undefined,executable:event.executable??undefined,cwd:event.cwd??undefined,path:event.path??undefined,operation:event.operation??undefined,command:event.command??undefined,exit_code:event.exit_code,bytes:event.bytes,payload:event.payload},false);
   }
   recordCommand(scope:AuditScope,executable:string,args:string[],cwd:string):void {
     const safeArgs=args.map(arg=>redact(arg));
@@ -105,25 +120,32 @@ export class DevelopmentAudit {
       const rows=this.db.prepare(`SELECT scope_id,turn_id FROM audit_events GROUP BY scope_id,turn_id
         HAVING SUM(CASE WHEN kind='turn_finished' THEN 1 ELSE 0 END)=0`).all() as Array<{scope_id:string;turn_id:string}>;
       for(const row of rows){
-        const scope={scope_id:row.scope_id,turn_id:row.turn_id,trace_dir:join(this.traceRoot,scopeKey(row.scope_id,row.turn_id))};
+        const scope={scope_id:row.scope_id,turn_id:row.turn_id,trace_dir:join(this.traceRoot,scopeKey(row.scope_id,row.turn_id)),mode:'strace' as const};
         if(!existsSync(scope.trace_dir))continue;
         await this.finish(scope,'worker_recovered');
       }
     } catch { /* Recovery is best effort and cannot block Computer startup. */ }
   }
   read(scopeId:string,after=0,limit=200):{events:AuditEvent[];next_after:number;more:boolean} {
-    const rows=this.db.prepare(`SELECT id,scope_id,turn_id,sequence,at,kind,pid,executable,cwd,path,operation,command,exit_code,bytes,payload
+    const rows=this.db.prepare(`SELECT id,scope_id,turn_id,sequence,at,kind,pid,executable,cwd,path,operation,command,exit_code,bytes,payload,previous_hash,event_hash
       FROM audit_events WHERE scope_id=? AND id>? ORDER BY id LIMIT ?`).all(scopeId,after,limit+1) as Array<Record<string,unknown>>;
     const more=rows.length>limit,items=rows.slice(0,limit).map(row=>({...row,id:Number(row.id),sequence:Number(row.sequence),at:Number(row.at),pid:row.pid==null?null:Number(row.pid),exit_code:row.exit_code==null?null:Number(row.exit_code),bytes:row.bytes==null?null:Number(row.bytes),payload:JSON.parse(String(row.payload)) as Record<string,unknown>}));
     return {events:items as AuditEvent[],next_after:items.at(-1)?.id??after,more};
   }
   close():void { this.db.close(); }
-  private append(scope:AuditScope,kind:string,fields:{at?:number;pid?:number;executable?:string;cwd?:string;path?:string;operation?:string;command?:string;exit_code?:number|null;bytes?:number|null;payload?:Record<string,unknown>}):void {
+  private append(scope:AuditScope,kind:string,fields:{at?:number;pid?:number;executable?:string;cwd?:string;path?:string;operation?:string;command?:string;exit_code?:number|null;bytes?:number|null;payload?:Record<string,unknown>},forward=true):void {
     const key=`${scope.scope_id}:${scope.turn_id}`;
     const current=this.sequences.get(key)??Number((this.db.prepare('SELECT COALESCE(MAX(sequence),0) AS sequence FROM audit_events WHERE scope_id=? AND turn_id=?').get(scope.scope_id,scope.turn_id) as {sequence:number}).sequence);
     const sequence=current+1;this.sequences.set(key,sequence);
-    this.db.prepare(`INSERT INTO audit_events(scope_id,turn_id,sequence,at,kind,pid,executable,cwd,path,operation,command,exit_code,bytes,payload)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(scope.scope_id,scope.turn_id,sequence,fields.at??Date.now(),kind,fields.pid??null,fields.executable??null,fields.cwd??null,fields.path??null,fields.operation??null,fields.command??null,fields.exit_code??null,fields.bytes??null,JSON.stringify(fields.payload??{}));
+    const at=fields.at??Date.now(),payload=JSON.stringify(fields.payload??{}),previousHash=this.lastHash||null;
+    const eventHash=createHash('sha256').update(JSON.stringify({scope_id:scope.scope_id,turn_id:scope.turn_id,sequence,at,kind,pid:fields.pid??null,executable:fields.executable??null,cwd:fields.cwd??null,path:fields.path??null,operation:fields.operation??null,command:fields.command??null,exit_code:fields.exit_code??null,bytes:fields.bytes??null,payload,previous_hash:previousHash})).digest('hex');
+    const result=this.db.prepare(`INSERT INTO audit_events(scope_id,turn_id,sequence,at,kind,pid,executable,cwd,path,operation,command,exit_code,bytes,payload,previous_hash,event_hash)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(scope.scope_id,scope.turn_id,sequence,at,kind,fields.pid??null,fields.executable??null,fields.cwd??null,fields.path??null,fields.operation??null,fields.command??null,fields.exit_code??null,fields.bytes??null,payload,previousHash,eventHash);
+    this.lastHash=eventHash;
+    if(this.collector&&forward){
+      const row=this.db.prepare('SELECT id,scope_id,turn_id,sequence,at,kind,pid,executable,cwd,path,operation,command,exit_code,bytes,payload,previous_hash,event_hash FROM audit_events WHERE id=?').get(result.lastInsertRowid) as Record<string,unknown>;
+      void this.collector.event({...row,id:Number(row.id),sequence:Number(row.sequence),at:Number(row.at),pid:row.pid==null?null:Number(row.pid),exit_code:row.exit_code==null?null:Number(row.exit_code),bytes:row.bytes==null?null:Number(row.bytes),payload:JSON.parse(String(row.payload))} as AuditEvent);
+    }
   }
   private async parseTrace(scope:AuditScope,file:string):Promise<void> {
     const pid=Number(file.slice(file.lastIndexOf('.')+1));

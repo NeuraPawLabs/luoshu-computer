@@ -46,7 +46,7 @@ export function runStreamJsonChat(context:ChatAgentContext,kind:Kind):ChatNative
    const env=context.model?{...auditEnvironment(context.environment,context.audit),
     ...(kind==='claude_code'?{ANTHROPIC_BASE_URL:`${context.model.origin}/v1`,ANTHROPIC_API_KEY:context.model.token}:{OPENAI_BASE_URL:`${context.model.origin}/v1`,OPENAI_API_KEY:context.model.token}),
    }:auditEnvironment(context.environment,context.audit);
-   child=spawnSystemdSupervisor({executable:context.executable,args:args.filter(Boolean),cwd:context.cwd,lease:await context.nativeLease(),agent:kind==='pi'?'pi':'claude_code',env});
+   child=spawnSystemdSupervisor({executable:context.executable,args:args.filter(Boolean),cwd:context.cwd,lease:await context.nativeLease(),agent:kind==='pi'?'pi':'claude_code',env,onRuntime:runtime=>{if(context.audit)context.auditRuntime?.(runtime)}});
    child.stdout.on('data',chunk=>{const parsed=parseStreamJsonLines(buffer+chunk.toString());buffer=parsed.buffer;parsed.values.forEach(emit);});child.stderr.on('data',()=>undefined);
    child.once('close',()=>{if(!finished&&!stopSignal.signal.aborted){context.publish({status:'failed',error:'Agent exited before confirming the turn.'});done.resolve();}});
    child.stdin.write(kind==='pi'?JSON.stringify({type:'prompt',message:context.prompt})+'\n':JSON.stringify({type:'user',message:{role:'user',content:context.prompt}})+'\n');submitted=true;

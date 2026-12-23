@@ -12,6 +12,7 @@ import {assertWorkerEnrollment, assertWorkerStateDirectory} from './setup.js';
 import {confirmComputerUpdate} from './update.js';
 import {AssistantEngineRuntime} from '../engines/assistant-engine-runtime.js';
 import {DevelopmentAudit} from '../development/audit.js';
+import {AuditCollectorClient,detectAuditCollector} from '../development/audit-collector.js';
 
 export async function runComputerDaemon({paths, signal}: {paths: ComputerPaths; signal?: AbortSignal}): Promise<void> {
   if (process.getuid?.() === 0) throw Error('Run Computer as the owner account without sudo');
@@ -32,6 +33,7 @@ export async function runComputerDaemon({paths, signal}: {paths: ComputerPaths; 
   let assistant: AssistantEngineRuntime | undefined;
   let enrollmentTimer: ReturnType<typeof setInterval> | undefined;
   let audit: DevelopmentAudit | undefined;
+  let collector: AuditCollectorClient | undefined;
   try {
     if (shutdown.aborted) return;
     const config = await loadWorkerConfig(paths.state);
@@ -47,7 +49,9 @@ export async function runComputerDaemon({paths, signal}: {paths: ComputerPaths; 
       assertAuthorized();
       return config.agent_paths ?? {};
     };
-    audit = new DevelopmentAudit(paths.state);
+    const capability=await detectAuditCollector();
+    collector=new AuditCollectorClient(capability);
+    audit = new DevelopmentAudit(paths.state,capability,collector);
     await audit.recover();
     const workspace = new DevelopmentChat({
       stateDir: paths.state, binding: config.binding_id, loadEnvironment: readDevelopmentEnvironment, loadAgentPaths, assertAuthorized, audit,
@@ -91,6 +95,6 @@ export async function runComputerDaemon({paths, signal}: {paths: ComputerPaths; 
     try {
       const results = await Promise.allSettled([client?.close(), chat?.close(), native?.close(), confirmation]);
       for (const result of results) if (result.status === 'rejected') throw result.reason;
-    } finally { try { audit?.close(); } finally { try { access?.close(); } finally { await unlock(); } } }
+    } finally { try { collector?.close(); } finally { try { audit?.close(); } finally { try { access?.close(); } finally { await unlock(); } } } }
   }
 }
