@@ -3,12 +3,17 @@ import {createHash} from 'node:crypto';
 import {chmodSync, mkdirSync, readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import type {ChatAgent, ChatFile, ChatInput, ChatOutputChunk, ChatRespond, ChatStart, ChatTurn} from '../protocol/development-chat.js';
+import type {WorkspaceInspection} from '../protocol/development-chat.js';
 import {NativeUnitRegistry} from '../engines/native-unit-registry.js';
 import {DevelopmentWriterConflict,overlapsDirectory} from './workspace-writer.js';
 
 interface TurnRow {id:string;chat_id:string;fingerprint:string;owner:string;status:ChatTurn['status'];snapshot:string}
 interface ThreadRow {path:string;agent:ChatAgent;native_session_id:string|null}
 interface ResponseRow {fingerprint:string;state:'pending'|'applied'|'unknown'}
+export interface WorkspaceRecord {
+  workspace_id:string; mode:'worktree'; source_path:string; workspace_root:string; workspace_path:string;
+  repository_path:string; merge_target_ref:string; base_commit:string; branch:string; status:WorkspaceInspection['status'];
+}
 export interface CapturedChatFile {file:ChatFile;bytes:Buffer;sha256:string}
 
 export class ChatRequestError extends Error {}
@@ -67,6 +72,11 @@ export class ChatJournal {
         turn_id TEXT REFERENCES chat_turns(id), sequence INTEGER, chunk TEXT NOT NULL, PRIMARY KEY(turn_id,sequence)
       );
       CREATE TABLE IF NOT EXISTS deleted_chat_content (chat_id TEXT PRIMARY KEY);
+      CREATE TABLE IF NOT EXISTS development_workspaces (
+        workspace_id TEXT PRIMARY KEY, mode TEXT NOT NULL, source_path TEXT NOT NULL, workspace_root TEXT NOT NULL,
+        workspace_path TEXT NOT NULL, repository_path TEXT NOT NULL, merge_target_ref TEXT NOT NULL,
+        base_commit TEXT NOT NULL, branch TEXT NOT NULL, status TEXT NOT NULL
+      );
     `);
     this.units=new NativeUnitRegistry(this.db);
   }
@@ -287,4 +297,17 @@ export class ChatJournal {
     return digest([command.interaction_id,response]);
   }
   close():void { this.db.close(); }
+
+  workspace(id:string):WorkspaceRecord|undefined {
+    return this.db.prepare('SELECT workspace_id,mode,source_path,workspace_root,workspace_path,repository_path,merge_target_ref,base_commit,branch,status FROM development_workspaces WHERE workspace_id=?').get(id) as WorkspaceRecord|undefined;
+  }
+  isManagedWorkspacePath(path:string):boolean {
+    const rows=this.db.prepare('SELECT workspace_path,workspace_root FROM development_workspaces').all() as Array<{workspace_path:string;workspace_root:string}>;
+    return rows.some(row=>path===row.workspace_path||path.startsWith(`${row.workspace_root}/`));
+  }
+  saveWorkspace(record:WorkspaceRecord):void {
+    this.db.prepare(`INSERT INTO development_workspaces(workspace_id,mode,source_path,workspace_root,workspace_path,repository_path,merge_target_ref,base_commit,branch,status)
+      VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(workspace_id) DO UPDATE SET status=excluded.status`).run(record.workspace_id,record.mode,record.source_path,record.workspace_root,record.workspace_path,record.repository_path,record.merge_target_ref,record.base_commit,record.branch,record.status);
+  }
+  deleteWorkspace(id:string):void { this.db.prepare('DELETE FROM development_workspaces WHERE workspace_id=?').run(id); }
 }

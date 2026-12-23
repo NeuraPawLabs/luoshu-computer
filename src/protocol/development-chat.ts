@@ -4,6 +4,11 @@ const path = z.string().min(1).max(4096).startsWith('/').regex(/^[^\x00-\x1f\x7f
 const id = z.uuid();
 const nativeId = z.string().min(1).max(100).regex(/^[a-zA-Z0-9_-]+$/u);
 const nativeSession = nativeId.nullable().optional();
+const workspaceId = z.uuid();
+const workspaceMode = z.enum(['directory','worktree']);
+const repositoryInfo = z.strictObject({repository_path:path,root_path:z.string().min(1).max(500),default_branch:z.string().min(1).max(200),current_branch:z.string().min(1).max(200).nullable().optional(),clean:z.boolean().optional(),head_commit:z.string().regex(/^[0-9a-f]{40,64}$/).optional()});
+export const workspaceInspectionSchema = z.strictObject({workspace_id:workspaceId,mode:workspaceMode,source_path:path,workspace_path:path,status:z.enum(['ready','merged_pending_cleanup','needs_review','broken','deleted']),clean:z.boolean(),merged:z.boolean(),head_commit:z.string().regex(/^[0-9a-f]{40,64}$/).nullable(),base_commit:z.string().regex(/^[0-9a-f]{40,64}$/).nullable(),branch:z.string().max(255).nullable(),reason:z.string().max(2000).optional()});
+export type WorkspaceInspection=z.infer<typeof workspaceInspectionSchema>;
 const interactionId = z.string().min(1).max(200);
 const description = z.string().max(8000);
 export const chatFilePath = z.string().min(1).max(4096).refine(value=>
@@ -41,6 +46,9 @@ const responseFields={turn_id:id,request_id:id,interaction_id:interactionId,resp
 export const developmentChatCommand = z.discriminatedUnion('action',[
   z.strictObject({action:z.literal('chat_worker_info')}),
   z.strictObject({action:z.literal('chat_project_check'),path}),
+  z.strictObject({action:z.literal('chat_workspace_create'),workspace_id:workspaceId,source_path:path}),
+  z.strictObject({action:z.literal('chat_workspace_inspect'),workspace_id:workspaceId}),
+  z.strictObject({action:z.literal('chat_workspace_remove'),workspace_id:workspaceId}),
   z.strictObject({action:z.literal('chat_commands'),chat_id:id,path,agent:chatAgentSchema,native_session_id:nativeSession}),
   z.strictObject({action:z.literal('chat_turn_start'),...turnInput,native_session_id:nativeSession,model_session_id:id.optional()}),
   z.strictObject({action:z.literal('chat_turn_prepare'),...turnInput}),
@@ -83,6 +91,6 @@ export interface ChatTurn {
 export interface ChatWorkerInfo {
   workspace:{agents:ChatAgent[];platform:{os:string;arch:string;computer_version:string}};
 }
-export type ChatResult = {path:string;agents:ChatAgent[]} | {commands:Array<{name:string;description:string}>} | {turn:ChatTurn|null} | {file:ChatFile&{content_base64:string}} |
+export type ChatResult = {path:string;agents:ChatAgent[];repository?:z.infer<typeof repositoryInfo>} | {workspace:WorkspaceInspection} | {removed:true} | {commands:Array<{name:string;description:string}>} | {turn:ChatTurn|null} | {file:ChatFile&{content_base64:string}} |
   {prepared:true} | {deleted:true} | {items:Array<{id:string;text:string;turn:ChatTurn|null;output_sequence:number}>} |
   {chunks:ChatOutputChunk[];next_after:number;more:boolean} | ChatWorkerInfo;

@@ -44,7 +44,8 @@ export class DevelopmentService {
           try {await resolveDevelopmentAgent(agent,paths,path,environment);return agent;}
           catch {return undefined;}
         }));
-        return {action:'agents',path,agents:found.filter(agent=>agent!==undefined)};
+        const repository=await this.files.repository(path,environment).then(async({path:_path,...value})=>({...value,...await this.files.repositoryStatus(path,environment)}),()=>undefined);
+        return {action:'agents',path,agents:found.filter(agent=>agent!==undefined),...(repository?{repository}:{})};
       }
       case 'sessions': {
         const path=await this.files.directory(command.path);

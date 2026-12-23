@@ -8,7 +8,7 @@ import {assertSystemdUserAvailable} from '../engines/native-systemd-supervisor.j
 import type {DevelopmentSession} from '../protocol/development.js';
 import {chatAgentSchema,chatInteractionSchema,developmentChatCommand,type ChatAgent,type ChatInteraction,type ChatRespond,type ChatResponse,
   type ChatCommandList,type ChatResult,type ChatStart,type ChatTurn} from '../protocol/development-chat.js';
-import {activeTurn,ChatJournal,ChatRequestError,type CapturedChatFile} from './chat-journal.js';
+import {activeTurn,ChatJournal,ChatRequestError,type CapturedChatFile,type WorkspaceRecord} from './chat-journal.js';
 import {chatFileCandidates,collectChatFiles,fileDigest} from './chat-files.js';
 import {DevelopmentFiles} from './files.js';
 import {DevelopmentAgentSessions} from './agent-sessions.js';
@@ -61,6 +61,7 @@ export class DevelopmentChat {
   private readonly authorizationTimer?:ReturnType<typeof setInterval>;
   private authorizationEpoch=0;
   private closing=false;
+  private readonly workspaceCreations=new Map<string,Promise<WorkspaceRecord>>();
   constructor(private readonly options:ChatOptions) {
     this.journal=new ChatJournal(options.stateDir,z.uuid().parse(options.binding));
     if (options.assertAuthorized) {
@@ -124,8 +125,12 @@ export class DevelopmentChat {
         assertRequest();
         await this.canonicalProject(path);
         assertRequest();
-        return {path,agents};
+        const repository=await this.files.repository(path,environment).then(async({path:_path,...value})=>({...value,...await this.files.repositoryStatus(path,environment)}),()=>undefined);
+        return {path,agents,...(repository?{repository}:{})};
       }
+      case 'chat_workspace_create': return {workspace:await this.createWorkspace(command.workspace_id,command.source_path)};
+      case 'chat_workspace_inspect': return {workspace:await this.inspectWorkspace(command.workspace_id)};
+      case 'chat_workspace_remove': await this.removeWorkspace(command.workspace_id); return {removed:true};
       case 'chat_turn_start': return {turn:await this.start(command,assertRequest)};
       case 'chat_turn_prepare': this.journal.prepare(command); return {prepared:true};
       case 'chat_turn_dispatch': {
@@ -198,7 +203,7 @@ export class DevelopmentChat {
   private async directory(path:string):Promise<string> {
     try {
       const [canonical,state] = await Promise.all([this.files.directory(path),realpath(this.options.stateDir)]);
-      if (containsDirectory(state,canonical)) throw Error('Choose a project directory outside the Worker state.');
+      if (containsDirectory(state,canonical) && !this.journal.isManagedWorkspacePath(canonical)) throw Error('Choose a project directory outside the Worker state.');
       return canonical;
     } catch (error) { throw new ChatRequestError(errorText(error)); }
   }
@@ -220,6 +225,44 @@ export class DevelopmentChat {
       } catch {return undefined;}
     }));
     return agents.filter(agent=>agent!==undefined);
+  }
+  private async createWorkspace(id:string,sourcePath:string) {
+    const existing=this.journal.workspace(id);
+    if(existing)return this.inspectWorkspace(id);
+    const pending=this.workspaceCreations.get(id);
+    if(pending)return pending.then(record=>this.inspectRecord(record));
+    const promise=(async()=>{
+      const environment=await this.environment(sourcePath);
+      const created=await this.files.createWorktree(this.options.stateDir,id,sourcePath,environment);
+      const record:WorkspaceRecord={workspace_id:created.workspace_id,mode:'worktree',source_path:created.source_path,workspace_root:created.workspace_root,
+        workspace_path:created.workspace_path,repository_path:created.repository_path,merge_target_ref:created.merge_target_ref,base_commit:created.base_commit!,branch:created.branch! ,status:'ready'};
+      try { this.journal.saveWorkspace(record); }
+      catch (error) { await this.files.removeWorktree(record,environment).catch(()=>undefined); throw error; }
+      return record;
+    })();
+    this.workspaceCreations.set(id,promise);
+    try { return await promise.then(record=>this.inspectRecord(record)); }
+    finally { if(this.workspaceCreations.get(id)===promise)this.workspaceCreations.delete(id); }
+  }
+  private async inspectRecord(record:WorkspaceRecord) {
+    const environment=await this.environment(record.source_path);
+    const inspection=await this.files.inspectWorktree(record,environment);
+    this.journal.saveWorkspace({...record,status:inspection.status});
+    return inspection;
+  }
+  private async inspectWorkspace(id:string) {
+    const record=this.journal.workspace(id);
+    if(!record)throw new ChatRequestError('Unknown development workspace.');
+    return this.inspectRecord(record);
+  }
+  private async removeWorkspace(id:string):Promise<void> {
+    const record=this.journal.workspace(id);
+    if(!record)throw new ChatRequestError('Unknown development workspace.');
+    const environment=await this.environment(record.source_path);
+    const inspection=await this.files.inspectWorktree(record,environment);
+    if(inspection.status!=='merged_pending_cleanup')throw new ChatRequestError('Worktree 尚未确认合并，或仍有未提交修改。');
+    await this.files.removeWorktree(record,environment);
+    this.journal.deleteWorkspace(id);
   }
   private async start(command:ChatStart,assertRequest:()=>void):Promise<ChatTurn> {
     const replay=this.journal.replay(command);
