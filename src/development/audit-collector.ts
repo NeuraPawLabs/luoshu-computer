@@ -38,6 +38,7 @@ export class AuditCollectorClient {
     if(this.connecting)return this.connecting;
     this.connecting=new Promise<void>((resolve,reject)=>{
       const socket=connect(this.capability.socket!,()=>{this.socket=socket;resolve();});
+      socket.on('error',()=>undefined);
       let buffer='';
       socket.on('data',chunk=>{
         buffer+=chunk.toString('utf8');

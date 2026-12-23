@@ -27,6 +27,8 @@ Computer records development turn, Agent output, process, command, file, network
 
 The collector socket uses newline-delimited JSON. Computer sends `register` frames with `scope_id`, `turn_id`, `cgroup`, and `invocation`, and `worker_event` frames for Worker-observed events. The collector can send `{ "type": "kernel_event", "event": { ... } }` frames. Protected collector logs should be owned by a service account outside the Agent's user account and retained independently from the Worker state directory.
 
+The repository includes a Linux collector entry point at `dist/development/audit-collector-daemon.js`. It must run as a protected root-owned system service with a socket path such as `/run/luoshu/audit.sock`. Set `LUOSHU_AUDIT_COLLECTOR_SOCKET` in the Computer user service environment after the socket ACL grants the Computer account access. The daemon uses `bpftrace` to attach process and file tracepoints to registered cgroups. Production deployments should package and supervise this collector separately from the user-owned Computer process.
+
 ## Service commands
 
 ```sh
