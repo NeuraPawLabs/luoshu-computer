@@ -1,6 +1,7 @@
 import {realpath} from 'node:fs/promises';
 import {arch,platform,userInfo} from 'node:os';
 import {join} from 'node:path';
+import {chmod,mkdir,writeFile} from 'node:fs/promises';
 import {setTimeout as delay} from 'node:timers/promises';
 import {z} from 'zod';
 import {COMPUTER_VERSION} from '../cli/version.js';
@@ -37,6 +38,8 @@ interface ChatOptions {
   modelProxy?:(sessionId:string,taskId:string,signal:AbortSignal,agent:ChatAgent)=>Promise<ModelProxy>;
   modelContextWindow?:(modelId:string)=>number|undefined;
   audit?:DevelopmentAudit;
+  workspaceControlUrl?:string;
+  workspaceControlToken?:string;
 }
 interface Active {
   turn:ChatTurn;
@@ -66,10 +69,16 @@ export class DevelopmentChat {
   private readonly workspaceCreations=new Map<string,Promise<WorkspaceRecord>>();
   private readonly audit:DevelopmentAudit;
   private readonly ownsAudit:boolean;
+  private workspaceControlUrl?:string;
+  private workspaceControlToken?:string;
+  private workspaceControlRelay?:string;
   constructor(private readonly options:ChatOptions) {
     this.journal=new ChatJournal(options.stateDir,z.uuid().parse(options.binding));
     this.audit=options.audit??new DevelopmentAudit(options.stateDir);
     this.ownsAudit=!options.audit;
+    this.workspaceControlUrl=options.workspaceControlUrl;
+    this.workspaceControlToken=options.workspaceControlToken;
+    void this.installWorkspaceCommand(options.stateDir);
     if (options.assertAuthorized) {
       this.authorizationTimer=setInterval(()=>{
         try { options.assertAuthorized!(); }
@@ -81,6 +90,29 @@ export class DevelopmentChat {
   async acquireNativeLease(owner:string) {
     if (this.closing) throw new ChatRequestError('The development Worker is shutting down.');
     return this.journal.units.acquire(owner);
+  }
+  configureWorkspaceControl(url:string,token:string,relay?:string):void { this.workspaceControlUrl=url;this.workspaceControlToken=token;this.workspaceControlRelay=relay; }
+  async workspaceControl(command:unknown):Promise<unknown> {
+    if(!command||typeof command!=='object'||!['chat_workspace_attach','chat_workspace_members'].includes((command as {action?:unknown}).action as string))
+      throw new ChatRequestError('Unsupported workspace control command.');
+    return this.handle(command);
+  }
+  private async installWorkspaceCommand(stateDir:string):Promise<void> {
+    const directory=join(stateDir,'native-development','bin'),file=join(directory,'luoshu-workspace');
+const script=`#!/bin/sh
+set -eu
+command="${'${1:-}'}"
+shift || true
+case "$command" in
+  attach) [ "$#" = 1 ] || { echo 'usage: luoshu-workspace attach /absolute/project' >&2; exit 2; }; action=chat_workspace_attach; source_path="$1";;
+  members) [ "$#" = 0 ] || { echo 'usage: luoshu-workspace members' >&2; exit 2; }; action=chat_workspace_members;;
+  *) echo 'usage: luoshu-workspace attach /absolute/project | members' >&2; exit 2;;
+esac
+exec ${process.execPath} -e 'const [action,source_path]=process.argv.slice(1);const u=process.env.LUOSHU_WORKSPACE_URL,t=process.env.LUOSHU_WORKSPACE_TOKEN,r=process.env.LUOSHU_WORKSPACE_RELAY,w=process.env.LUOSHU_WORKSPACE_ID;if(!u||!t||!r||!w)throw Error("workspace control is unavailable");fetch(u+"/native/v1/workspace",{method:"POST",headers:{"content-type":"application/json",authorization:"Bearer "+t,"x-luoshu-local-relay":r},body:JSON.stringify({action,workspace_id:w,...(source_path?{source_path}:{})})}).then(async response=>{const text=await response.text();process.stdout.write(text+"\\n");if(!response.ok)process.exitCode=1}).catch(error=>{console.error(error.message);process.exitCode=1})' "$action" "${'${source_path:-}'}"
+`;
+    await mkdir(directory,{recursive:true,mode:0o700});
+    await writeFile(file,script,{mode:0o700});
+    await chmod(file,0o700);
   }
 
   async recoverNativeUnits():Promise<void> {
@@ -138,6 +170,8 @@ export class DevelopmentChat {
       case 'chat_workspace_inspect': return {workspace:await this.inspectWorkspace(command.workspace_id)};
       case 'chat_workspace_remove': await this.removeWorkspace(command.workspace_id); return {removed:true};
       case 'chat_workspace_discard': await this.discardWorkspace(command.workspace_id); return {removed:true};
+      case 'chat_workspace_attach': return {workspace:await this.attachWorkspace(command.workspace_id,command.source_path)};
+      case 'chat_workspace_members': return {members:await this.workspaceMembers(command.workspace_id)};
       case 'chat_audit_read': return {audit:this.audit.read(command.scope_id,command.after,command.limit)};
       case 'chat_turn_start': return {turn:await this.start(command,assertRequest)};
       case 'chat_turn_prepare': this.journal.prepare(command); return {prepared:true};
@@ -263,6 +297,26 @@ export class DevelopmentChat {
     if(!record)throw new ChatRequestError('Unknown development workspace.');
     return this.inspectRecord(record);
   }
+  private async attachWorkspace(id:string,sourcePath:string) {
+    const source=await this.files.repository(sourcePath,await this.environment(sourcePath));
+    const existing=this.journal.workspaceMember(id,source.repository_path);
+    if(existing)return this.inspectMember(existing);
+    const memberId=`${id.slice(0,8)}-${Buffer.from(source.repository_path).toString('base64url').slice(0,16)}`;
+    const environment=await this.environment(sourcePath).catch(()=>process.env);
+    const created=await this.files.createWorktree(this.options.stateDir,memberId,sourcePath,environment,{group:id,branch:`luoshu/workspace/${id}/${memberId}`});
+    const record:import('./chat-journal.js').WorkspaceMemberRecord={...created,workspace_id:id,member_id:memberId,mode:'worktree',base_commit:created.base_commit!,branch:created.branch!,status:'ready'};
+    try { this.journal.saveWorkspaceMember(record); } catch(error) { await this.files.removeWorktree(record,environment).catch(()=>undefined); throw error; }
+    return this.inspectMember(record);
+  }
+  private async inspectMember(record:import('./chat-journal.js').WorkspaceMemberRecord) {
+    const inspection=await this.files.inspectWorktree(record,await this.environment(record.source_path).catch(()=>process.env));
+    this.journal.saveWorkspaceMember({...record,status:inspection.status});
+    return inspection;
+  }
+  private async workspaceMembers(id:string) {
+    const members=this.journal.workspaceMembers(id);
+    return Promise.all(members.map(member=>this.inspectMember(member)));
+  }
   private async discardWorkspace(id:string):Promise<void> {
     const record=this.journal.workspace(id);
     if(!record)throw new ChatRequestError('Unknown development workspace.');
@@ -271,6 +325,7 @@ export class DevelopmentChat {
     if(inspection.status!=='merged_pending_cleanup'&&!(inspection.status==='ready'&&inspection.clean&&inspection.head_commit===inspection.base_commit))
       throw new ChatRequestError('Worktree 已有需要保留的修改，无法自动清理。');
     await this.files.removeWorktree(record,environment);
+    this.journal.deleteWorkspaceMembers(id);
     this.journal.deleteWorkspace(id);
   }
   private async removeWorkspace(id:string):Promise<void> {
@@ -279,6 +334,11 @@ export class DevelopmentChat {
     const environment=await this.environment(record.source_path).catch(()=>process.env);
     const inspection=await this.files.inspectWorktree(record,environment);
     if(inspection.status!=='merged_pending_cleanup')throw new ChatRequestError('Worktree 尚未确认合并，或仍有未提交修改。');
+    for(const member of this.journal.workspaceMembers(id)){
+      const memberInspection=await this.inspectMember(member);
+      if(memberInspection.status!=='merged_pending_cleanup')throw new ChatRequestError('仍有附加仓库尚未确认合并。');
+      await this.files.removeWorktree(member,await this.environment(member.source_path).catch(()=>process.env));
+    }
     await this.files.removeWorktree(record,environment);
     this.journal.deleteWorkspace(id);
   }
@@ -362,7 +422,14 @@ export class DevelopmentChat {
     active.resolved=resolved;
     try {
       assertCurrent();
-      const environment=savedEnvironment??await this.environment(command.path);
+      await this.installWorkspaceCommand(this.options.stateDir);
+      const baseEnvironment=savedEnvironment??await this.environment(command.path);
+      const environment={...baseEnvironment,
+        ...(this.workspaceControlUrl?{LUOSHU_WORKSPACE_URL:this.workspaceControlUrl}:{}),
+        ...(this.workspaceControlToken?{LUOSHU_WORKSPACE_TOKEN:this.workspaceControlToken}:{}),
+        ...(this.workspaceControlRelay?{LUOSHU_WORKSPACE_RELAY:this.workspaceControlRelay}:{}),
+        LUOSHU_WORKSPACE_ID:command.workspace_id??command.chat_id,
+        PATH:[join(this.options.stateDir,'native-development','bin'),baseEnvironment.PATH??''].filter(Boolean).join(':')};
       const executable=await resolveDevelopmentAgent(command.agent,await this.agentPaths(),command.path,environment);
       if (await this.directory(command.path)!==command.path) throw Error('The chat project changed during preparation.');
       assertCurrent();

@@ -25,7 +25,18 @@ Terminal output is read by cursor. Losing the relay temporarily interrupts input
 
 Computer records development turn, Agent output, process, command, file, network, and interaction events in the local development audit journal. On Linux, a protected system audit collector can be configured with `LUOSHU_AUDIT_COLLECTOR_SOCKET`. Computer registers each supervised systemd cgroup with that collector. The collector attaches kernel-level eBPF programs to the cgroup and sends normalized `kernel_event` frames back over the socket. The Worker remains the single audit-log owner. Computer uses the `strace` fallback when the collector socket is unavailable and marks the turn audit mode as `strace`.
 
-The collector socket uses newline-delimited JSON. Computer sends `register` frames with `scope_id`, `turn_id`, `cgroup`, and `invocation`, and `worker_event` frames for Worker-observed events. The collector can send `{ "type": "kernel_event", "event": { ... } }` frames. Protected collector logs should be owned by a service account outside the Agent's user account and retained independently from the Worker state directory.
+The collector socket uses newline-delimited JSON. Computer sends `register` frames with `scope_id`, `turn_id`, `cgroup`, and `invocation`, and `worker_event` frames for Worker-observed events. The collector can send `{ "type": "kernel_event", "event": { ... } }` frames. The Worker remains the only audit-log owner.
+
+## Dynamic workspace members
+
+Every development Agent receives a local `luoshu-workspace` command. The command uses the current native session's workspace ID and can attach another Git repository without creating a second Agent session.
+
+```sh
+luoshu-workspace attach /projects/luoshu-computer
+luoshu-workspace members
+```
+
+The first command creates a managed Worktree for the repository and returns its path. The native session keeps its original `cwd`, and the Agent can use the returned path with `git -C` or other tools. The second command lists current member states. Attached members are persisted in the Worker journal and are removed together with the primary Worktree after every member is confirmed merged.
 
 The repository includes a Linux collector entry point at `dist/development/audit-collector-daemon.js`. It must run as a protected root-owned system service with a socket path such as `/run/luoshu/audit.sock`. Set `LUOSHU_AUDIT_COLLECTOR_SOCKET` in the Computer user service environment after the socket ACL grants the Computer account access. The daemon uses `bpftrace` to attach process and file tracepoints to registered cgroups. It has no audit-log directory and can only write the runtime socket. Production deployments should package and supervise this collector separately from the user-owned Computer process.
 

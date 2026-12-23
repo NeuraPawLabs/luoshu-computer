@@ -16,6 +16,8 @@ export type OwnerServerOptions = Pick<DevelopmentSessionOptions,'acquireTerminal
   loadEnvironment?:(cwd:string)=>Promise<NodeJS.ProcessEnv>;
  onNoticesChanged?:()=>void;
  audit?:DevelopmentAudit;
+ workspaceToken?:string;
+ workspace?:(command:unknown)=>Promise<unknown>;
 };
 class HttpFailure extends Error {constructor(readonly status:number,message:string){super(message);}}
 const unauthorized=()=>new HttpFailure(401,'Unauthorized');
@@ -54,10 +56,12 @@ export async function startOwnerDevelopmentServer(options:OwnerServerOptions):Pr
   try{
    const origin=request.headers.origin;
    const accessRequest = request.url === '/native/v1/access';
-   if (!accessRequest && request.url !== '/native/v1/commands') throw new HttpFailure(404, 'Not found');
+   const workspaceRequest=request.url==='/native/v1/workspace';
+   if (!accessRequest && request.url !== '/native/v1/commands'&&!workspaceRequest) throw new HttpFailure(404, 'Not found');
    const binding = access.developmentBinding();
-   if (!binding || origin === undefined) throw unauthorized();
-   if (origin !== binding.issuer) throw new HttpFailure(403, 'Forbidden origin');
+   if (!binding) throw unauthorized();
+   if (!workspaceRequest&&origin===undefined) throw unauthorized();
+   if (!workspaceRequest&&origin!==binding.issuer) throw new HttpFailure(403, 'Forbidden origin');
    if(options.relayToken&&request.headers['x-luoshu-local-relay']!==options.relayToken)throw unauthorized();
    if(request.method!=='POST')throw new HttpFailure(405,'Method not allowed');
    if(closing)throw new HttpFailure(503,'Worker shutting down');
@@ -77,6 +81,12 @@ export async function startOwnerDevelopmentServer(options:OwnerServerOptions):Pr
      if (error instanceof DevelopmentKeyUnavailable) throw new HttpFailure(503, error.message);
      throw unauthorized();
     }
+    return;
+   }
+   if(workspaceRequest){
+    if(!options.workspaceToken||request.headers.authorization!==`Bearer ${options.workspaceToken}`||!options.workspace)throw unauthorized();
+    const body=await jsonBody(request);
+    send(response,200,await options.workspace(body));
     return;
    }
    const match=/^Bearer ([A-Za-z0-9_-]{43})$/.exec(request.headers.authorization??'');

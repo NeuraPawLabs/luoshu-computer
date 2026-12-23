@@ -63,11 +63,11 @@ export class DevelopmentFiles {
     return {clean:(await git(['status','--porcelain','--untracked-files=all']))==='',head_commit:await git(['rev-parse','HEAD'])};
   }
 
-  async createWorktree(stateDir:string, workspaceId:string, sourcePath:string, env=process.env):Promise<WorkspaceInspection & {workspace_root:string;repository_path:string;merge_target_ref:string}> {
+  async createWorktree(stateDir:string, workspaceId:string, sourcePath:string, env=process.env,options:{group?:string;branch?:string}={}):Promise<WorkspaceInspection & {workspace_root:string;repository_path:string;merge_target_ref:string}> {
     const source=await this.repository(sourcePath,env);
     const parent=resolve(stateDir,'native-development','worktrees');
-    const workspaceRoot=resolve(parent,workspaceId);
-    const branch=`luoshu/workspace/${workspaceId}`;
+    const workspaceRoot=resolve(parent,options.group?`${options.group}-${workspaceId}`:workspaceId);
+    const branch=options.branch??`luoshu/workspace/${workspaceId}`;
     await mkdir(parent,{recursive:true,mode:0o700});
     const existedBefore=Boolean(await lstat(workspaceRoot).catch(()=>undefined));
     let createdByCall=false;

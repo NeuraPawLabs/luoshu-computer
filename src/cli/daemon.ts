@@ -53,6 +53,7 @@ export async function runComputerDaemon({paths, signal}: {paths: ComputerPaths; 
     collector=new AuditCollectorClient(capability);
     audit = new DevelopmentAudit(paths.state,capability,collector);
     await audit.recover();
+    const workspaceToken=randomBytes(32).toString('base64url');
     const workspace = new DevelopmentChat({
       stateDir: paths.state, binding: config.binding_id, loadEnvironment: readDevelopmentEnvironment, loadAgentPaths, assertAuthorized, audit,
       modelProxy: (id,task,signal,agent) => client!.modelProxy(id,task,signal,agent),
@@ -69,12 +70,13 @@ export async function runComputerDaemon({paths, signal}: {paths: ComputerPaths; 
     });
     const relayToken=randomBytes(32).toString('base64url');
     native = await startOwnerDevelopmentServer({
-      stateDir: paths.state, loadAgentPaths, relayToken,
+      stateDir: paths.state, loadAgentPaths, relayToken,workspaceToken,workspace:command=>workspace.workspaceControl(command),
       audit,
       loadEnvironment: async cwd=>managedDevelopmentEnvironment(paths.state,await readDevelopmentEnvironment(cwd)),
       acquireTerminalWriter: session => workspace.acquireTerminalWriter(session),
       onNoticesChanged: () => relay?.noticesChanged(),
     });
+    workspace.configureWorkspaceControl(native.url,workspaceToken,relayToken);
     if (shutdown.aborted) return;
     relay = createDevelopmentRelay({issuer: config.url, deviceId: config.worker_id, bindingId: config.binding_id,
       listenerUrl: native.url, relayToken, chat: command => workspace.handle(command)});

@@ -14,6 +14,7 @@ export interface WorkspaceRecord {
   workspace_id:string; mode:'worktree'; source_path:string; workspace_root:string; workspace_path:string;
   repository_path:string; merge_target_ref:string; base_commit:string; branch:string; status:WorkspaceInspection['status'];
 }
+export interface WorkspaceMemberRecord extends WorkspaceRecord { workspace_id:string; member_id:string; }
 export interface CapturedChatFile {file:ChatFile;bytes:Buffer;sha256:string}
 
 export class ChatRequestError extends Error {}
@@ -77,6 +78,11 @@ export class ChatJournal {
         workspace_path TEXT NOT NULL, repository_path TEXT NOT NULL, merge_target_ref TEXT NOT NULL,
         base_commit TEXT NOT NULL, branch TEXT NOT NULL, status TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS development_workspace_members (
+        member_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, mode TEXT NOT NULL, source_path TEXT NOT NULL,
+        workspace_root TEXT NOT NULL, workspace_path TEXT NOT NULL, repository_path TEXT NOT NULL,
+        merge_target_ref TEXT NOT NULL, base_commit TEXT NOT NULL, branch TEXT NOT NULL, status TEXT NOT NULL
+      );
     `);
     this.units=new NativeUnitRegistry(this.db);
   }
@@ -104,7 +110,7 @@ export class ChatJournal {
   prepare(input:ChatInput):void {
     const {turn_id,chat_id,path,agent,text,input_kind}=input;
     if(this.db.prepare('SELECT 1 FROM deleted_chat_content WHERE chat_id=?').get(chat_id))throw new ChatRequestError('This development chat was deleted.');
-    const payload=JSON.stringify({turn_id,chat_id,path,agent,text,input_kind});
+    const payload=JSON.stringify({turn_id,chat_id,path,agent,text,input_kind,workspace_id:(input as ChatInput & {workspace_id?:string}).workspace_id});
     this.db.prepare('INSERT INTO chat_inputs VALUES (?,?,?) ON CONFLICT DO NOTHING').run(turn_id,chat_id,payload);
     if(this.input(turn_id)?.payload!==payload)throw new ChatRequestError('Turn ID is already bound to different input.');
   }
@@ -310,4 +316,15 @@ export class ChatJournal {
       VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(workspace_id) DO UPDATE SET status=excluded.status`).run(record.workspace_id,record.mode,record.source_path,record.workspace_root,record.workspace_path,record.repository_path,record.merge_target_ref,record.base_commit,record.branch,record.status);
   }
   deleteWorkspace(id:string):void { this.db.prepare('DELETE FROM development_workspaces WHERE workspace_id=?').run(id); }
+  workspaceMember(workspaceId:string,repositoryPath:string):WorkspaceMemberRecord|undefined {
+    return this.db.prepare('SELECT member_id,workspace_id,mode,source_path,workspace_root,workspace_path,repository_path,merge_target_ref,base_commit,branch,status FROM development_workspace_members WHERE workspace_id=? AND repository_path=?').get(workspaceId,repositoryPath) as WorkspaceMemberRecord|undefined;
+  }
+  workspaceMembers(workspaceId:string):WorkspaceMemberRecord[] {
+    return this.db.prepare('SELECT member_id,workspace_id,mode,source_path,workspace_root,workspace_path,repository_path,merge_target_ref,base_commit,branch,status FROM development_workspace_members WHERE workspace_id=? ORDER BY member_id').all(workspaceId) as WorkspaceMemberRecord[];
+  }
+  saveWorkspaceMember(record:WorkspaceMemberRecord):void {
+    this.db.prepare(`INSERT INTO development_workspace_members(member_id,workspace_id,mode,source_path,workspace_root,workspace_path,repository_path,merge_target_ref,base_commit,branch,status)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(member_id) DO UPDATE SET status=excluded.status`).run(record.member_id,record.workspace_id,record.mode,record.source_path,record.workspace_root,record.workspace_path,record.repository_path,record.merge_target_ref,record.base_commit,record.branch,record.status);
+  }
+  deleteWorkspaceMembers(workspaceId:string):void { this.db.prepare('DELETE FROM development_workspace_members WHERE workspace_id=?').run(workspaceId); }
 }

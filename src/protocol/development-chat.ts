@@ -40,7 +40,7 @@ const response = z.discriminatedUnion('kind',[
   z.strictObject({kind:z.literal('input'),answers:z.record(interactionId,z.array(z.string().min(1).max(4000)).min(1).max(32))
     .refine(answers=>Object.keys(answers).length<=16)}),
 ]);
-const turnRef={turn_id:id,chat_id:id,path,agent:chatAgentSchema};
+const turnRef={turn_id:id,chat_id:id,path,agent:chatAgentSchema,workspace_id:id.optional()};
 const turnInput={...turnRef,text:z.string().min(1).max(16_000).refine(value=>Boolean(value.trim())),input_kind:z.literal('native_command').optional()};
 const responseFields={turn_id:id,request_id:id,interaction_id:interactionId,response};
 export const developmentChatCommand = z.discriminatedUnion('action',[
@@ -50,6 +50,8 @@ export const developmentChatCommand = z.discriminatedUnion('action',[
   z.strictObject({action:z.literal('chat_workspace_inspect'),workspace_id:workspaceId}),
   z.strictObject({action:z.literal('chat_workspace_remove'),workspace_id:workspaceId}),
   z.strictObject({action:z.literal('chat_workspace_discard'),workspace_id:workspaceId}),
+  z.strictObject({action:z.literal('chat_workspace_attach'),workspace_id:workspaceId,source_path:path}),
+  z.strictObject({action:z.literal('chat_workspace_members'),workspace_id:workspaceId}),
   z.strictObject({action:z.literal('chat_audit_read'),scope_id:id,after:z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),limit:z.number().int().positive().max(500).default(200)}),
   z.strictObject({action:z.literal('chat_commands'),chat_id:id,path,agent:chatAgentSchema,native_session_id:nativeSession}),
   z.strictObject({action:z.literal('chat_turn_start'),...turnInput,native_session_id:nativeSession,model_session_id:id.optional()}),
@@ -93,6 +95,6 @@ export interface ChatTurn {
 export interface ChatWorkerInfo {
   workspace:{agents:ChatAgent[];platform:{os:string;arch:string;computer_version:string}};
 }
-export type ChatResult = {path:string;agents:ChatAgent[];repository?:z.infer<typeof repositoryInfo>} | {workspace:WorkspaceInspection} | {removed:true} | {commands:Array<{name:string;description:string}>} | {audit:{events:Array<Record<string,unknown>>;next_after:number;more:boolean}} | {turn:ChatTurn|null} | {file:ChatFile&{content_base64:string}} |
+export type ChatResult = {path:string;agents:ChatAgent[];repository?:z.infer<typeof repositoryInfo>} | {workspace:WorkspaceInspection} | {members:WorkspaceInspection[]} | {removed:true} | {commands:Array<{name:string;description:string}>} | {audit:{events:Array<Record<string,unknown>>;next_after:number;more:boolean}} | {turn:ChatTurn|null} | {file:ChatFile&{content_base64:string}} |
   {prepared:true} | {deleted:true} | {items:Array<{id:string;text:string;turn:ChatTurn|null;output_sequence:number}>} |
   {chunks:ChatOutputChunk[];next_after:number;more:boolean} | ChatWorkerInfo;
