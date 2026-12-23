@@ -443,7 +443,8 @@ exec ${process.execPath} -e 'const [action,source_path]=process.argv.slice(1);co
         telemetryPlugin=new DevelopmentTelemetryPlugin();
       }
       const priorContext=command.native_session_id===null?this.journal.branchContext(command.chat_id,command.turn_id):'';
-      const prompt=priorContext?`Previous Luoshu development conversation. Use it as context only.\n\n${priorContext}\n\nCurrent request:\n${command.text}`:command.text;
+      const workspaceHint=this.workspaceControlUrl?'\n\nThis native session may attach another Git repository without starting a second Agent session. When the task requires another repository, run `luoshu-workspace attach /absolute/repository/path`, then use the returned Worktree path. Run `luoshu-workspace members` to inspect attached repositories.':'';
+      const prompt=(priorContext?`Previous Luoshu development conversation. Use it as context only.\n\n${priorContext}\n\nCurrent request:\n${command.text}`:command.text)+workspaceHint;
       const context:ChatAgentContext={id:command.turn_id,chatId:command.chat_id,cwd:command.path,agent:command.agent,
         prompt,executable,environment,stateDir:join(this.options.stateDir,'native-development',`chat-${this.options.binding}`),
         nativeSessionId:active.turn.native_session_id,inputKind:command.input_kind,signal:active.controller.signal,assertCurrent,...(auditScope?{audit:auditScope,auditRuntime:(runtime:import('./audit-collector.js').AuditCollectorRuntime)=>this.audit.registerRuntime(auditScope!,runtime)}:{}),
