@@ -18,6 +18,8 @@ import {applyComputerUpdate} from './update.js';
 import {execFile} from 'node:child_process';
 import {basename} from 'node:path';
 import {promisify} from 'node:util';
+import {userInfo} from 'node:os';
+import {installRootAuditService,rootAuditServiceInstalled} from './audit-service.js';
 
 const exec = promisify(execFile);
 
@@ -90,7 +92,7 @@ export async function runComputerCli(argv: string[]): Promise<number> {
     return 0;
   }
   if (command.command === 'uninstall') {
-    await uninstallComputer({paths, purge: command.purge});
+    await uninstallComputer({paths, purge: command.purge, removeAudit:true});
     return 0;
   }
   if (command.command === 'start' || command.command === 'stop' || command.command === 'restart') {
@@ -123,7 +125,12 @@ export async function runComputerCli(argv: string[]): Promise<number> {
     try {
       const config = await loadWorkerConfig(paths.state);
       const {manifest, download} = await fetchComputerRelease(config);
-      console.log(JSON.stringify(await applyComputerUpdate({paths, manifest, download, dev: command.dev})));
+      const result=await applyComputerUpdate({paths, manifest, download, dev: command.dev});
+      if(await rootAuditServiceInstalled()){
+        const runRoot=async(commandName:string,args:string[])=>new Promise<void>(async(resolve,reject)=>{const {execFile}=await import('node:child_process');execFile('sudo',[commandName,...args],error=>error?reject(error):resolve());});
+        await installRootAuditService(paths,userInfo().username,runRoot);
+      }
+      console.log(JSON.stringify(result));
     } finally { await unlock(); }
     return 0;
   }

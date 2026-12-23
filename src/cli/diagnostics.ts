@@ -2,11 +2,12 @@ import { rm } from 'node:fs/promises';
 import {loadWorkerConfig} from '../runtime/environment.js';
 import {assertWorkerStateDirectory} from './setup.js';
 import type { DeviceObservation } from '../protocol/index.js';
-import type { ComputerPaths } from './paths.js';
+import type {ComputerPaths} from './paths.js';
 import { COMPUTER_VERSION } from './version.js';
 import { execFile } from 'node:child_process';
 import {basename} from 'node:path';
 import {promisify} from 'node:util';
+import {removeRootAuditService} from './audit-service.js';
 
 export interface ComputerStatus { version: string; service: string; server?: string; worker_id?: string; agents: DeviceObservation['agents'] }
 export interface DoctorCheck { id: 'config' | 'permissions' | 'service' | 'core' | 'agents'; status: 'ok' | 'warn' | 'error'; message: string }
@@ -46,6 +47,7 @@ const exec=promisify(execFile);
 
 export async function uninstallComputer(options: {
   paths: ComputerPaths; purge?: boolean;
+  removeAudit?:boolean;
   run?: (command:string,args:string[])=>Promise<string>;
   remove?: (path:string,recursive?:boolean)=>Promise<void>;
 }): Promise<void> {
@@ -54,6 +56,13 @@ export async function uninstallComputer(options: {
   const systemctl=(...args:string[])=>run('systemctl',['--user',...args]);
   const state=(unit:string)=>systemctl('show','--property=LoadState','--property=ActiveState',unit);
   const {paths} = options;
+  if(options.removeAudit&&options.run===undefined){
+    const runRoot=async(command:string,args:string[])=>{
+      const {execFile}=await import('node:child_process');
+      await new Promise<void>((resolve,reject)=>execFile('sudo',[command,...args],error=>error?reject(error):resolve()));
+    };
+    await removeRootAuditService(runRoot);
+  }
   const unit = basename(paths.service);
   const current = await state(unit);
   if (!current.includes('LoadState=not-found')) await systemctl('disable', '--now', unit);
