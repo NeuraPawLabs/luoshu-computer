@@ -69,19 +69,29 @@ export class DevelopmentFiles {
     const workspaceRoot=resolve(parent,workspaceId);
     const branch=`luoshu/workspace/${workspaceId}`;
     await mkdir(parent,{recursive:true,mode:0o700});
+    const existedBefore=Boolean(await lstat(workspaceRoot).catch(()=>undefined));
+    let createdByCall=false;
     try {
       await execute('git',['-C',source.repository_path,'worktree','add','-b',branch,workspaceRoot,source.default_branch],{encoding:'utf8',env,timeout:120_000,maxBuffer:64*1024});
+      createdByCall=!existedBefore;
     } catch (error) {
       if (!(await lstat(workspaceRoot).catch(()=>undefined))) throw error;
+      createdByCall=!existedBefore;
     }
-    const workspacePath=resolve(workspaceRoot,source.root_path);
-    const baseCommit=await this.git(workspaceRoot,['rev-parse','HEAD'],env);
-    const metadata={workspace_id:workspaceId,source_path:source.path,repository_path:source.repository_path,root_path:source.root_path,workspace_root:workspaceRoot,workspace_path:workspacePath,branch,merge_target_ref:source.default_branch};
-    await writeFile(`${workspaceRoot}.json`,JSON.stringify(metadata),'utf8');
-    return {workspace_id:workspaceId,mode:'worktree',source_path:source.path,workspace_path:workspacePath,status:'ready',clean:true,merged:false,head_commit:baseCommit,base_commit:baseCommit,branch,workspace_root:workspaceRoot,repository_path:source.repository_path,merge_target_ref:source.default_branch};
+    try {
+      const workspacePath=resolve(workspaceRoot,source.root_path);
+      const baseCommit=await this.git(workspaceRoot,['rev-parse','HEAD'],env);
+      const metadata={workspace_id:workspaceId,source_path:source.path,repository_path:source.repository_path,root_path:source.root_path,workspace_root:workspaceRoot,workspace_path:workspacePath,branch,merge_target_ref:source.default_branch};
+      await writeFile(`${workspaceRoot}.json`,JSON.stringify(metadata),'utf8');
+      return {workspace_id:workspaceId,mode:'worktree',source_path:source.path,workspace_path:workspacePath,status:'ready',clean:true,merged:false,head_commit:baseCommit,base_commit:baseCommit,branch,workspace_root:workspaceRoot,repository_path:source.repository_path,merge_target_ref:source.default_branch};
+    } catch (error) {
+      if (createdByCall) await this.discardCreatedWorktree(source.repository_path,workspaceRoot,branch,env);
+      throw error;
+    }
   }
 
   async inspectWorktree(record:{workspace_id:string;mode:'worktree';source_path:string;workspace_root:string;workspace_path:string;repository_path:string;merge_target_ref:string;base_commit:string;branch:string} ,env=process.env):Promise<WorkspaceInspection> {
+    if (!(await lstat(record.source_path).catch(()=>undefined))) return {workspace_id:record.workspace_id,mode:'worktree',source_path:record.source_path,workspace_path:record.workspace_path,status:'broken',clean:false,merged:false,head_commit:null,base_commit:record.base_commit,branch:record.branch,reason:'源目录不存在。'};
     if (!(await lstat(record.workspace_root).catch(()=>undefined))) return {workspace_id:record.workspace_id,mode:'worktree',source_path:record.source_path,workspace_path:record.workspace_path,status:'broken',clean:false,merged:false,head_commit:null,base_commit:record.base_commit,branch:record.branch,reason:'Worktree 目录不存在。'};
     try {
       const head=await this.git(record.workspace_root,['rev-parse','HEAD'],env);
@@ -107,6 +117,13 @@ export class DevelopmentFiles {
     await execute('git',['-C',record.repository_path,'worktree','remove',record.workspace_root],{encoding:'utf8',env,timeout:120_000,maxBuffer:64*1024});
     await execute('git',['-C',record.repository_path,'branch','-D',record.branch],{encoding:'utf8',env,timeout:30_000,maxBuffer:64*1024}).catch(()=>undefined);
     await rm(`${record.workspace_root}.json`,{force:true});
+  }
+
+  private async discardCreatedWorktree(repositoryPath:string,workspaceRoot:string,branch:string,env:NodeJS.ProcessEnv):Promise<void> {
+    await execute('git',['-C',repositoryPath,'worktree','remove','--force',workspaceRoot],{encoding:'utf8',env,timeout:120_000,maxBuffer:64*1024}).catch(()=>undefined);
+    await execute('git',['-C',repositoryPath,'branch','-D',branch],{encoding:'utf8',env,timeout:30_000,maxBuffer:64*1024}).catch(()=>undefined);
+    await rm(workspaceRoot,{recursive:true,force:true});
+    await rm(`${workspaceRoot}.json`,{force:true});
   }
 
   private async git(cwd:string,args:string[],env:NodeJS.ProcessEnv):Promise<string> {

@@ -49,6 +49,7 @@ export const developmentChatCommand = z.discriminatedUnion('action',[
   z.strictObject({action:z.literal('chat_workspace_create'),workspace_id:workspaceId,source_path:path}),
   z.strictObject({action:z.literal('chat_workspace_inspect'),workspace_id:workspaceId}),
   z.strictObject({action:z.literal('chat_workspace_remove'),workspace_id:workspaceId}),
+  z.strictObject({action:z.literal('chat_workspace_discard'),workspace_id:workspaceId}),
   z.strictObject({action:z.literal('chat_commands'),chat_id:id,path,agent:chatAgentSchema,native_session_id:nativeSession}),
   z.strictObject({action:z.literal('chat_turn_start'),...turnInput,native_session_id:nativeSession,model_session_id:id.optional()}),
   z.strictObject({action:z.literal('chat_turn_prepare'),...turnInput}),

@@ -131,6 +131,7 @@ export class DevelopmentChat {
       case 'chat_workspace_create': return {workspace:await this.createWorkspace(command.workspace_id,command.source_path)};
       case 'chat_workspace_inspect': return {workspace:await this.inspectWorkspace(command.workspace_id)};
       case 'chat_workspace_remove': await this.removeWorkspace(command.workspace_id); return {removed:true};
+      case 'chat_workspace_discard': await this.discardWorkspace(command.workspace_id); return {removed:true};
       case 'chat_turn_start': return {turn:await this.start(command,assertRequest)};
       case 'chat_turn_prepare': this.journal.prepare(command); return {prepared:true};
       case 'chat_turn_dispatch': {
@@ -245,7 +246,7 @@ export class DevelopmentChat {
     finally { if(this.workspaceCreations.get(id)===promise)this.workspaceCreations.delete(id); }
   }
   private async inspectRecord(record:WorkspaceRecord) {
-    const environment=await this.environment(record.source_path);
+    const environment=await this.environment(record.source_path).catch(()=>process.env);
     const inspection=await this.files.inspectWorktree(record,environment);
     this.journal.saveWorkspace({...record,status:inspection.status});
     return inspection;
@@ -255,10 +256,20 @@ export class DevelopmentChat {
     if(!record)throw new ChatRequestError('Unknown development workspace.');
     return this.inspectRecord(record);
   }
+  private async discardWorkspace(id:string):Promise<void> {
+    const record=this.journal.workspace(id);
+    if(!record)throw new ChatRequestError('Unknown development workspace.');
+    const environment=await this.environment(record.source_path).catch(()=>process.env);
+    const inspection=await this.files.inspectWorktree(record,environment);
+    if(inspection.status!=='merged_pending_cleanup'&&!(inspection.status==='ready'&&inspection.clean&&inspection.head_commit===inspection.base_commit))
+      throw new ChatRequestError('Worktree 已有需要保留的修改，无法自动清理。');
+    await this.files.removeWorktree(record,environment);
+    this.journal.deleteWorkspace(id);
+  }
   private async removeWorkspace(id:string):Promise<void> {
     const record=this.journal.workspace(id);
     if(!record)throw new ChatRequestError('Unknown development workspace.');
-    const environment=await this.environment(record.source_path);
+    const environment=await this.environment(record.source_path).catch(()=>process.env);
     const inspection=await this.files.inspectWorktree(record,environment);
     if(inspection.status!=='merged_pending_cleanup')throw new ChatRequestError('Worktree 尚未确认合并，或仍有未提交修改。');
     await this.files.removeWorktree(record,environment);
