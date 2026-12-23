@@ -98,8 +98,8 @@ export class DevelopmentSessions {
     this.records.set(command.session_id, record);
     child.onData(data => {record.updatedAt=Date.now();if(auditScope)this.options.audit?.recordOutput(auditScope,'pty',data);record.pendingOutput+=data;if(record.pendingOutput.length>=4096)this.flush(record);else if(!record.flushTimer)record.flushTimer=setTimeout(()=>this.flush(record),8);});
     child.onExit(event => { this.flush(record); record.updatedAt = Date.now(); if (record.session.status === 'running') { record.session.status = 'exited'; record.session.exit_code = event.exitCode; record.session.reason = event.signal ? `signal:${event.signal}` : 'process-exited'; } clearTimeout(record.timer); this.emit(record, record.output.nextSequence++, '');
-      if(auditScope){this.options.audit?.recordExit(auditScope,event.exitCode);void this.options.audit?.finish(auditScope,record.session.status);}
-      void dispose().finally(()=>{if(!record.termination)record.release();exited();}).catch(()=>{});
+      if(auditScope)this.options.audit?.recordExit(auditScope,event.exitCode);
+      void dispose().then(async()=>{if(auditScope)await this.options.audit?.finish(auditScope,record.session.status);}).finally(()=>{if(!record.termination)record.release();exited();}).catch(()=>{});
     });
     return { action: 'open', session };
   }
