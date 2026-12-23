@@ -2,6 +2,7 @@ import {realpath} from 'node:fs/promises';
 import {arch,platform,userInfo} from 'node:os';
 import {join} from 'node:path';
 import {chmod,mkdir,writeFile} from 'node:fs/promises';
+import {createHash} from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
 import {z} from 'zod';
 import {COMPUTER_VERSION} from '../cli/version.js';
@@ -304,7 +305,7 @@ exec ${process.execPath} -e 'const [action,source_path]=process.argv.slice(1);co
     const source=await this.files.repository(sourcePath,await this.environment(sourcePath));
     const existing=this.journal.workspaceMember(id,source.repository_path);
     if(existing)return this.inspectMember(existing);
-    const memberId=`${id.slice(0,8)}-${Buffer.from(source.repository_path).toString('base64url').slice(0,16)}`;
+    const memberId=`${id.slice(0,8)}-${createHash('sha256').update(source.repository_path).digest('hex').slice(0,24)}`;
     const environment=await this.environment(sourcePath).catch(()=>process.env);
     const created=await this.files.createWorktree(this.options.stateDir,memberId,sourcePath,environment,{group:id,branch:`luoshu/workspace/${id}/${memberId}`});
     const record:import('./chat-journal.js').WorkspaceMemberRecord={...created,workspace_id:id,member_id:memberId,mode:'worktree',base_commit:created.base_commit!,branch:created.branch!,status:'ready'};
@@ -327,6 +328,11 @@ exec ${process.execPath} -e 'const [action,source_path]=process.argv.slice(1);co
     const inspection=await this.files.inspectWorktree(record,environment);
     if(inspection.status!=='merged_pending_cleanup'&&!(inspection.status==='ready'&&inspection.clean&&inspection.head_commit===inspection.base_commit))
       throw new ChatRequestError('Worktree 已有需要保留的修改，无法自动清理。');
+    const members=await Promise.all(this.journal.workspaceMembers(id).map(member=>this.inspectMember(member)));
+    if(members.some(item=>item.status!=='merged_pending_cleanup'&&!(item.status==='ready'&&item.clean&&item.head_commit===item.base_commit)))
+      throw new ChatRequestError('附加仓库 Worktree 已有需要保留的修改，无法自动清理。');
+    for(const member of this.journal.workspaceMembers(id))
+      await this.files.removeWorktree(member,await this.environment(member.source_path).catch(()=>process.env));
     await this.files.removeWorktree(record,environment);
     this.journal.deleteWorkspaceMembers(id);
     this.journal.deleteWorkspace(id);

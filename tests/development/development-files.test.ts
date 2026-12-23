@@ -2,6 +2,7 @@ import { expect, test } from 'vitest';
 import { mkdtemp, mkdir, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { execFileSync } from 'node:child_process';
 import { DevelopmentFiles } from '../../src/development/files.js';
 
 test('lists directories and previews regular files with the Worker account', async () => {
@@ -41,4 +42,20 @@ test('canonicalizes explicit directory aliases and checks file types', async () 
   const files = new DevelopmentFiles();
   await expect(files.preview(outside)).rejects.toThrow(/regular/);
   await expect(files.list(join(root, 'linked'))).resolves.toMatchObject({path:outside});
+});
+
+test('creates, inspects, and removes a managed worktree only after merge', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'luoshu-development-worktree-'));
+  const state = await mkdtemp(join(tmpdir(), 'luoshu-development-state-'));
+  const git = (cwd:string,args:string[]) => execFileSync('git', args, {cwd, encoding:'utf8'}).trim();
+  git(root,['init','-b','main']); await writeFile(join(root,'README.md'),'initial\\n'); git(root,['add','.']); git(root,['-c','user.name=Fixture','-c','user.email=fixture@example.test','commit','-m','initial']);
+  const files = new DevelopmentFiles();
+  const created = await files.createWorktree(state,'workspace-1',root);
+  await expect(files.inspectWorktree(created)).resolves.toMatchObject({status:'ready',base_commit:created.base_commit});
+  await writeFile(join(created.workspace_path,'README.md'),'changed\\n');
+  await expect(files.inspectWorktree(created)).resolves.toMatchObject({status:'needs_review',clean:false});
+  git(created.workspace_root,['add','.']); git(created.workspace_root,['-c','user.name=Fixture','-c','user.email=fixture@example.test','commit','-m','change']);
+  git(root,['merge','--ff-only',created.branch]);
+  await expect(files.inspectWorktree(created)).resolves.toMatchObject({status:'merged_pending_cleanup',merged:true,clean:true});
+  await files.removeWorktree(created);
 });
