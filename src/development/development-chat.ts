@@ -295,7 +295,10 @@ exec ${process.execPath} -e 'const [action,source_path]=process.argv.slice(1);co
   private async inspectWorkspace(id:string) {
     const record=this.journal.workspace(id);
     if(!record)throw new ChatRequestError('Unknown development workspace.');
-    return this.inspectRecord(record);
+    const primary=await this.inspectRecord(record),members=await this.workspaceMembers(id);
+    if(!members.length)return primary;
+    const status:import('../protocol/development-chat.js').WorkspaceInspection['status']=members.some(item=>item.status==='broken')?'broken':members.some(item=>item.status==='needs_review')?'needs_review':members.every(item=>item.status==='merged_pending_cleanup')?'merged_pending_cleanup':'ready';
+    return {...primary,status,clean:primary.clean&&members.every(item=>item.clean),merged:primary.merged&&members.every(item=>item.merged),reason:members.find(item=>item.reason)?.reason};
   }
   private async attachWorkspace(id:string,sourcePath:string) {
     const source=await this.files.repository(sourcePath,await this.environment(sourcePath));
