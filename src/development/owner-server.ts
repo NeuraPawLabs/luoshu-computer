@@ -6,6 +6,7 @@ import {DevelopmentService,AgentAccessDenied} from './service.js';
 import {DevelopmentKeyUnavailable, DevelopmentTicketVerifier} from './development-ticket.js';
 import {DevelopmentEnvironmentError,readDevelopmentEnvironment} from './local-environment.js';
 import type {DevelopmentSessionOptions} from './sessions.js';
+import type {DevelopmentAudit} from './audit.js';
 
 export type OwnerServerOptions = Pick<DevelopmentSessionOptions,'acquireTerminalWriter'|'loadAgentPaths'> & {
  stateDir:string;
@@ -14,6 +15,7 @@ export type OwnerServerOptions = Pick<DevelopmentSessionOptions,'acquireTerminal
  shell?:string; environment?:NodeJS.ProcessEnv;
   loadEnvironment?:(cwd:string)=>Promise<NodeJS.ProcessEnv>;
  onNoticesChanged?:()=>void;
+ audit?:DevelopmentAudit;
 };
 class HttpFailure extends Error {constructor(readonly status:number,message:string){super(message);}}
 const unauthorized=()=>new HttpFailure(401,'Unauthorized');
@@ -41,7 +43,7 @@ export async function startOwnerDevelopmentServer(options:OwnerServerOptions):Pr
    }
    if(access.binding()?.generation!==generation)throw unauthorized();
    return new DevelopmentService({acquireTerminalWriter:options.acquireTerminalWriter,
-    agentPaths:options.agentPaths,loadAgentPaths:options.loadAgentPaths,maxSessions:options.maxSessions,leaseMs:null,onNoticesChanged:options.onNoticesChanged,
+    agentPaths:options.agentPaths,loadAgentPaths:options.loadAgentPaths,maxSessions:options.maxSessions,leaseMs:null,onNoticesChanged:options.onNoticesChanged,audit:options.audit,
     loadEnvironment:options.loadEnvironment??(cwd=>readDevelopmentEnvironment(cwd,options))});
   });transitions=service;services.set(generation,service);}
   return service;

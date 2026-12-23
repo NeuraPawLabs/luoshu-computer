@@ -10,6 +10,7 @@ import {linkDevelopmentHistory} from './session-history-link.js';
 import {openCodexNoticeBridge} from './codex-notice-bridge.js';
 import {CodexNoticeEvents,DevelopmentNotices,OpenCodeNoticeEvents} from './session-notices.js';
 import { agentIdSchema, type AgentId, type DevelopmentResult, type DevelopmentSession } from '../protocol/index.js';
+import {DevelopmentAudit,auditEnvironment,auditedCommand,type AuditScope} from './audit.js';
 
 export interface DevelopmentOutput {session_id:string;sequence:number;data:string;session:DevelopmentSession}
 
@@ -20,7 +21,7 @@ type OpenCommand = Extract<import('../protocol/index.js').DevelopmentCommand, { 
 type ResumedSession = DevelopmentSession & {mode:'resume';engine_session_id:string};
 
 interface SessionRecord { spec: OpenCommand; session: ResumedSession; child: pty.IPty; output:PtyOutputBuffer; pendingOutput:string; readers:Set<()=>void>; flushTimer?:ReturnType<typeof setTimeout>; timer?:ReturnType<typeof setTimeout>; termination?:Promise<void>; exited:Promise<void>; createdAt: number; updatedAt: number; release: () => void; history:DevelopmentAgentSessions }
-export interface DevelopmentSessionOptions extends DevelopmentAgentSessionOptions { agentPaths?: Partial<Record<AgentId, string>>; loadAgentPaths?:()=>Promise<Partial<Record<AgentId,string>>>; maxSessions?: number; gitSshCommand?: string; leaseMs?: number | null; activeCount?: () => number; onOutput?: (event: DevelopmentOutput) => void; notices?:DevelopmentNotices; acquireTerminalWriter?:(session:DevelopmentSession)=>()=>void; }
+export interface DevelopmentSessionOptions extends DevelopmentAgentSessionOptions { agentPaths?: Partial<Record<AgentId, string>>; loadAgentPaths?:()=>Promise<Partial<Record<AgentId,string>>>; maxSessions?: number; gitSshCommand?: string; leaseMs?: number | null; activeCount?: () => number; onOutput?: (event: DevelopmentOutput) => void; notices?:DevelopmentNotices; acquireTerminalWriter?:(session:DevelopmentSession)=>()=>void; audit?:DevelopmentAudit; }
 
 export class DevelopmentSessions {
   private readonly opening=new Map<string,{spec:OpenCommand;promise:Promise<Extract<DevelopmentResult,{action:'open'}>>}>();
@@ -72,27 +73,32 @@ export class DevelopmentSessions {
       if (await accessibleDirectory(command.cwd)!==command.cwd) throw Error('The development directory changed during preparation.');
     };
     let child: pty.IPty;
+    let auditScope:AuditScope|undefined;
+    try { auditScope=this.options.audit?.begin(command.session_id,command.session_id,{agent:command.agent,cwd:command.cwd,mode:'pty'}); } catch { auditScope=undefined; }
     try {
       await assertDirectory();
       authorize();
       release=this.options.acquireTerminalWriter?.(session)??release;
-      const env={...(historyLink?.environment??environment),LANG:environment.LANG||'C.UTF-8',TERM:'xterm-256color',...gitEnv};
+      const env=auditEnvironment({...historyLink?.environment??environment,LANG:environment.LANG||'C.UTF-8',TERM:'xterm-256color',...gitEnv},auditScope);
       if(tracking&&command.agent==='codex'){
         const config=args.flatMap((argument,index)=>argument==='-c'?['-c',args[index+1]!]:[]);
         bridge=await openCodexNoticeBridge(executable,command.cwd,env,config,new CodexNoticeEvents(tracking)).catch(()=>undefined);
       }
       await assertDirectory();
       authorize();
-      child=pty.spawn(executable,[...args,...(bridge?.flags??historyLink?.flags??[])],{name:'xterm-256color',cols:command.cols,rows:command.rows,cwd:command.cwd,env:env as Record<string,string>});
-    } catch (error) {try {await dispose();} finally {release();}throw error;}
+      const launch=auditedCommand(executable,[...args,...(bridge?.flags??historyLink?.flags??[])],auditScope);
+      this.options.audit?.recordCommand(auditScope!,launch.executable,launch.args,command.cwd);
+      child=pty.spawn(launch.executable,launch.args,{name:'xterm-256color',cols:command.cols,rows:command.rows,cwd:command.cwd,env:env as Record<string,string>});
+    } catch (error) {try {await dispose();} finally {release();}if(auditScope)await this.options.audit?.finish(auditScope,'failed');throw error;}
     const now = Date.now();
     let exited!:()=>void;
     const exit=new Promise<void>(resolve=>{exited=resolve;});
     const record:SessionRecord = { spec: command, session, child, output:new PtyOutputBuffer(),pendingOutput:'',readers:new Set(),exited:exit,createdAt: now, updatedAt: now, release,history };
     if(this.leaseMs !== null) record.timer = setTimeout(() => { void this.stop(command.session_id, 'lease-expired'); }, this.leaseMs);
     this.records.set(command.session_id, record);
-    child.onData(data => {record.updatedAt=Date.now();record.pendingOutput+=data;if(record.pendingOutput.length>=4096)this.flush(record);else if(!record.flushTimer)record.flushTimer=setTimeout(()=>this.flush(record),8);});
+    child.onData(data => {record.updatedAt=Date.now();if(auditScope)this.options.audit?.recordOutput(auditScope,'pty',data);record.pendingOutput+=data;if(record.pendingOutput.length>=4096)this.flush(record);else if(!record.flushTimer)record.flushTimer=setTimeout(()=>this.flush(record),8);});
     child.onExit(event => { this.flush(record); record.updatedAt = Date.now(); if (record.session.status === 'running') { record.session.status = 'exited'; record.session.exit_code = event.exitCode; record.session.reason = event.signal ? `signal:${event.signal}` : 'process-exited'; } clearTimeout(record.timer); this.emit(record, record.output.nextSequence++, '');
+      if(auditScope){this.options.audit?.recordExit(auditScope,event.exitCode);void this.options.audit?.finish(auditScope,record.session.status);}
       void dispose().finally(()=>{if(!record.termination)record.release();exited();}).catch(()=>{});
     });
     return { action: 'open', session };

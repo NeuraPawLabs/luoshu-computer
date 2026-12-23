@@ -50,6 +50,7 @@ export const developmentChatCommand = z.discriminatedUnion('action',[
   z.strictObject({action:z.literal('chat_workspace_inspect'),workspace_id:workspaceId}),
   z.strictObject({action:z.literal('chat_workspace_remove'),workspace_id:workspaceId}),
   z.strictObject({action:z.literal('chat_workspace_discard'),workspace_id:workspaceId}),
+  z.strictObject({action:z.literal('chat_audit_read'),scope_id:id,after:z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),limit:z.number().int().positive().max(500).default(200)}),
   z.strictObject({action:z.literal('chat_commands'),chat_id:id,path,agent:chatAgentSchema,native_session_id:nativeSession}),
   z.strictObject({action:z.literal('chat_turn_start'),...turnInput,native_session_id:nativeSession,model_session_id:id.optional()}),
   z.strictObject({action:z.literal('chat_turn_prepare'),...turnInput}),
@@ -92,6 +93,6 @@ export interface ChatTurn {
 export interface ChatWorkerInfo {
   workspace:{agents:ChatAgent[];platform:{os:string;arch:string;computer_version:string}};
 }
-export type ChatResult = {path:string;agents:ChatAgent[];repository?:z.infer<typeof repositoryInfo>} | {workspace:WorkspaceInspection} | {removed:true} | {commands:Array<{name:string;description:string}>} | {turn:ChatTurn|null} | {file:ChatFile&{content_base64:string}} |
+export type ChatResult = {path:string;agents:ChatAgent[];repository?:z.infer<typeof repositoryInfo>} | {workspace:WorkspaceInspection} | {removed:true} | {commands:Array<{name:string;description:string}>} | {audit:{events:Array<Record<string,unknown>>;next_after:number;more:boolean}} | {turn:ChatTurn|null} | {file:ChatFile&{content_base64:string}} |
   {prepared:true} | {deleted:true} | {items:Array<{id:string;text:string;turn:ChatTurn|null;output_sequence:number}>} |
   {chunks:ChatOutputChunk[];next_after:number;more:boolean} | ChatWorkerInfo;

@@ -4,6 +4,7 @@ import type {NativeUnitLease} from '../engines/native-unit-registry.js';
 import type {ChatAgent,ChatInteraction,ChatOutputBatch,ChatResponse,ChatTelemetry,ChatTurn} from '../protocol/development-chat.js';
 import {redact} from '../shared/security.js';
 import type {ModelProxy} from '../runtime/model-sessions.js';
+import type {AuditScope} from './audit.js';
 
 export class UnknownChatOutcome extends Error {}
 
@@ -27,6 +28,7 @@ export interface ChatAgentContext {
   resolved:(id:string)=>void;
   artifact:(path:string)=>void;
   model?:ModelProxy;
+  audit?:AuditScope;
 }
 
 export interface ChatNativeAgent {

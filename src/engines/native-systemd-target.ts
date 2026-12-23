@@ -1,4 +1,6 @@
 import {spawn} from 'node:child_process';
+import {existsSync,mkdirSync} from 'node:fs';
+import {isAbsolute,join} from 'node:path';
 import {nativeLaunchSchema,nativeTargetEnvironment,type NativeLaunch} from './native-systemd-launch.js';
 
 // systemd invokes this module through env -i. The private stdin header is never
@@ -16,7 +18,12 @@ const read=(part:Buffer)=>{
  const remaining=header.subarray(end+1);header=Buffer.alloc(0);
  // Inherit output descriptors directly: exiting the launcher must not drop
  // buffered native output or wait for descendants holding those descriptors.
- const child=spawn(spec.executable,spec.args,{cwd:spec.cwd,env:nativeTargetEnvironment(spec.env,spec.agent),stdio:['pipe','inherit','inherit']});
+ const environment=nativeTargetEnvironment(spec.env,spec.agent);
+ const traceDir=environment.LUOSHU_AUDIT_TRACE_DIR;
+ const tracing=Boolean(traceDir&&isAbsolute(traceDir)&&existsSync('/usr/bin/strace'));
+ if(tracing)mkdirSync(traceDir!,{recursive:true,mode:0o700});
+ const launch=tracing?{executable:'/usr/bin/strace',args:['-ff','-qq','-ttt','-yy','-s','256','-e','trace=process,file,network','-o',join(traceDir!,'trace'),spec.executable,...spec.args]}:{executable:spec.executable,args:spec.args};
+ const child=spawn(launch.executable,launch.args,{cwd:spec.cwd,env:environment,stdio:['pipe','inherit','inherit']});
  child.once('error',fail);child.stdin.on('error',()=>process.exit(1));
  // The main unit process must exit when the Agent does, even when detached
  // descendants hold pipes open; systemd then reaps the complete control group.

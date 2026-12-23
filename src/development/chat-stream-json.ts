@@ -1,5 +1,6 @@
 import {spawnSystemdSupervisor,type NativeSystemdProcess} from '../engines/native-systemd-supervisor.js';
 import {chatLatch,chatText,providerTelemetry,type ChatAgentContext,type ChatNativeAgent} from './chat-native.js';
+import {auditEnvironment} from './audit.js';
 
 type Kind='pi'|'claude_code';
 export const parseStreamJsonLines=(buffer:string)=>{
@@ -42,9 +43,9 @@ export function runStreamJsonChat(context:ChatAgentContext,kind:Kind):ChatNative
    const args=kind==='pi'?['--mode','rpc',...(context.nativeSessionId?['--session',context.nativeSessionId]:['--no-session']),...(context.model?['--model',context.model.modelId]:[]),...(effort?['--thinking',effort]:[])] :
     ['-p','--output-format','stream-json','--input-format','stream-json','--dangerously-skip-permissions',...(context.nativeSessionId?['--resume',context.nativeSessionId]:['--session-id',context.id]),
       ...(context.model?['--model',context.model.modelId]:[]),...(effort?['--effort',effort]:[])];
-   const env=context.model?{...context.environment,
+   const env=context.model?{...auditEnvironment(context.environment,context.audit),
     ...(kind==='claude_code'?{ANTHROPIC_BASE_URL:`${context.model.origin}/v1`,ANTHROPIC_API_KEY:context.model.token}:{OPENAI_BASE_URL:`${context.model.origin}/v1`,OPENAI_API_KEY:context.model.token}),
-   }:context.environment;
+   }:auditEnvironment(context.environment,context.audit);
    child=spawnSystemdSupervisor({executable:context.executable,args:args.filter(Boolean),cwd:context.cwd,lease:await context.nativeLease(),agent:kind==='pi'?'pi':'claude_code',env});
    child.stdout.on('data',chunk=>{const parsed=parseStreamJsonLines(buffer+chunk.toString());buffer=parsed.buffer;parsed.values.forEach(emit);});child.stderr.on('data',()=>undefined);
    child.once('close',()=>{if(!finished&&!stopSignal.signal.aborted){context.publish({status:'failed',error:'Agent exited before confirming the turn.'});done.resolve();}});

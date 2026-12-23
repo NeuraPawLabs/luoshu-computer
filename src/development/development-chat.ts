@@ -23,6 +23,7 @@ import {chatText,UnknownChatOutcome,type ChatAgentContext,type ChatNativeAgent} 
 import {managedDevelopmentEnvironment} from './local-environment.js';
 import {DevelopmentTelemetryPlugin} from './telemetry-plugin.js';
 import type {ModelProxy} from '../runtime/model-sessions.js';
+import {DevelopmentAudit,type AuditScope} from './audit.js';
 
 interface ChatOptions {
   stateDir:string;
@@ -35,6 +36,7 @@ interface ChatOptions {
   maxTurns?:number;
   modelProxy?:(sessionId:string,taskId:string,signal:AbortSignal,agent:ChatAgent)=>Promise<ModelProxy>;
   modelContextWindow?:(modelId:string)=>number|undefined;
+  audit?:DevelopmentAudit;
 }
 interface Active {
   turn:ChatTurn;
@@ -62,8 +64,12 @@ export class DevelopmentChat {
   private authorizationEpoch=0;
   private closing=false;
   private readonly workspaceCreations=new Map<string,Promise<WorkspaceRecord>>();
+  private readonly audit:DevelopmentAudit;
+  private readonly ownsAudit:boolean;
   constructor(private readonly options:ChatOptions) {
     this.journal=new ChatJournal(options.stateDir,z.uuid().parse(options.binding));
+    this.audit=options.audit??new DevelopmentAudit(options.stateDir);
+    this.ownsAudit=!options.audit;
     if (options.assertAuthorized) {
       this.authorizationTimer=setInterval(()=>{
         try { options.assertAuthorized!(); }
@@ -132,6 +138,7 @@ export class DevelopmentChat {
       case 'chat_workspace_inspect': return {workspace:await this.inspectWorkspace(command.workspace_id)};
       case 'chat_workspace_remove': await this.removeWorkspace(command.workspace_id); return {removed:true};
       case 'chat_workspace_discard': await this.discardWorkspace(command.workspace_id); return {removed:true};
+      case 'chat_audit_read': return {audit:this.audit.read(command.scope_id,command.after,command.limit)};
       case 'chat_turn_start': return {turn:await this.start(command,assertRequest)};
       case 'chat_turn_prepare': this.journal.prepare(command); return {prepared:true};
       case 'chat_turn_dispatch': {
@@ -318,6 +325,8 @@ export class DevelopmentChat {
     let outputSequence=0;
     let terminal:Partial<Omit<ChatTurn,'id'>>|undefined;
     let model:ModelProxy|undefined;
+    let auditScope:AuditScope|undefined;
+    try { auditScope=this.audit.begin(command.chat_id,command.turn_id,{agent:command.agent,cwd:command.path,text:command.text}); } catch { auditScope=undefined; }
     let telemetryPlugin=new DevelopmentTelemetryPlugin();
     const save=(patch:Partial<Omit<ChatTurn,'id'>>,files?:CapturedChatFile[]) => {
       if (!activeTurn(active.turn.status)) return;
@@ -367,13 +376,14 @@ export class DevelopmentChat {
       const prompt=priorContext?`Previous Luoshu development conversation. Use it as context only.\n\n${priorContext}\n\nCurrent request:\n${command.text}`:command.text;
       const context:ChatAgentContext={id:command.turn_id,chatId:command.chat_id,cwd:command.path,agent:command.agent,
         prompt,executable,environment,stateDir:join(this.options.stateDir,'native-development',`chat-${this.options.binding}`),
-        nativeSessionId:active.turn.native_session_id,inputKind:command.input_kind,signal:active.controller.signal,assertCurrent,
+        nativeSessionId:active.turn.native_session_id,inputKind:command.input_kind,signal:active.controller.signal,assertCurrent,...(auditScope?{audit:auditScope}:{}),
         nativeLease:()=>this.journal.units.acquire(command.chat_id),publish:patch=>{
           if (patch.status&&!activeTurn(patch.status)) {terminal=patch;return;}
           save(patch);
         },
         output:(channel,text,continuation=false)=>{
           if(!text)return;
+          if(auditScope)this.audit.recordOutput(auditScope,channel,text);
           const redacted=chatText(text,256*1024);
           let part='',partIndex=0;
           const emit=()=>{
@@ -391,6 +401,7 @@ export class DevelopmentChat {
           assertCurrent();
           const parsed=chatInteractionSchema.safeParse(value);
           if (!parsed.success||active.interactions.size>=16) throw Error('The native agent requested unsupported user input.');
+          if(auditScope)this.audit.recordInteraction(auditScope,value.kind,value.id);
           active.interactions.set(value.id,parsed.data);save({});
         },
         resolved,artifact:candidates.add,model};
@@ -416,7 +427,7 @@ export class DevelopmentChat {
       }
       if (active.controller.signal.aborted) save({status:'cancelled'});
       else save({status:error instanceof UnknownChatOutcome?'unknown':'failed',error:errorText(error)});
-    } finally { model?.close(); }
+    } finally { model?.close(); if(auditScope)await this.audit.finish(auditScope,active.turn.status); }
   }
   private require(id:string):ChatTurn {
     const value=this.journal.read(id);
@@ -509,5 +520,6 @@ export class DevelopmentChat {
     await Promise.allSettled([...this.active.values()].map(active=>active.done));
     await Promise.allSettled(responses);
     this.journal.close();
+    if(this.ownsAudit)this.audit.close();
   }
 }

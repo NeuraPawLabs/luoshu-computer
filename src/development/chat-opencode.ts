@@ -6,6 +6,7 @@ import {z} from 'zod';
 import {assertSystemdUserAvailable,spawnSystemdSupervisor,type NativeSystemdProcess} from '../engines/native-systemd-supervisor.js';
 import type {NativeUnitLease} from '../engines/native-unit-registry.js';
 import {chatLatch,chatText,openCodeTelemetry,UnknownChatOutcome,type ChatAgentContext,type ChatNativeAgent} from './chat-native.js';
+import {auditEnvironment} from './audit.js';
 import type {ChatResponse} from '../protocol/development-chat.js';
 
 const sessionId=z.string().regex(/^ses[a-zA-Z0-9_]{1,190}$/u);
@@ -240,7 +241,7 @@ export function runOpenCodeChat(context:ChatAgentContext):ChatNativeAgent {
         try {
           context.assertCurrent();
           child=spawnSystemdSupervisor({executable,args:['serve','--hostname','127.0.0.1','--port',String(port)],cwd:context.cwd,lease,agent:'opencode',env:{
-            ...context.environment,...modelEnvironment,OPENCODE_SERVER_USERNAME:'luoshu',OPENCODE_SERVER_PASSWORD:password,
+            ...auditEnvironment({...context.environment,...modelEnvironment},context.audit),OPENCODE_SERVER_USERNAME:'luoshu',OPENCODE_SERVER_PASSWORD:password,
           }});
         } catch (error) {lease.released();throw error;}
         const native=child;

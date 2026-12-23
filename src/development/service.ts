@@ -6,8 +6,9 @@ import { DevelopmentAgentSessions, SESSION_LIST_LIMIT, type DevelopmentAgentSess
 import { developmentCommandSchema, type DevelopmentResult } from '../protocol/index.js';
 import {agentIdSchema,type AgentId} from '../protocol/index.js';
 import {DevelopmentNotices} from './session-notices.js';
+import type {DevelopmentAudit} from './audit.js';
 
-export interface DevelopmentServiceOptions extends DevelopmentAgentSessionOptions, Pick<DevelopmentSessionOptions,'acquireTerminalWriter'|'loadAgentPaths'> { agentPaths?: Partial<Record<AgentId, string>>; activeCount?: () => number; maxSessions?: number; leaseMs?: number | null; loadEnvironment?: (cwd:string)=>Promise<NodeJS.ProcessEnv>; gitSshCommand?: string; onOutput?: (event: DevelopmentOutput) => void; onNoticesChanged?:()=>void; }
+export interface DevelopmentServiceOptions extends DevelopmentAgentSessionOptions, Pick<DevelopmentSessionOptions,'acquireTerminalWriter'|'loadAgentPaths'> { agentPaths?: Partial<Record<AgentId, string>>; activeCount?: () => number; maxSessions?: number; leaseMs?: number | null; loadEnvironment?: (cwd:string)=>Promise<NodeJS.ProcessEnv>; gitSshCommand?: string; onOutput?: (event: DevelopmentOutput) => void; onNoticesChanged?:()=>void; audit?:DevelopmentAudit; }
 
 export class AgentAccessDenied extends Error {
   constructor(){super('此 Agent 未获设备所有者授权。');}

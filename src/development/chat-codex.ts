@@ -8,6 +8,7 @@ import {CodexTurnProjection} from '../engines/codex-events.js';
 import {nativePermissions} from '../engines/native-permissions.js';
 import type {EngineEventPayload} from '../protocol/index.js';
 import {chatLatch,chatText,providerTelemetry,UnknownChatOutcome,type ChatAgentContext,type ChatNativeAgent} from './chat-native.js';
+import {auditEnvironment} from './audit.js';
 import type {ChatTelemetry} from '../protocol/development-chat.js';
 
 const nativeScope=z.object({threadId:z.string(),threadName:z.string().optional(),turnId:z.string().optional(),requestId:z.union([z.string(),z.number()]).optional(),
@@ -152,7 +153,8 @@ export function runCodexChat(context:ChatAgentContext):ChatNativeAgent {
   const modelOptions=model?{model:model.modelId,modelProvider:'luoshu_worker',config:{'model_providers.luoshu_worker':{
     name:'Luoshu Worker',base_url:`${model.origin}/v1`,wire_api:'responses',env_key:'LUOSHU_WORKER_MODEL_KEY',requires_openai_auth:true,
   },...(model.reasoningEffort?{model_reasoning_effort:model.reasoningEffort}:{} )}}:{};
-  const client=new CodexAppServerClient({cwd:context.cwd,env:model?{...context.environment,LUOSHU_WORKER_MODEL_KEY:model.token}:context.environment,executable:context.executable,nativeLease:context.nativeLease,
+  const baseEnvironment=auditEnvironment(context.environment,context.audit);
+  const client=new CodexAppServerClient({cwd:context.cwd,env:model?{...baseEnvironment,LUOSHU_WORKER_MODEL_KEY:model.token}:baseEnvironment,executable:context.executable,nativeLease:context.nativeLease,
     onNotification:notification,onClosed:()=>done.resolve(),onServerRequest:async request=>{
       await acknowledged.promise;
       context.assertCurrent();
