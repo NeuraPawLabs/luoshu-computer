@@ -8,17 +8,19 @@ import {promisify} from 'node:util';
 import WebSocket,{WebSocketServer} from 'ws';
 import type {RawData} from 'ws';
 import type {CodexNoticeEvents} from './session-notices.js';
+import {auditedCommand,type AuditScope} from './audit.js';
 
 const exec=promisify(execFile);
 const maxFrame=32*1024*1024;
 const read=(data:RawData)=>JSON.parse(Array.isArray(data)?Buffer.concat(data).toString():Buffer.from(data as Uint8Array).toString());
 
-export async function openCodexNoticeBridge(executable:string,cwd:string,env:NodeJS.ProcessEnv,config:string[],observe:CodexNoticeEvents){
+export async function openCodexNoticeBridge(executable:string,cwd:string,env:NodeJS.ProcessEnv,config:string[],observe:CodexNoticeEvents,audit?:AuditScope){
   const help=await exec(executable,['--help'],{cwd,env,timeout:2500,maxBuffer:64*1024}).catch(()=>undefined);
   if(!help?.stdout.includes('--remote')||!help.stdout.includes('unix://'))return;
   const directory=await mkdtemp(join(tmpdir(),'luoshu-codex-'));
   const upstream=join(directory,'agent.sock'),frontend=join(directory,'tui.sock');
-  const child=spawn(executable,['app-server','--listen',`unix://${upstream}`,...config],{cwd,env,stdio:'ignore'});
+  const launch=auditedCommand(executable,['app-server','--listen',`unix://${upstream}`,...config],audit);
+  const child=spawn(launch.executable,launch.args,{cwd,env,stdio:'ignore'});
   let stopped=false,closed=false;
   child.on('error',()=>{if(child.pid===undefined)stopped=true;});
   child.once('exit',()=>{stopped=true;});

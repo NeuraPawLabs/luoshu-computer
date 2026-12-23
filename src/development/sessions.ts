@@ -82,7 +82,7 @@ export class DevelopmentSessions {
       const env=auditEnvironment({...historyLink?.environment??environment,LANG:environment.LANG||'C.UTF-8',TERM:'xterm-256color',...gitEnv},auditScope);
       if(tracking&&command.agent==='codex'){
         const config=args.flatMap((argument,index)=>argument==='-c'?['-c',args[index+1]!]:[]);
-        bridge=await openCodexNoticeBridge(executable,command.cwd,env,config,new CodexNoticeEvents(tracking)).catch(()=>undefined);
+        bridge=await openCodexNoticeBridge(executable,command.cwd,env,config,new CodexNoticeEvents(tracking),auditScope).catch(()=>undefined);
       }
       await assertDirectory();
       authorize();
