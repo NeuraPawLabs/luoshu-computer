@@ -1,8 +1,8 @@
 import {execFile} from 'node:child_process';
-import {access,chmod,mkdir,stat} from 'node:fs/promises';
+import {access,chmod,mkdir,stat,symlink} from 'node:fs/promises';
 import {constants} from 'node:fs';
 import {userInfo} from 'node:os';
-import {basename,delimiter,resolve} from 'node:path';
+import {basename,delimiter,isAbsolute,resolve} from 'node:path';
 import {promisify} from 'node:util';
 
 const exec=promisify(execFile);
@@ -15,6 +15,34 @@ export async function managedDevelopmentEnvironment(stateDir:string,environment:
   await Promise.all(paths.map(async path=>{await mkdir(path,{recursive:true,mode:0o700});await chmod(path,0o700);}));
   const isolated={...environment};
   for(const key of ['OPENAI_API_KEY','ANTHROPIC_API_KEY','CLAUDE_CODE_OAUTH_TOKEN','GOOGLE_API_KEY','GEMINI_API_KEY','AWS_ACCESS_KEY_ID','AWS_SECRET_ACCESS_KEY','AWS_SESSION_TOKEN'])delete isolated[key];
+  const hostHome=environment.HOME||environment.USERPROFILE;
+  const hostXdgConfig=environment.XDG_CONFIG_HOME||(hostHome?resolve(hostHome,'.config'):undefined);
+  const existing=async(path:string|undefined)=>{if(!path||!isAbsolute(path))return false;try{await stat(path);return true;}catch{return false;}};
+  // Keep Agent state isolated while allowing normal developer CLIs to reuse
+  // the credentials and config the device owner already approved. Model API
+  // secrets above remain stripped from the child environment.
+  const userConfig:[string,string|undefined][]=[
+    ['GH_CONFIG_DIR',environment.GH_CONFIG_DIR||(hostXdgConfig?resolve(hostXdgConfig,'gh'):undefined)],
+    ['GIT_CONFIG_GLOBAL',environment.GIT_CONFIG_GLOBAL||(hostHome?resolve(hostHome,'.gitconfig'):undefined)],
+    ['NPM_CONFIG_USERCONFIG',environment.NPM_CONFIG_USERCONFIG||(hostHome?resolve(hostHome,'.npmrc'):undefined)],
+    ['CARGO_HOME',environment.CARGO_HOME||(hostHome?resolve(hostHome,'.cargo'):undefined)],
+    ['RUSTUP_HOME',environment.RUSTUP_HOME||(hostHome?resolve(hostHome,'.rustup'):undefined)],
+    ['DOCKER_CONFIG',environment.DOCKER_CONFIG||(hostHome?resolve(hostHome,'.docker'):undefined)],
+    ['CLOUDSDK_CONFIG',environment.CLOUDSDK_CONFIG||(hostXdgConfig?resolve(hostXdgConfig,'gcloud'):undefined)],
+    ['AZURE_CONFIG_DIR',environment.AZURE_CONFIG_DIR||(hostHome?resolve(hostHome,'.azure'):undefined)],
+    ['AWS_CONFIG_FILE',environment.AWS_CONFIG_FILE||(hostHome?resolve(hostHome,'.aws','config'):undefined)],
+    ['AWS_SHARED_CREDENTIALS_FILE',environment.AWS_SHARED_CREDENTIALS_FILE||(hostHome?resolve(hostHome,'.aws','credentials'):undefined)],
+    ['KUBECONFIG',environment.KUBECONFIG||(hostHome?resolve(hostHome,'.kube','config'):undefined)],
+    ['TF_CLI_CONFIG_FILE',environment.TF_CLI_CONFIG_FILE||(hostHome?resolve(hostHome,'.terraformrc'):undefined)],
+    ['PIP_CONFIG_FILE',environment.PIP_CONFIG_FILE||(hostXdgConfig?resolve(hostXdgConfig,'pip','pip.conf'):undefined)],
+    ['BUNDLE_USER_CONFIG',environment.BUNDLE_USER_CONFIG||(hostHome?resolve(hostHome,'.bundle'):undefined)],
+    ['COMPOSER_HOME',environment.COMPOSER_HOME||(hostHome?resolve(hostHome,'.composer'):undefined)],
+    ['GNUPGHOME',environment.GNUPGHOME||(hostHome?resolve(hostHome,'.gnupg'):undefined)],
+  ];
+  for(const [key,path] of userConfig)if(await existing(path))isolated[key]=path!;
+  if(hostHome&&await existing(resolve(hostHome,'.ssh'))){
+    try{await symlink(resolve(hostHome,'.ssh'),resolve(root,'.ssh'),'dir');}catch{/* The managed directory may already have the link. */}
+  }
   return {...isolated,HOME:root,CODEX_HOME:resolve(root,'codex'),PI_CODING_AGENT_DIR:resolve(root,'pi'),PI_CODING_AGENT_SESSION_DIR:resolve(root,'pi','sessions'),CLAUDE_CONFIG_DIR:resolve(root,'claude-code'),OPENCODE_DATA_DIR:resolve(root,'opencode'),XDG_CONFIG_HOME:resolve(root,'xdg-config'),XDG_DATA_HOME:resolve(root,'xdg-data'),XDG_CACHE_HOME:resolve(root,'xdg-cache')};
 }
 

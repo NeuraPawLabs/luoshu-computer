@@ -1,8 +1,9 @@
-import { mkdtemp, readFile, stat } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, readlink, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import {agentEnvironmentPath, buildEnvironmentReport, loadWorkerConfig, resolveAgentPaths} from '../../src/runtime/environment.js';
+import {managedDevelopmentEnvironment} from '../../src/development/local-environment.js';
 import {saveWorkerConfig} from '../helpers/worker-config.js';
 
 describe('worker environment and identity', () => {
@@ -62,5 +63,14 @@ describe('worker environment and identity', () => {
 
   test('adds Agent parent directories so script based Agents can find Node', () => {
     expect(agentEnvironmentPath({ codex: '/home/alice/.nvm/versions/node/v24/bin/codex' }, '/usr/bin:/bin')).toBe('/home/alice/.nvm/versions/node/v24/bin:/usr/bin:/bin');
+  });
+
+  test('keeps approved developer tool configuration while isolating Agent homes', async()=>{
+    const root=await mkdtemp(join(tmpdir(),'luoshu-managed-environment-')),host=join(root,'host'),state=join(root,'state');
+    await mkdir(join(host,'.config','gh'),{recursive:true});await mkdir(join(host,'.ssh'),{recursive:true});await mkdir(join(host,'.docker'),{recursive:true});
+    await writeFile(join(host,'.config','gh','hosts.yml'),'github.com:\n  user: fixture\n');await writeFile(join(host,'.gitconfig'),'[user]\n name = Fixture\n');await writeFile(join(host,'.ssh','config'),'Host github.com\n');
+    const env=await managedDevelopmentEnvironment(state,{HOME:host,XDG_CONFIG_HOME:join(host,'.config'),OPENAI_API_KEY:'private-model-key',AWS_ACCESS_KEY_ID:'private-cloud-key',PATH:'/usr/bin'});
+    expect(env.HOME).toBe(join(state,'managed-agents'));expect(env.GH_CONFIG_DIR).toBe(join(host,'.config','gh'));expect(env.GIT_CONFIG_GLOBAL).toBe(join(host,'.gitconfig'));expect(env.DOCKER_CONFIG).toBe(join(host,'.docker'));
+    expect(env.OPENAI_API_KEY).toBeUndefined();expect(env.AWS_ACCESS_KEY_ID).toBeUndefined();expect(await readlink(join(env.HOME,'.ssh'))).toBe(join(host,'.ssh'));
   });
 });
