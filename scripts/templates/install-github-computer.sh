@@ -130,6 +130,7 @@ mv "$work/launcher" "${BIN_DIR}/luoshu-computer"
 ln -s "$version_dir" "$work/current"
 mv -Tf "$work/current" "${ROOT}/current"
 if [ "$(uname -s)" = Linux ]; then
+  audit_root_status=skipped
   command -v sudo >/dev/null 2>&1 || { echo 'sudo is required to install the protected root audit collector' >&2; exit 1; }
   command -v systemctl >/dev/null 2>&1 || { echo 'systemd is required to install the protected root audit collector' >&2; exit 1; }
   if [ -t 0 ] || [ -t 1 ] || sudo -n true >/dev/null 2>&1; then
@@ -171,9 +172,11 @@ UNIT
     sudo systemctl daemon-reload
     sudo systemctl enable --now luoshu-computer-audit.service
     rm -f "$audit_unit"
+    audit_root_status=installed
   else
     echo '无法在非交互安装中取得 sudo 凭据，root audit collector 尚未注册。请在终端重新运行此安装脚本，或先执行 sudo -v。' >&2
   fi
 fi
 echo "洛书设备端 ${version} 已安装并通过发行签名验证。请运行："
 echo "  luoshu-computer setup --server 'https://你的洛书地址' --code '<注册码>' --name '我的设备'"
+[ "${audit_root_status:-not-linux}" = installed ] && echo 'root audit collector 已注册并启动。' || echo 'root audit collector 未注册。请在交互终端先执行 sudo -v 后重新运行安装脚本。' >&2
