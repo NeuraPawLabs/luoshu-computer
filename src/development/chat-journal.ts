@@ -150,6 +150,40 @@ export class ChatJournal {
     const chunks=rows.slice(0,12).map(row=>JSON.parse(row.chunk) as ChatOutputChunk);
     return {chunks,next_after:chunks.at(-1)?.sequence??after,more:rows.length>12};
   }
+  /** Build the user-facing operation log from the Worker-owned transcript.
+   * This is the durable source for development activity. It records the exact
+   * command text emitted by the Agent, its output channels and the turn result
+   * without requiring a privileged system collector. */
+  audit(chatId:string,after=0,limit=200):{events:Array<Record<string,unknown>>;next_after:number;more:boolean} {
+    const turns=this.db.prepare(`SELECT t.id,t.rowid,t.snapshot,i.payload
+      FROM chat_turns t JOIN chat_inputs i ON i.id=t.id WHERE t.chat_id=? ORDER BY t.rowid`).all(chatId) as Array<{id:string;rowid:number;snapshot:string;payload:string}>;
+    const events:Array<Record<string,unknown>>=[];
+    const push=(event:Record<string,unknown>)=>events.push({id:events.length+1,scope_id:chatId,sequence:events.length+1,...event});
+    for(const row of turns){
+      const input=JSON.parse(row.payload) as ChatInput;
+      const snapshot=JSON.parse(row.snapshot) as ChatTurn;
+      push({turn_id:row.id,at:snapshot.started_at??0,kind:'turn_started',operation:'message',cwd:input.path,payload:{agent:input.agent,text:input.text,...(input.input_kind?{input_kind:input.input_kind}:{})}});
+      const chunks=this.db.prepare('SELECT chunk FROM chat_output WHERE turn_id=? ORDER BY sequence').all(row.id) as Array<{chunk:string}>;
+      let output:{channel:ChatOutputChunk['channel'];text:string;at:number}|undefined;
+      const flushOutput=()=>{
+        if(!output)return;
+        push({turn_id:row.id,at:output.at,kind:'agent_output',operation:output.channel,text:output.text,bytes:Buffer.byteLength(output.text,'utf8'),payload:{source:'worker_transcript'}});
+        output=undefined;
+      };
+      for(const {chunk} of chunks){
+        const value=JSON.parse(chunk) as ChatOutputChunk;
+        if(value.channel==='command'){
+          flushOutput();
+          push({turn_id:row.id,at:snapshot.first_output_at??snapshot.started_at??0,kind:'command_executed',operation:'command',command:value.text.trim(),payload:{source:'worker_transcript'}});
+        }else if(output?.channel===value.channel) output.text+=value.text;
+        else { flushOutput(); output={channel:value.channel,text:value.text,at:snapshot.first_output_at??snapshot.started_at??0}; }
+      }
+      flushOutput();
+      if(!activeTurn(snapshot.status))push({turn_id:row.id,at:snapshot.finished_at??snapshot.started_at??0,kind:'turn_finished',operation:snapshot.status,payload:{status:snapshot.status,...(snapshot.error?{error:snapshot.error}:{})}});
+    }
+    const page=events.slice(after,after+limit),more=events.length>after+limit;
+    return {events:page,next_after:after+page.length,more};
+  }
   deleteContent(chatId:string){
     this.db.transaction(()=>{
       if(this.db.prepare(`SELECT 1 FROM chat_turns WHERE chat_id=? AND status IN ('running','waiting')

@@ -173,7 +173,7 @@ exec ${process.execPath} -e 'const [action,source_path]=process.argv.slice(1);co
       case 'chat_workspace_discard': await this.discardWorkspace(command.workspace_id); return {removed:true};
       case 'chat_workspace_attach': return {workspace:await this.attachWorkspace(command.workspace_id,command.source_path)};
       case 'chat_workspace_members': return {members:await this.workspaceMembers(command.workspace_id)};
-      case 'chat_audit_read': return {audit:this.audit.read(command.scope_id,command.after,command.limit)};
+      case 'chat_audit_read': return {audit:this.journal.audit(command.scope_id,command.after,command.limit)};
       case 'chat_turn_start': return {turn:await this.start(command,assertRequest)};
       case 'chat_turn_prepare': this.journal.prepare(command); return {prepared:true};
       case 'chat_turn_dispatch': {

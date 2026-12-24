@@ -8,8 +8,6 @@ import {clearEnrollmentIdentity, enrollmentIdentity, loadWorkerConfig, writeWork
 import type {ComputerPaths} from './paths.js';
 import {validateComputerReleaseSource} from './releases.js';
 import {installUserService} from './service.js';
-import {installRootAuditService} from './audit-service.js';
-import {userInfo} from 'node:os';
 
 export interface SetupOptions {
   server: string;
@@ -78,13 +76,6 @@ export async function setupComputer(options: SetupOptions): Promise<{workerId: s
     config = previous ?? await enroll(options, url, name);
     await clearEnrollmentIdentity(state);
   } finally { await unlock(); }
-  if(options.run===undefined){
-    const runRoot=async(command:string,args:string[])=>{
-      const {execFile}=await import('node:child_process');
-      await new Promise<void>((resolve,reject)=>execFile('sudo',[command,...args],error=>error?reject(error):resolve()));
-    };
-    await installRootAuditService(options.paths,userInfo().username,runRoot);
-  }
   await installUserService(options.paths, options.run);
   return {workerId: config.worker_id, status: 'active', service: 'started'};
 }

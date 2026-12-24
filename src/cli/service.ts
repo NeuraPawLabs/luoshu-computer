@@ -11,7 +11,7 @@ export interface ServiceFileOps {
 
 export function renderSystemdUnit(paths: ComputerPaths): string {
   const executable = `"${paths.executable.replaceAll('\\','\\\\').replaceAll('"','\\"').replaceAll('%','%%').replaceAll('$', () => '$$')}"`;
-  return `[Unit]\nDescription=Luoshu Computer\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nExecStart=${executable} daemon\nEnvironment=PATH=%h/.local/bin:%h/.bun/bin:%h/n/bin:%h/.opencode/bin:/usr/local/bin:/usr/bin:/bin\nEnvironment=LUOSHU_AUDIT_COLLECTOR_SOCKET=/run/luoshu-computer/audit.sock\nRestart=on-failure\nRestartSec=5\nKillMode=mixed\nTimeoutStopSec=20s\n\n[Install]\nWantedBy=default.target\n`;
+  return `[Unit]\nDescription=Luoshu Computer\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nExecStart=${executable} daemon\nEnvironment=PATH=%h/.local/bin:%h/.bun/bin:%h/n/bin:%h/.opencode/bin:/usr/local/bin:/usr/bin:/bin\nRestart=on-failure\nRestartSec=5\nKillMode=mixed\nTimeoutStopSec=20s\n\n[Install]\nWantedBy=default.target\n`;
 }
 
 export async function installUserService(paths: ComputerPaths, run: (command: string, args: string[]) => Promise<void> | void = async (command, args) => {
