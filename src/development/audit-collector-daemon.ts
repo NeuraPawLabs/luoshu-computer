@@ -1,4 +1,4 @@
-import {chmodSync, chownSync, mkdirSync} from 'node:fs';
+import {chmodSync, mkdirSync} from 'node:fs';
 import {createServer, type Socket} from 'node:net';
 import {spawn} from 'node:child_process';
 import {dirname} from 'node:path';
@@ -46,7 +46,7 @@ function start(entry:Omit<Entry,'process'|'buffer'>):Entry|undefined {
  } catch { return undefined; }
 }
 
-export async function runAuditCollector(socketPath:string,uid?:number,gid?:number):Promise<void>{
+export async function runAuditCollector(socketPath:string,_uid?:number,_gid?:number):Promise<void>{
  if(process.getuid?.()!==0)throw Error('The protected audit collector must run as root');
  mkdirSync(dirname(socketPath),{recursive:true,mode:0o700});
  const server=createServer(socket=>{
@@ -64,7 +64,7 @@ export async function runAuditCollector(socketPath:string,uid?:number,gid?:numbe
   socket.once('close',()=>{for(const current of entries.values())current.process.kill('SIGTERM');});
   socket.once('error',()=>{for(const current of entries.values())current.process.kill('SIGTERM');});
  });
- await new Promise<void>((resolve,reject)=>{server.once('error',reject);server.listen(socketPath,()=>{chmodSync(socketPath,0o660);if(uid!==undefined)chownSync(socketPath,uid,gid??process.getgid?.()??0);resolve();});});
+ await new Promise<void>((resolve,reject)=>{server.once('error',reject);server.listen(socketPath,()=>{chmodSync(socketPath,0o660);resolve();});});
  await new Promise<void>(resolve=>{const stop=()=>{server.close(()=>resolve());};process.once('SIGTERM',stop);process.once('SIGINT',stop);});
 }
 
