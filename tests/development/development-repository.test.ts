@@ -30,6 +30,10 @@ test('inspects a repository and subdirectory for registration without starting a
   expect(developmentResultSchema.safeParse(detached).success).toBe(true);
   await symlink(join(root, 'src'), join(root, 'linked'));
   await expect(service.handle({action:'repository',path:join(root,'linked')})).resolves.toMatchObject({path:join(root,'src'),repository_path:root});
+  const agents=await service.handle({action:'agents',path:root});
+  expect(agents).toMatchObject({action:'agents',path:root,repository:{repository_path:root,root_path:'.',head_commit:expect.any(String)}});
+  expect((agents as {repository?:Record<string,unknown>}).repository).not.toHaveProperty('action');
+  expect(developmentResultSchema.safeParse(agents).success).toBe(true);
 });
 
 test('rejects ordinary folders and repositories without a commit before registration', async () => {

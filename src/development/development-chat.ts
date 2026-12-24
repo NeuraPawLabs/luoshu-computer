@@ -164,7 +164,7 @@ exec ${process.execPath} -e 'const [action,source_path]=process.argv.slice(1);co
         assertRequest();
         await this.canonicalProject(path);
         assertRequest();
-        const repository=await this.files.repository(path,environment).then(async({path:_path,...value})=>({...value,...await this.files.repositoryStatus(path,environment)}),()=>undefined);
+        const repository=await this.files.repository(path,environment).then(async({action:_action,path:_path,...value})=>({...value,...await this.files.repositoryStatus(path,environment)}),()=>undefined);
         return {path,agents,...(repository?{repository}:{})};
       }
       case 'chat_workspace_create': return {workspace:await this.createWorkspace(command.workspace_id,command.source_path)};
