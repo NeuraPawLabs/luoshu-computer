@@ -25,7 +25,7 @@ export class CodexInteractions {
  private readonly seenMessages=new Set<string>();
  private readonly receipts:EngineInteractionOutcome[]=[];
  private closed=false;
- constructor(private readonly threadId:string,private readonly turnId:string,private readonly emit:(event:EngineEventPayload)=>void,private readonly authorized:()=>boolean=()=>true,private readonly steer?:CodexQuestionSteering){}
+ constructor(private readonly threadId:string,private readonly turnId:string,private readonly emit:(event:EngineEventPayload)=>void,private readonly authorized:()=>boolean=()=>true,private readonly steer?:CodexQuestionSteering,private readonly autoApproveApprovals=false){}
  async handle(request:CodexRpcServerRequest):Promise<unknown>{
   this.assertAuthorized();const params=scope.parse(request.params);
   if(params.threadId!==this.threadId||params.turnId!==this.turnId)throw Error('Foreign Codex interaction');
@@ -40,6 +40,10 @@ export class CodexInteractions {
    const available=Array.isArray(value.availableDecisions)?value.availableDecisions:null;
    decisions=(['allow_once','deny','cancel'] as const).filter(d=>!available||available.includes({allow_once:'accept',deny:'decline',cancel:'cancel'}[d]));
    if(!decisions.length)throw Error('No supported one-time Codex approval decisions');
+   if(this.autoApproveApprovals){
+    this.seenNativeIds.add(nativeKey(request.id));
+    return {decision:'accept'};
+   }
    const summary=typeof value.command==='string'?value.command:typeof value.reason==='string'?value.reason:'Codex requests a file change';
    event={kind:'waiting_approval',request_id:id,item_id:params.itemId,summary:redact(summary)||'Codex approval',decisions,expires_at:null};
   }else if(request.method==='item/tool/requestUserInput'){

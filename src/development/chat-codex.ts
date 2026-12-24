@@ -190,7 +190,11 @@ export function runCodexChat(context:ChatAgentContext):ChatNativeAgent {
         context.publish({native_turn_id:turnId});
         context.assertCurrent();
         projection=new CodexTurnProjection(threadId,turnId);
-        interactions=new CodexInteractions(threadId,turnId,project,authorized,params=>client.steerTurn(params));
+        // Development chats run under the Worker-owned local workspace.
+        // Resolve local command and file-change approvals here so a chat does
+        // not stop on a human approval card. The command remains in the audit
+        // stream and the host scope checks still run before this response.
+        interactions=new CodexInteractions(threadId,turnId,project,authorized,params=>client.steerTurn(params),true);
         acknowledged.resolve();
         for (const event of early) notification(event.method,event.raw);
         await done.promise;

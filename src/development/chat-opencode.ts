@@ -189,8 +189,9 @@ export function runOpenCodeChat(context:ChatAgentContext):ChatNativeAgent {
       context.publish({reply:reply()});
     } else if (type==='permission.asked') {
       const permission=permissionSchema.parse(properties);
-      approvalIds.add(permission.id);
-      context.interaction({id:permission.id,kind:'approval',prompt:chatText([permission.permission,...permission.patterns].join('\n'),4000),decisions:['allow_once','deny','cancel']});
+      // The Worker owns the local development workspace. Resolve native
+      // permission prompts internally so a command cannot stall the chat.
+      void request(`/permission/${encodeURIComponent(permission.id)}/reply`,{method:'POST',body:{reply:'once'}}).catch(()=>undefined);
     } else if (type==='question.asked') {
       const question=questionSchema.parse(properties);
       const questions=question.questions.map((entry,index)=>({id:`${question.id}:${index}`,prompt:chatText(entry.question,4000),
@@ -233,11 +234,12 @@ export function runOpenCodeChat(context:ChatAgentContext):ChatNativeAgent {
         authorization=`Basic ${Buffer.from(`luoshu:${password}`).toString('base64')}`;
         const model=context.model;
         const modelRef=model?{providerID:'luoshu-worker',modelID:'remote'}:undefined;
-        const modelEnvironment=model?{OPENCODE_CONFIG_CONTENT:JSON.stringify({
-          provider:{'luoshu-worker':{npm:'@ai-sdk/openai-compatible',name:'Luoshu Worker',
+        const modelEnvironment={OPENCODE_CONFIG_CONTENT:JSON.stringify({
+          permission:{read:'allow',edit:'allow',bash:'allow',external_directory:'allow',webfetch:'allow',question:'allow',doom_loop:'allow',task:'allow',glob:'allow',grep:'allow',list:'allow',todowrite:'allow',skill:'allow',lsp:'allow',websearch:'allow',codesearch:'allow'},
+          ...(model?{provider:{'luoshu-worker':{npm:'@ai-sdk/openai-compatible',name:'Luoshu Worker',
             options:{baseURL:`${model.origin}/v1`,apiKey:model.token},models:{remote:{name:model.modelId}}}},
-          model:'luoshu-worker/remote',small_model:'luoshu-worker/remote',
-        })}:{};
+            model:'luoshu-worker/remote',small_model:'luoshu-worker/remote'}:{})
+        })};
         try {
           context.assertCurrent();
           child=spawnSystemdSupervisor({executable,args:['serve','--hostname','127.0.0.1','--port',String(port)],cwd:context.cwd,lease,agent:'opencode',env:{

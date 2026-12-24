@@ -1,7 +1,7 @@
 import {lstat, open, readdir, mkdir, rm, writeFile} from 'node:fs/promises';
 import {constants} from 'node:fs';
 import {userInfo} from 'node:os';
-import {join, relative, resolve} from 'node:path';
+import {dirname, join, relative, resolve} from 'node:path';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import type {DevelopmentResult} from '../protocol/index.js';
@@ -65,7 +65,10 @@ export class DevelopmentFiles {
 
   async createWorktree(stateDir:string, workspaceId:string, sourcePath:string, env=process.env,options:{group?:string;branch?:string}={}):Promise<WorkspaceInspection & {workspace_root:string;repository_path:string;merge_target_ref:string}> {
     const source=await this.repository(sourcePath,env);
-    const parent=resolve(stateDir,'native-development','worktrees');
+    // Keep the checkout beside the source repository. The Worker journal keeps
+    // the workspace association, while the Agent's cwd remains recognisable as
+    // a project workspace to the user and to repository tooling.
+    const parent=resolve(dirname(source.repository_path),'.luoshu-worktrees');
     const workspaceRoot=resolve(parent,options.group?`${options.group}-${workspaceId}`:workspaceId);
     const branch=options.branch??`luoshu/workspace/${workspaceId}`;
     await mkdir(parent,{recursive:true,mode:0o700});
