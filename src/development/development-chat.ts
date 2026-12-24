@@ -37,7 +37,6 @@ interface ChatOptions {
   native?:(context:ChatAgentContext)=>ChatNativeAgent;
   maxTurns?:number;
   modelProxy?:(sessionId:string,taskId:string,signal:AbortSignal,agent:ChatAgent)=>Promise<ModelProxy>;
-  modelContextWindow?:(modelId:string)=>number|undefined;
   audit?:DevelopmentAudit;
   workspaceControlUrl?:string;
   workspaceControlToken?:string;
@@ -417,9 +416,6 @@ exec ${process.execPath} -e 'const [action,source_path]=process.argv.slice(1);co
       if (next.status&&!activeTurn(next.status)) next.finished_at??=Date.now();
       const timing=telemetryPlugin.snapshot(next.finished_at??Date.now());
       next.telemetry={...timing,...next.telemetry};
-      const windowTokens=model&&this.options.modelContextWindow?.(model.modelId);
-      if (next.telemetry?.context&&next.telemetry.context.window_tokens==null&&windowTokens)
-        next.telemetry={...next.telemetry,context:{...next.telemetry.context,window_tokens:windowTokens}};
       this.journal.save(next,command.chat_id,files);
       active.turn=next;
     };

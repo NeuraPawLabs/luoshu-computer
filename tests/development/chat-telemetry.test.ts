@@ -13,9 +13,10 @@ test('reads OpenCode message token usage from its message info',()=>{
  expect(openCodeTelemetry({info:{tokens:{input:321,output:44,reasoning:8,cache:{read:77,write:0}}}})).toEqual({context:{used_tokens:321,window_tokens:null,cached_input_tokens:77,source:'provider',at:expect.any(Number)}});
 });
 
-test('reads Codex thread token usage from the last request',()=>{
+test('uses Codex provider context occupancy, not billable input tokens',()=>{
  const breakdown={inputTokens:400,cachedInputTokens:50,outputTokens:100,reasoningOutputTokens:20,totalTokens:500};
- expect(codexTelemetry({last:breakdown,total:{...breakdown,inputTokens:700,totalTokens:800},modelContextWindow:128000})).toEqual({context:{used_tokens:400,window_tokens:128000,cached_input_tokens:50,source:'provider',at:expect.any(Number)}});
+ expect(codexTelemetry({last:breakdown,total:{...breakdown,inputTokens:700,totalTokens:800},modelContextWindow:128000})).toEqual({context:{used_tokens:500,window_tokens:128000,cached_input_tokens:50,source:'provider',at:expect.any(Number)}});
+ expect(codexTelemetry({last:{...breakdown,inputTokens:1,totalTokens:1200},total:{...breakdown,inputTokens:701,totalTokens:2000},modelContextWindow:128000})).toMatchObject({context:{used_tokens:1200}});
 });
 
 test('does not invent context tokens when the provider did not report them',()=>{

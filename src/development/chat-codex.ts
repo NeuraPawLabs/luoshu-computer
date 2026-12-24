@@ -18,7 +18,12 @@ const threadTokenUsage=z.object({last:tokenUsageBreakdown,total:tokenUsageBreakd
 export const codexTelemetry=(raw:unknown):ChatTelemetry|undefined=>{
  const parsed=threadTokenUsage.safeParse(raw);
  if(!parsed.success)return undefined;
- return {context:{used_tokens:parsed.data.last.inputTokens,window_tokens:parsed.data.modelContextWindow??null,cached_input_tokens:parsed.data.last.cachedInputTokens,source:'provider',at:Date.now()}};
+ // Codex reports `last.inputTokens` as the billable input for the latest
+ // request.  It is not the number of tokens currently occupying the thread
+ // context.  `last.totalTokens` is the provider's context occupancy snapshot
+ // (and also reflects compaction), so use it directly instead of estimating
+ // from the prompt or summing requests ourselves.
+ return {context:{used_tokens:parsed.data.last.totalTokens,window_tokens:parsed.data.modelContextWindow??null,cached_input_tokens:parsed.data.last.cachedInputTokens,source:'provider',at:Date.now()}};
 };
 const agentMessage=z.object({type:z.literal('agentMessage'),id:z.string(),phase:z.string().nullish(),text:z.string().optional()});
 const changedFiles=z.object({type:z.literal('fileChange'),status:z.literal('completed'),changes:z.array(z.object({path:z.string(),

@@ -58,10 +58,6 @@ export class WorkerClient {
     return sessions.proxy(id,task,signal,agent==='codex'?'openai_responses':agent==='claude_code'?'anthropic_messages':agent==='pi'?undefined:'openai_chat_completions');
   }
 
-  modelContextWindow(modelId:string):number|undefined {
-    return this.link?.models?.models.find(model=>model.model_id===modelId)?.limits.context_tokens;
-  }
-
   close(): void {
     this.stop.abort();
     clearTimeout(this.reconnect);
